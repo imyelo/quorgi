@@ -1,0 +1,65 @@
+# quorgi
+
+Local-first observer that answers one question: how much of each AI subscription is left, when it resets, and what prepaid balance remains.
+
+## Language
+
+**Provider**:
+The service being queried — a model vendor or a relay platform — defined by its query protocol and the meaning of the numbers it returns.
+_Avoid_: source, vendor type, integration
+
+**Account**:
+One explicitly declared, individually queryable unit belonging to exactly one provider. A provider may have several.
+_Avoid_: profile, connection, credential
+
+**Credential**:
+A statement of where an account's secret is read from: an environment variable, this project's own secret store, an explicitly named external file, or nothing.
+_Avoid_: auth, auto, import
+
+**Discovery**:
+The read-only act of reporting accounts an adapter can see, without creating any. A candidate becomes an account only when a person confirms it.
+_Avoid_: auto-import, sync, scan
+
+**Adapter**:
+The per-provider component that fetches and normalises one provider's numbers. It does not schedule, cache, or format.
+_Avoid_: plugin, driver, fetcher
+
+**Snapshot**:
+The stored answer for one account at one moment: status, windows, balance, reset cards, observation time, and any error. Every surface reads it; it is the only source of truth for display.
+_Avoid_: cache entry, reading, result
+
+**Window**:
+One limit or allowance an account reports, described by a stable id, a display name, a duration, and either a reset or an expiry.
+_Avoid_: session, bucket, period
+
+**Primary window**:
+The one window an adapter designates to represent the account when space allows a single number.
+_Avoid_: main quota, default session
+
+**Allowance**:
+A window granted once for a fixed stretch of time, with a start and an expiry, and no reset.
+_Avoid_: burst, promo, one-off quota
+
+**Balance**:
+Money or credits an account holds in advance, stated as an amount plus the unit it is measured in. A currency is one such unit, never a separate field.
+_Avoid_: funds, credit, quota
+
+**Plan**:
+The provider's own name for the subscription tier an account is on. Display only; nothing branches on it.
+_Avoid_: tier, subscription, quota level
+
+**Reset card**:
+A one-use token that resets a window early. It carries an optional expiry, and is displayed, never consumed.
+_Avoid_: voucher, coupon
+
+**Surface**:
+Any host that shows or consumes quorgi's output — a terminal, a tab bar, a panel, an agent, an editor.
+_Avoid_: carrier, host, UI
+
+**Request coordination**:
+The shared arbitration that keeps several surfaces from querying the same account at once, and that remembers when each account was last attempted.
+_Avoid_: rate limiter, scheduler, daemon
+
+**Stale**:
+A snapshot older than its provider's freshness target. It is still shown, marked as old.
+_Avoid_: expired, outdated
