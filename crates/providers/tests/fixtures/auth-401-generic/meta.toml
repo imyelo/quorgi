@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; a 401 with no code field, the shape of a generic rejection"
+http_status = 401
+referenced_by = ["ADP-18"]

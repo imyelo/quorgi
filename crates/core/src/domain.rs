@@ -235,7 +235,8 @@ pub struct ResetCard {
     pub status: String,
 }
 
-/// Why a snapshot is not `ok`. Carries no credential paths or values.
+/// Why a snapshot is not `ok`. A credential path may appear here because diagnosis
+/// needs it; a credential value or file content never may (C24).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorInfo {
     pub message: String,

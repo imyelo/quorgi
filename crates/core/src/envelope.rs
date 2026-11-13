@@ -12,9 +12,8 @@
 use jiff::Timestamp;
 use serde::Serialize;
 
-use crate::domain::{
-    AccountId, Balance, ErrorInfo, ProviderId, ResetCards, Snapshot, Status, Window,
-};
+use crate::domain::{AccountId, Balance, ProviderId, ResetCards, Snapshot, Status, Window};
+use crate::redact::redact;
 
 /// The only version number this build writes. It grows, it never changes meaning.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -83,7 +82,14 @@ struct AccountWire<'a> {
     source_time: Option<Timestamp>,
     age_secs: Option<u64>,
     stale: bool,
-    error: Option<&'a ErrorInfo>,
+    error: Option<ErrorWire>,
+}
+
+/// The error as it leaves the process: a provider response may quote a credential,
+/// so the message is rewritten here rather than trusted as stored.
+#[derive(Debug, Serialize)]
+struct ErrorWire {
+    message: String,
 }
 
 impl<'a> AccountWire<'a> {
@@ -108,7 +114,9 @@ impl<'a> AccountWire<'a> {
                 (Some(age), Some(ttl)) => age > ttl,
                 _ => false,
             },
-            error: snapshot.error.as_ref(),
+            error: snapshot.error.as_ref().map(|error| ErrorWire {
+                message: redact(&error.message),
+            }),
         }
     }
 }

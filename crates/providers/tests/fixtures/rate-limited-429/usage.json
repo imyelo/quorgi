@@ -1,0 +1,6 @@
+{
+  "error": {
+    "message": "Too many requests; retry later",
+    "type": "rate_limit_error"
+  }
+}

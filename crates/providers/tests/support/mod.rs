@@ -8,15 +8,19 @@
 //! A scenario without `reset-cards.json` queues no detail response: the adapter's
 //! second call then fails, which is the count-only degradation, not a fixture error.
 
+use quorgi_core::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
+use quorgi_providers::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-
-use quorgi_core::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
-use quorgi_providers::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
 use toml_edit::Table;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+
+/// The path of one file inside a scenario directory.
+pub fn fixture(name: &str, file: &str) -> PathBuf {
+    Path::new(FIXTURES).join(name).join(file)
+}
 
 pub struct Scenario {
     pub status: u16,

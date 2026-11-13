@@ -20,12 +20,13 @@ use quorgi_core::coordinator::{Coordinator, Limits, Outcome, Trigger};
 use quorgi_core::domain::{Account, ErrorInfo, Snapshot, Status};
 use quorgi_core::envelope;
 use quorgi_core::paths::Paths;
+use quorgi_core::redact::redact;
 use quorgi_core::state::StateStore;
 use quorgi_core::store::SnapshotStore;
 use quorgi_providers::http::ReqwestClient;
 use quorgi_providers::{PROVIDER_IDS, codex};
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--json]\n       quorgi refresh [<account>] [--json]";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -49,6 +50,7 @@ struct Parsed {
     account: Option<String>,
     json: bool,
     cached_only: bool,
+    verbose: bool,
 }
 
 fn parse(
@@ -60,6 +62,7 @@ fn parse(
     for argument in arguments {
         match argument.as_str() {
             "--json" => parsed.json = true,
+            "--verbose" => parsed.verbose = true,
             "--cached-only" if allow_cached_only => parsed.cached_only = true,
             flag if flag.starts_with('-') => {
                 return Err(usage_error(&format!("unknown option \"{flag}\"")));
@@ -126,6 +129,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
         };
         ttls.insert(account.id.as_str().to_string(), limits.ttl_secs);
 
+        let mut note = None;
         let snapshot = match client.as_ref() {
             None => store
                 .load(&account.id)
@@ -135,6 +139,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
                     coordinator.run(account, Trigger::Implicit, limits, |previous, now| {
                         codex::fetch(account, previous, client, now)
                     });
+                note = outcome.as_ref().ok().map(describe_outcome);
 
                 match outcome {
                     Ok(Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot)) => snapshot,
@@ -146,6 +151,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
             }
         };
 
+        diagnostics(parsed.verbose, account, note, &snapshot);
         snapshots.push(snapshot);
     }
 
@@ -195,6 +201,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         let outcome = coordinator.run(account, Trigger::Explicit, limits, |previous, now| {
             codex::fetch(account, previous, &client, now)
         });
+        let note = outcome.as_ref().ok().map(describe_outcome);
 
         let snapshot = match outcome {
             // Reused is a legitimate outcome: the minimum interval has not elapsed,
@@ -211,6 +218,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
             Err(error) => return fail(&format!("cannot refresh {}: {error}", account.id)),
         };
 
+        diagnostics(parsed.verbose, account, note, &snapshot);
         if snapshot.status != Status::Ok {
             failed = true;
         }
@@ -299,6 +307,32 @@ fn busy(account: &Account, previous: Option<Snapshot>) -> Snapshot {
     snapshot
 }
 
+/// One phrase for what the coordinator did, as `--verbose` reports it.
+fn describe_outcome(outcome: &Outcome) -> &'static str {
+    match outcome {
+        Outcome::Reused(_) => "no request; using the stored snapshot",
+        Outcome::Refreshed(_) => "refresh ran",
+        Outcome::TimedOut(_) => "timed out waiting for another refresh",
+    }
+}
+
+/// Redacted diagnostics, only when asked for. Nothing here is a separate path around
+/// the redactor: an error message printed here goes through the same rewrite as the
+/// one in the JSON envelope.
+fn diagnostics(verbose: bool, account: &Account, note: Option<&str>, snapshot: &Snapshot) {
+    if !verbose {
+        return;
+    }
+
+    if let Some(note) = note {
+        eprintln!("diag: {}: {note}", account.id);
+    }
+    eprintln!("diag: {}: status {}", account.id, snapshot.status.as_str());
+    if let Some(error) = &snapshot.error {
+        eprintln!("diag: {}: {}", account.id, redact(&error.message));
+    }
+}
+
 fn print(snapshots: &[Snapshot], json: bool, ttls: &HashMap<String, u64>) {
     if json {
         let now = Timestamp::now();
@@ -331,7 +365,7 @@ fn unknown_account(config: &Config, id: &str) -> ExitCode {
 }
 
 fn fail(message: &str) -> ExitCode {
-    eprintln!("error: {message}");
+    eprintln!("error: {}", redact(message));
     ExitCode::from(2)
 }
 

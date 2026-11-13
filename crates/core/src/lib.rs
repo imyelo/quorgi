@@ -14,6 +14,7 @@ pub mod envelope;
 pub mod lock;
 pub mod normalise;
 pub mod paths;
+pub mod redact;
 pub mod state;
 pub mod store;
 

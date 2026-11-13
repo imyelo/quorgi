@@ -82,3 +82,24 @@ fn without_a_known_ttl_a_snapshot_is_not_called_stale() {
     assert_eq!(value["accounts"][0]["stale"], false);
     assert!(value["accounts"][0]["age_secs"].as_u64().unwrap() > 0);
 }
+
+#[test]
+fn an_error_message_leaves_the_process_with_its_identifiers_rewritten() {
+    let mut failed = snapshot(None);
+    failed.status = Status::Unauthenticated;
+    failed.error = Some(quorgi_core::domain::ErrorInfo::new(format!(
+        "rejected {} for user@example.com",
+        "eyJhbGciOiJub25lIn0.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"
+    )));
+
+    let value: serde_json::Value =
+        serde_json::from_str(&render_json_at(&[failed], at("2026-11-13T00:00:00Z"))).expect("json");
+    let message = value["accounts"][0]["error"]["message"]
+        .as_str()
+        .expect("an error message");
+
+    assert!(message.contains("[redacted-token]"), "{message}");
+    assert!(message.contains("[redacted-email]"), "{message}");
+    assert!(!message.contains("eyJhbGci"), "{message}");
+    assert!(!message.contains("user@example.com"), "{message}");
+}

@@ -17,6 +17,11 @@
 //! Credentials are read, never written (ADR-0001). An unreadable or unparsable
 //! credential is `misconfigured` and produces no request; an expired token is
 //! `unauthenticated` and also produces no request.
+//!
+//! A non-2xx answer is classified rather than flattened: a 401 or a body naming
+//! `token_expired` is `unauthenticated`, a 429 is `rate_limited`, and everything
+//! else — 5xx, a transport error, a timeout, a malformed success body — is
+//! `unavailable`. No mapping erases what the last good refresh observed.
 
 use std::collections::HashSet;
 
@@ -34,6 +39,7 @@ use quorgi_core::normalise::{
     dedupe_id, duration_id, percentages, slug, timestamp_from_epoch, window_id, window_kind,
     window_name,
 };
+use quorgi_core::redact::Redactor;
 
 use crate::http::{HttpClient, HttpError, HttpRequest};
 
@@ -79,6 +85,7 @@ pub fn fetch(
         Ok(credentials) => credentials,
         Err(failure) => return failed(previous, failure),
     };
+    let redactor = Redactor::new().with_secret(credentials.access_token.clone());
 
     let base = base_url(account);
     let response = match http.execute(&signed_get(&usage_url(&base), &credentials)) {
@@ -88,7 +95,7 @@ pub fn fetch(
                 previous,
                 Failure {
                     status: Status::Unavailable,
-                    message: describe_http_error(&error, &credentials.access_token),
+                    message: describe_http_error(&error, &redactor),
                 },
             );
         }
@@ -97,14 +104,7 @@ pub fn fetch(
     if !(200..300).contains(&response.status) {
         return failed(
             previous,
-            Failure {
-                status: Status::Unavailable,
-                message: http_failure_message(
-                    response.status,
-                    &response.body,
-                    &credentials.access_token,
-                ),
-            },
+            provider_failure(response.status, &response.body, &redactor),
         );
     }
 
@@ -592,61 +592,47 @@ fn parse_timestamp(text: &str) -> Option<Timestamp> {
     text.parse().ok()
 }
 
-fn describe_http_error(error: &HttpError, access_token: &str) -> String {
+fn describe_http_error(error: &HttpError, redactor: &Redactor) -> String {
     match error {
         HttpError::Timeout => "request timed out".to_string(),
         HttpError::Transport(detail) => truncate(
-            &redact(&format!("network error: {detail}"), access_token),
+            &redactor.redact(&format!("network error: {detail}")),
             MAX_ERROR_CHARS,
         ),
     }
 }
 
-fn http_failure_message(status: u16, body: &[u8], access_token: &str) -> String {
-    let body = String::from_utf8_lossy(body);
-    let snippet = truncate(&redact(&body, access_token), MAX_ERROR_CHARS);
-
-    if snippet.trim().is_empty() {
-        format!("provider returned HTTP {status}")
+/// What a non-2xx answer means, and the short redacted snippet that explains it.
+///
+/// A 401 — or any body naming `token_expired` — is the credential's fault; a 429 is
+/// the provider asking us to slow down; everything else is the provider being
+/// unavailable. `Retry-After` is deliberately not read: retry timing belongs to the
+/// coordination layer, and the header must never become data.
+fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
+    let text = String::from_utf8_lossy(body);
+    let status_kind = if status == 401 || text.contains("token_expired") {
+        Status::Unauthenticated
+    } else if status == 429 {
+        Status::RateLimited
     } else {
-        truncate(
-            &format!("provider returned HTTP {status}: {snippet}"),
-            MAX_ERROR_CHARS,
-        )
-    }
-}
-
-/// Removes anything that looks like a credential before text reaches an error.
-fn redact(text: &str, access_token: &str) -> String {
-    let replaced = if access_token.is_empty() {
-        text.to_string()
-    } else {
-        text.replace(access_token, "[redacted-token]")
+        Status::Unavailable
     };
 
-    let mut out = Vec::new();
-    let mut after_bearer = false;
-    for word in replaced.split_whitespace() {
-        if after_bearer {
-            after_bearer = false;
-            out.push("[redacted-token]".to_string());
-        } else if word.eq_ignore_ascii_case("bearer") {
-            after_bearer = true;
-            out.push(word.to_string());
-        } else if word.contains('@')
-            && !word.starts_with('@')
-            && !word.ends_with('@')
-            && word.len() > 1
-        {
-            out.push("[redacted-email]".to_string());
-        } else if word.starts_with("sk-") || word.starts_with("eyJ") {
-            out.push("[redacted-token]".to_string());
-        } else {
-            out.push(word.to_string());
-        }
+    let snippet = truncate(&redactor.redact(&text), MAX_ERROR_CHARS);
+    let mut message = match status_kind {
+        Status::Unauthenticated => format!("provider rejected the access token (HTTP {status})"),
+        Status::RateLimited => format!("provider rate limited the request (HTTP {status})"),
+        _ => format!("provider returned HTTP {status}"),
+    };
+    if !snippet.trim().is_empty() {
+        message.push_str(": ");
+        message.push_str(&snippet);
     }
 
-    out.join(" ")
+    Failure {
+        status: status_kind,
+        message: truncate(&message, MAX_ERROR_CHARS),
+    }
 }
 
 fn truncate(text: &str, max: usize) -> String {

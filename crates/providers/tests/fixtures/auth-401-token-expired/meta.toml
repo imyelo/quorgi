@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; a 401 whose body names an expired token and echoes one identifier of each class"
+http_status = 401
+referenced_by = ["ADP-17", "ADP-25"]

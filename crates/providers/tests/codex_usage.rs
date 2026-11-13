@@ -9,6 +9,7 @@ use jiff::Timestamp;
 use quorgi_core::domain::{Account, Snapshot, Status, Unit};
 use quorgi_providers::codex::fetch;
 use quorgi_providers::http::{HttpError, HttpResponse};
+use tempfile::TempDir;
 
 use support::{Replay, Scenario};
 
@@ -449,7 +450,7 @@ fn an_unreadable_credential_path_is_misconfigured() {
     assert!(replay.requests().is_empty());
 }
 
-// Any non-2xx is unavailable. Special cases (401, 429) belong to ticket 06.
+// Any non-2xx is unavailable; 401, 429 and timeouts are the cases below.
 #[test]
 fn a_non_2xx_response_is_unavailable_with_a_short_message() {
     let run = run("http-500");
@@ -533,9 +534,363 @@ fn an_error_body_is_redacted_and_truncated() {
     let snapshot = fetch(&account, &previous, &replay, now());
     let message = &snapshot.error.as_ref().expect("error").message;
 
-    assert_eq!(snapshot.status, Status::Unavailable);
+    assert_eq!(snapshot.status, Status::Unauthenticated);
     assert!(message.chars().count() <= 200, "{}", message.len());
     assert!(!message.contains("redacted-access-token"), "{message}");
     assert!(!message.contains("user@example.com"), "{message}");
     assert!(!message.contains("eyJhbGci"), "{message}");
+}
+
+/// A refresh on top of an earlier one, one hour later. A failure must keep the
+/// earlier values and the earlier observation time, so every mapping is checked
+/// against a previous good snapshot.
+fn run_later(scenario_name: &str, earlier: &Run) -> Run {
+    let scenario = Scenario::load(scenario_name);
+    let account = earlier.account.clone();
+    let replay = scenario.replay();
+    let snapshot = fetch(
+        &account,
+        &earlier.snapshot,
+        &replay,
+        at("2026-11-13T01:00:00Z"),
+    );
+
+    Run {
+        snapshot,
+        replay,
+        account,
+    }
+}
+
+/// A credential file written for one test, kept alive by the returned directory.
+fn credential(dir: &TempDir, body: &str) -> Account {
+    let path = dir.path().join("auth.json");
+    std::fs::write(&path, body).expect("write credential");
+    let scenario = Scenario::load("ok-full");
+    let mut account = scenario.account();
+    account.credential.name = Some(path.display().to_string());
+    account
+}
+
+fn payload(exp: i64) -> String {
+    format!(r#"{{"exp":{exp}}}"#)
+}
+
+/// A JWT of the real shape: three segments with `exp` in the payload.
+fn synthetic_jwt(exp: i64) -> String {
+    format!(
+        "eyJhbGciOiJub25lIn0.{}.c2lnbmF0dXJl",
+        base64url_encode(payload(exp).as_bytes())
+    )
+}
+
+fn base64url_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let value = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        out.push(ALPHABET[(value >> 18 & 63) as usize] as char);
+        out.push(ALPHABET[(value >> 12 & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(ALPHABET[(value >> 6 & 63) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(ALPHABET[(value & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+// ADP-17
+#[test]
+fn adp_17_a_401_naming_token_expired_is_unauthenticated() {
+    let earlier = run("ok-full");
+    let later = run_later("auth-401-token-expired", &earlier);
+    let snapshot = &later.snapshot;
+
+    assert_eq!(snapshot.status, Status::Unauthenticated);
+    assert!(snapshot.error.is_some());
+    assert_eq!(snapshot.windows.len(), 2, "the last numbers are kept");
+    assert_eq!(snapshot.windows[0].used_percent, Some(42.0));
+    assert_eq!(
+        snapshot.balance.as_ref().map(|balance| balance.value),
+        Some(12.5)
+    );
+    assert_eq!(
+        snapshot.reset_cards.as_ref().map(|cards| cards.count),
+        Some(2)
+    );
+    assert_eq!(
+        snapshot.observed_at, earlier.snapshot.observed_at,
+        "a failure does not move observed_at"
+    );
+    assert_eq!(
+        later.replay.requests().len(),
+        1,
+        "a failed usage call never asks for reset-card detail"
+    );
+}
+
+// ADP-18
+#[test]
+fn adp_18_a_401_without_a_code_is_still_unauthenticated() {
+    let earlier = run("ok-full");
+    let later = run_later("auth-401-generic", &earlier);
+
+    assert_eq!(later.snapshot.status, Status::Unauthenticated);
+    assert_eq!(later.snapshot.windows.len(), 2);
+    assert_eq!(later.snapshot.observed_at, earlier.snapshot.observed_at);
+    assert_eq!(later.replay.requests().len(), 1);
+}
+
+// ADP-19
+#[test]
+fn adp_19_a_429_is_rate_limited_and_retry_after_is_not_data() {
+    let earlier = run("ok-full");
+    let later = run_later("rate-limited-429", &earlier);
+    let snapshot = &later.snapshot;
+
+    assert_eq!(snapshot.status, Status::RateLimited);
+    assert_eq!(snapshot.windows.len(), 2);
+    assert_eq!(snapshot.observed_at, earlier.snapshot.observed_at);
+    assert_eq!(later.replay.requests().len(), 1);
+
+    let message = &snapshot.error.as_ref().expect("error").message;
+    assert!(!message.contains("120"), "{message}");
+    assert!(
+        !message.to_ascii_lowercase().contains("retry-after"),
+        "{message}"
+    );
+    let json = serde_json::to_string(snapshot).expect("json");
+    assert!(!json.contains("Retry-After"), "{json}");
+}
+
+// ADP-20
+#[test]
+fn adp_20_an_expired_jwt_is_unauthenticated_with_zero_requests() {
+    let directory = TempDir::new().expect("temp dir");
+    let expired = synthetic_jwt(now().as_second() - 60);
+    let account = credential(
+        &directory,
+        &format!(r#"{{"tokens":{{"access_token":"{expired}"}}}}"#),
+    );
+    let previous = Snapshot::unrefreshed(&account);
+    let replay = Scenario::load("ok-full").replay();
+
+    let snapshot = fetch(&account, &previous, &replay, now());
+
+    assert_eq!(snapshot.status, Status::Unauthenticated);
+    assert!(snapshot.error.is_some());
+    assert!(replay.requests().is_empty(), "an expired token is not sent");
+}
+
+// ADP-21, second half of the pair: the message names the path, never the content.
+#[test]
+fn adp_21_a_credential_that_cannot_be_read_names_the_path_and_nothing_else() {
+    let scenario = Scenario::load("ok-full");
+    let directory = TempDir::new().expect("temp dir");
+    let path = directory.path().join("auth.json");
+
+    for body in ["{\"tokens\":{", "{\"tokens\":{\"account_id\":\"x\"}}"] {
+        std::fs::write(&path, body).expect("write credential");
+        let mut account = scenario.account();
+        account.credential.name = Some(path.display().to_string());
+        let previous = Snapshot::unrefreshed(&account);
+        let replay = scenario.replay();
+
+        let snapshot = fetch(&account, &previous, &replay, now());
+
+        assert_eq!(snapshot.status, Status::Misconfigured);
+        assert!(replay.requests().is_empty(), "a bad credential is not sent");
+        let message = &snapshot.error.as_ref().expect("error").message;
+        assert!(
+            message.contains(&path.display().to_string()),
+            "the path is needed for diagnosis: {message}"
+        );
+        assert!(!message.contains("tokens"), "no file content: {message}");
+    }
+}
+
+// ADP-22
+#[test]
+fn adp_22_a_missing_account_id_only_drops_that_header() {
+    let directory = TempDir::new().expect("temp dir");
+    let account = credential(
+        &directory,
+        r#"{"tokens":{"access_token":"redacted-access-token"}}"#,
+    );
+    let previous = Snapshot::unrefreshed(&account);
+    let replay = Scenario::load("ok-full").replay();
+
+    let snapshot = fetch(&account, &previous, &replay, now());
+
+    assert_eq!(snapshot.status, Status::Ok);
+    assert_eq!(snapshot.windows.len(), 2);
+    let requests = replay.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.header_value("ChatGPT-Account-ID"), None);
+        assert_eq!(
+            request.header_value("Authorization"),
+            Some("Bearer redacted-access-token")
+        );
+        assert!(request.header_value("User-Agent").is_some());
+    }
+}
+
+// ADP-23
+#[test]
+fn adp_23_an_html_proxy_page_is_unavailable_and_truncated() {
+    let earlier = run("ok-full");
+    let later = run_later("not-json", &earlier);
+    let snapshot = &later.snapshot;
+
+    assert_eq!(snapshot.status, Status::Unavailable);
+    assert_eq!(snapshot.observed_at, earlier.snapshot.observed_at);
+    assert_eq!(later.replay.requests().len(), 1);
+
+    let message = &snapshot.error.as_ref().expect("error").message;
+    assert!(
+        message.chars().count() <= 200,
+        "{}",
+        message.chars().count()
+    );
+    assert!(
+        !message.contains("</html>"),
+        "the page is truncated: {message}"
+    );
+    assert!(
+        message.chars().count()
+            < std::fs::read_to_string(support::fixture("not-json", "usage.json"))
+                .expect("fixture body")
+                .chars()
+                .count(),
+        "only a snippet of the page is printed: {message}"
+    );
+}
+
+// ADP-24
+#[test]
+fn adp_24_a_500_and_a_timeout_are_both_unavailable_but_distinguishable() {
+    let earlier = run("ok-full");
+    let server_error = run_later("http-500", &earlier);
+    assert_eq!(server_error.snapshot.status, Status::Unavailable);
+    assert_eq!(
+        server_error.snapshot.observed_at,
+        earlier.snapshot.observed_at
+    );
+    assert_eq!(server_error.replay.requests().len(), 1);
+
+    let replay = Replay::failing(HttpError::Timeout);
+    let timeout = fetch(
+        &earlier.account,
+        &earlier.snapshot,
+        &replay,
+        at("2026-11-13T01:00:00Z"),
+    );
+    assert_eq!(timeout.status, Status::Unavailable);
+    assert_eq!(timeout.observed_at, earlier.snapshot.observed_at);
+
+    let server_message = &server_error.snapshot.error.as_ref().expect("error").message;
+    let timeout_message = &timeout.error.as_ref().expect("error").message;
+    assert_ne!(server_message, timeout_message);
+    assert!(server_message.contains("500"), "{server_message}");
+    assert!(timeout_message.contains("timed out"), "{timeout_message}");
+    for message in [server_message, timeout_message] {
+        assert!(!message.contains("redacted-access-token"), "{message}");
+    }
+}
+
+// ADP-25
+#[test]
+fn adp_25_identifiers_echoed_by_the_provider_are_placeholders() {
+    let earlier = run("ok-full");
+    let later = run_later("auth-401-token-expired", &earlier);
+    let snapshot = &later.snapshot;
+    let message = &snapshot.error.as_ref().expect("error").message;
+    let json = serde_json::to_string(snapshot).expect("json");
+
+    let body: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(support::fixture("auth-401-token-expired", "usage.json"))
+            .expect("fixture body"),
+    )
+    .expect("fixture json");
+    let detail = &body["error"];
+
+    let secrets = [
+        "user@example.com",
+        detail["authorization"]
+            .as_str()
+            .expect("authorization")
+            .trim_start_matches("Bearer "),
+        detail["cookie"].as_str().expect("cookie"),
+        detail["echoed"].as_str().expect("echoed"),
+    ];
+    for secret in secrets {
+        assert!(!message.contains(secret), "{secret} leaked: {message}");
+        assert!(!json.contains(secret), "{secret} leaked: {json}");
+    }
+
+    assert!(message.contains("[redacted-email]"), "{message}");
+    assert!(message.contains("[redacted-token]"), "{message}");
+}
+
+#[test]
+fn every_identifier_class_is_rewritten_in_a_provider_error() {
+    let scenario = Scenario::load("ok-full");
+    let account = scenario.account();
+    let previous = Snapshot::unrefreshed(&account);
+    let opaque = "Ab3".repeat(9);
+    let jwt = synthetic_jwt(now().as_second() + 3_600);
+    let email = "operator@example.com";
+    let cookie = "session=a1b2c3d4e5f6";
+    let key = format!("sk-live-{opaque}");
+    let body = format!(
+        r#"{{"error":{{"message":"Bearer {jwt} {email}","cookie":"{cookie}","api_key":"{key}"}}}}"#
+    );
+    let replay = Replay::new(vec![Ok(HttpResponse::new(401, body))]);
+
+    let snapshot = fetch(&account, &previous, &replay, now());
+    let message = &snapshot.error.as_ref().expect("error").message;
+
+    assert!(message.chars().count() <= 200, "{message}");
+    for secret in [jwt.as_str(), email, cookie, key.as_str(), "a1b2c3d4e5f6"] {
+        assert!(!message.contains(secret), "{secret} leaked: {message}");
+    }
+    for placeholder in [
+        "[redacted-token]",
+        "[redacted-email]",
+        "[redacted-cookie]",
+        "[redacted-key]",
+    ] {
+        assert!(
+            message.contains(placeholder),
+            "{placeholder} missing: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_success_body_is_unavailable_and_keeps_the_numbers() {
+    let earlier = run("ok-full");
+    let replay = Replay::new(vec![Ok(HttpResponse::new(200, "<html>maintenance</html>"))]);
+
+    let snapshot = fetch(
+        &earlier.account,
+        &earlier.snapshot,
+        &replay,
+        at("2026-11-13T01:00:00Z"),
+    );
+
+    assert_eq!(snapshot.status, Status::Unavailable);
+    assert_eq!(snapshot.observed_at, earlier.snapshot.observed_at);
+    assert_eq!(snapshot.windows.len(), 2);
+    assert_eq!(replay.requests().len(), 1);
+    let message = &snapshot.error.as_ref().expect("error").message;
+    assert!(!message.contains("maintenance"), "{message}");
 }

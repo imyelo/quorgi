@@ -1,0 +1,1 @@
+{"error":{"code":"token_expired","authorization":"Bearer {{TOKEN_m5n3d2jw}}","message":"token expired for user@example.com","cookie":"{{SECRET_2sgx6zhr}}","echoed":"redacted-access-token"}}
