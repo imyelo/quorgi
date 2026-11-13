@@ -1,0 +1,32 @@
+{
+  "plan_type": "pro",
+  "rate_limit": {
+    "allowed": true,
+    "limit_reached": false,
+    "primary_window": {
+      "used_percent": "42.5",
+      "limit_window_seconds": "18000",
+      "reset_after_seconds": "3600",
+      "reset_at": "1762995600"
+    },
+    "secondary_window": {
+      "used_percent": "71",
+      "limit_window_seconds": "604800",
+      "reset_after": "43200.0"
+    }
+  },
+  "additional_rate_limits": [
+    {
+      "limit_name": "Broken",
+      "rate_limit": {
+        "primary_window": {
+          "used_percent": "n/a",
+          "limit_window_seconds": "many",
+          "reset_at": false
+        }
+      }
+    }
+  ],
+  "credits": { "has_credits": true, "unlimited": false, "balance": "12.5" },
+  "rate_limit_reset_credits": { "available_count": "2" }
+}

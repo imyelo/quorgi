@@ -1,0 +1,50 @@
+{
+  "credits": [
+    {
+      "id": "redacted-card-id",
+      "reset_type": "codex_rate_limits",
+      "is_supported_by_plan": true,
+      "status": "available",
+      "granted_at": "2026-10-31T19:52:06.243900Z",
+      "expires_at": "2026-11-30T19:52:06.243900Z",
+      "redeem_started_at": null,
+      "redeemed_at": null,
+      "profile_image_url": "redacted-url",
+      "profile_user_id": null,
+      "title": "Full reset",
+      "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+    },
+    {
+      "id": "redacted-card-id",
+      "reset_type": "codex_rate_limits",
+      "is_supported_by_plan": true,
+      "status": "available",
+      "granted_at": "2026-11-01T22:27:18.063375Z",
+      "expires_at": "2026-12-01T22:27:18.063375Z",
+      "redeem_started_at": null,
+      "redeemed_at": null,
+      "profile_image_url": "redacted-url",
+      "profile_user_id": null,
+      "title": "Full reset",
+      "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+    },
+    {
+      "id": "redacted-card-id",
+      "reset_type": "codex_rate_limits",
+      "is_supported_by_plan": true,
+      "status": "available",
+      "granted_at": "2026-11-12T22:22:18.471222Z",
+      "expires_at": "2026-12-12T22:22:18.471222Z",
+      "redeem_started_at": null,
+      "redeemed_at": null,
+      "profile_image_url": "redacted-url",
+      "profile_user_id": null,
+      "title": "Full reset",
+      "description": "Thanks for using Codex! You've been granted one free rate limit reset."
+    }
+  ],
+  "available_count": 3,
+  "total_earned_count": 0,
+  "immediate_reset_purchase_eligible": false,
+  "history_enabled": true
+}

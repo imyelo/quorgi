@@ -1,0 +1,13 @@
+synthetic = false
+recorded = true
+recorded_on = "2026-11-13"
+source = "one live refresh against chatgpt.com/backend-api on 2026-11-13; the two bodies this adapter reads, scrubbed"
+plan_at_capture = "prolite"
+windows_at_capture = 1
+reset_cards_at_capture = 3
+cards_with_expiry_at_capture = 3
+http_status = 200
+reset_cards_status = 200
+redaction = "emails to user@example.invalid; UUIDs to 00000000-0000-4000-8000-000000000000; user_id and profile_user_id values dropped in place with their keys kept; opaque card ids to redacted-card-id; avatar URLs to redacted-url"
+note = "A real capture, not a design example. Balance arrived as the string \"0\"; the plan sends one 7-day primary window and a null secondary. Read ticket 08 before re-recording."
+referenced_by = ["REC-01", "REC-02"]

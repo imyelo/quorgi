@@ -22,11 +22,15 @@
 //! `token_expired` is `unauthenticated`, a 429 is `rate_limited`, and everything
 //! else — 5xx, a transport error, a timeout, a malformed success body — is
 //! `unavailable`. No mapping erases what the last good refresh observed.
+//!
+//! Numeric fields are read leniently (PRD C26): providers send the same value as a
+//! JSON number or as a string holding one, and one unreadable value becomes unknown
+//! rather than failing the whole body.
 
 use std::collections::HashSet;
 
 use jiff::Timestamp;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use toml_edit::Item;
 
 use quorgi_core::config::ProviderConfig;
@@ -388,6 +392,66 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The parsed numeric value of a JSON scalar, or `None` when it is not a number.
+///
+/// A string is read as a number because real responses carry values that way; a
+/// non-finite result is unknown, never a value.
+fn number_value(value: &serde_json::Value) -> Option<f64> {
+    let parsed = match value {
+        serde_json::Value::Number(number) => number.as_f64(),
+        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    parsed.is_finite().then_some(parsed)
+}
+
+/// A numeric field as `f64`: number or numeric string, anything else unknown.
+fn lenient_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(number_value))
+}
+
+/// An integral value from the same lenient reading. A fractional or out-of-range
+/// number is unknown: seconds and counts are not rounded into something else.
+fn whole_value(value: &serde_json::Value) -> Option<f64> {
+    number_value(value).filter(|number| number.fract() == 0.0)
+}
+
+fn lenient_seconds<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(whole_value)
+        .and_then(|number| (number >= 0.0 && number <= u64::MAX as f64).then_some(number as u64)))
+}
+
+fn lenient_epoch<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().and_then(whole_value).and_then(|number| {
+        (number >= i64::MIN as f64 && number <= i64::MAX as f64).then_some(number as i64)
+    }))
+}
+
+fn lenient_count<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(whole_value)
+        .and_then(|number| (number >= 0.0 && number <= u32::MAX as f64).then_some(number as u32)))
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct UsageResponse {
     plan_type: Option<String>,
@@ -407,12 +471,19 @@ struct RateLimit {
 
 #[derive(Debug, Default, Clone, Deserialize)]
 struct WindowPayload {
+    #[serde(default, deserialize_with = "lenient_number")]
     used_percent: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_number")]
     used: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_number")]
     limit: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_seconds")]
     limit_window_seconds: Option<u64>,
+    #[serde(default, deserialize_with = "lenient_number")]
     reset_after: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_number")]
     reset_after_seconds: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_epoch")]
     reset_at: Option<i64>,
     starts_at: Option<String>,
     expires_at: Option<String>,
@@ -439,12 +510,14 @@ struct AdditionalLimit {
 
 #[derive(Debug, Default, Deserialize)]
 struct Credits {
+    #[serde(default, deserialize_with = "lenient_number")]
     balance: Option<f64>,
     unlimited: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct ResetCredits {
+    #[serde(default, deserialize_with = "lenient_count")]
     available_count: Option<u32>,
 }
 

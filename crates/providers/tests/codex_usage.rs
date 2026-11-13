@@ -415,6 +415,62 @@ fn an_empty_response_is_a_successful_empty_snapshot() {
     assert_eq!(run.replay.requests().len(), 1);
 }
 
+// ADP-28
+#[test]
+fn numeric_fields_sent_as_strings_are_read_as_numbers() {
+    let run = run("ok-string-numbers");
+    let snapshot = &run.snapshot;
+
+    assert_eq!(snapshot.status, Status::Ok);
+    assert_eq!(snapshot.plan.as_deref(), Some("pro"));
+    assert!(snapshot.error.is_none());
+
+    assert_eq!(snapshot.windows.len(), 3);
+    let primary = &snapshot.windows[0];
+    assert_eq!(primary.id, "5h");
+    assert_eq!(primary.duration_secs, Some(18_000));
+    assert_eq!(primary.used_percent, Some(42.5));
+    assert_eq!(
+        primary.remaining_percent,
+        Some(57.5),
+        "a string percentage is a percentage, not an unknown"
+    );
+    assert_eq!(primary.resets_at, Some(at("2025-11-13T01:00:00Z")));
+
+    let secondary = &snapshot.windows[1];
+    assert_eq!(secondary.duration_secs, Some(604_800));
+    assert_eq!(secondary.used_percent, Some(71.0));
+
+    assert_eq!(
+        snapshot.balance.as_ref().map(|balance| balance.value),
+        Some(12.5),
+        "a string balance is the balance"
+    );
+    assert_eq!(
+        snapshot.reset_cards.as_ref().map(|cards| cards.count),
+        Some(2)
+    );
+}
+
+// ADP-29
+#[test]
+fn an_unreadable_numeric_field_is_unknown_not_a_failed_body() {
+    let run = run("ok-string-numbers");
+    let broken = run
+        .snapshot
+        .windows
+        .iter()
+        .find(|window| window.name == "Broken")
+        .expect("the additional window is kept");
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    assert_eq!(broken.duration_secs, None);
+    assert_eq!(broken.used_percent, None);
+    assert_eq!(broken.remaining_percent, None);
+    assert_eq!(broken.resets_at, None);
+    assert_eq!(run.snapshot.windows.len(), 3, "the window itself survives");
+}
+
 // A file credential without a token is misconfigured and never reaches the network.
 #[test]
 fn a_credential_without_a_token_is_misconfigured_and_sends_nothing() {

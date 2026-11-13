@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; the shape observed live on 2026-11-13 is numeric fields sent as JSON strings, and one unreadable field must not fail the body"
+http_status = 200
+referenced_by = ["ADP-28", "ADP-29"]
