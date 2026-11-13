@@ -1,0 +1,463 @@
+//! Behaviour of `quorgi get` as a process: stdout, stderr and exit code.
+//!
+//! Every test runs the real binary against a temporary `QUORGI_HOME`, so no test
+//! reads a real config, a real cache, or a real credential.
+
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use tempfile::TempDir;
+
+struct Output {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(home: &Path, arguments: &[&str]) -> Output {
+    run_with(home, arguments, &[])
+}
+
+fn run_with(home: &Path, arguments: &[&str], environment: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_quorgi"));
+    command
+        .args(arguments)
+        .env("QUORGI_HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME");
+
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+
+    let output = command.output().expect("running the quorgi binary");
+
+    Output {
+        code: output.status.code().expect("the binary exits with a code"),
+        stdout: String::from_utf8(output.stdout).expect("utf8 on stdout"),
+        stderr: String::from_utf8(output.stderr).expect("utf8 on stderr"),
+    }
+}
+
+fn temp_home() -> TempDir {
+    TempDir::new().expect("temp dir")
+}
+
+fn write_config(home: &Path, body: &str) -> std::path::PathBuf {
+    let path = home.join("config.toml");
+    fs::write(&path, body).expect("write config");
+    path
+}
+
+const TWO_ACCOUNTS: &str = r#"
+[[accounts]]
+id = "codex-work"
+provider = "codex"
+
+[[accounts]]
+id = "codex-home"
+provider = "codex"
+"#;
+
+#[test]
+fn no_config_at_all_is_an_empty_envelope_and_a_hint() {
+    let home = temp_home();
+
+    let output = run(home.path(), &["get", "--json"]);
+
+    assert_eq!(output.code, 0);
+    assert_eq!(output.stdout, "{\"schema_version\":1,\"accounts\":[]}\n");
+    assert_eq!(
+        output.stderr.lines().count(),
+        1,
+        "one hint line, got: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.starts_with("hint:"),
+        "stderr: {}",
+        output.stderr
+    );
+}
+
+#[test]
+fn accounts_keep_config_order_and_carry_no_order_field() {
+    let home = temp_home();
+    write_config(home.path(), TWO_ACCOUNTS);
+
+    let output = run(home.path(), &["get", "--json"]);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+
+    let value: serde_json::Value = serde_json::from_str(&output.stdout).expect("json on stdout");
+    let accounts = value["accounts"].as_array().expect("accounts array");
+    let ids: Vec<&str> = accounts
+        .iter()
+        .map(|account| account["account"].as_str().expect("account id"))
+        .collect();
+
+    assert_eq!(ids, ["codex-work", "codex-home"]);
+    assert!(accounts[0].get("order").is_none());
+}
+
+#[test]
+fn an_unrefreshed_account_has_exactly_the_contract_shape() {
+    let home = temp_home();
+    write_config(
+        home.path(),
+        "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\n",
+    );
+
+    let output = run(home.path(), &["get", "--json"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        concat!(
+            "{\"schema_version\":1,\"accounts\":[{",
+            "\"account\":\"codex-work\",",
+            "\"provider\":\"codex\",",
+            "\"status\":\"unavailable\",",
+            "\"plan\":null,",
+            "\"windows\":[],",
+            "\"balance\":null,",
+            "\"reset_cards\":null,",
+            "\"observed_at\":null,",
+            "\"source_time\":null,",
+            "\"age_secs\":null,",
+            "\"stale\":false,",
+            "\"error\":null",
+            "}]}\n",
+        )
+    );
+}
+
+#[test]
+fn a_syntax_error_names_the_file_and_the_line() {
+    let home = temp_home();
+    let path = write_config(
+        home.path(),
+        "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\nenabled = \n",
+    );
+
+    let output = run(home.path(), &["get", "--json"]);
+
+    assert_eq!(output.code, 2);
+    assert!(output.stdout.is_empty(), "stdout: {}", output.stdout);
+    assert!(
+        output.stderr.contains(&path.display().to_string()),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("line: 4"),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("field:"),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stderr.contains("codex-work"),
+        "the document must not be echoed: {}",
+        output.stderr
+    );
+}
+
+#[test]
+fn an_unknown_provider_names_the_field_the_value_and_the_line() {
+    let home = temp_home();
+    let path = write_config(
+        home.path(),
+        "[[accounts]]\nid = \"glm-work\"\nprovider = \"zai\"\n",
+    );
+
+    let output = run(home.path(), &["get", "--json"]);
+
+    assert_eq!(output.code, 2);
+    assert!(output.stdout.is_empty(), "stdout: {}", output.stdout);
+    assert!(
+        output.stderr.contains(&path.display().to_string()),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("line: 3"),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("accounts[0].provider"),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(output.stderr.contains("zai"), "stderr: {}", output.stderr);
+}
+
+#[test]
+fn a_file_credential_without_a_name_is_rejected() {
+    let home = temp_home();
+    let path = write_config(
+        home.path(),
+        concat!(
+            "[[accounts]]\n",
+            "id = \"codex-work\"\n",
+            "provider = \"codex\"\n",
+            "credential = { kind = \"file\" }\n",
+        ),
+    );
+
+    let output = run(home.path(), &["get", "--json"]);
+
+    assert_eq!(output.code, 2);
+    assert!(output.stdout.is_empty(), "stdout: {}", output.stdout);
+    assert!(
+        output.stderr.contains(&path.display().to_string()),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("line: 4"),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("accounts[0].credential.name"),
+        "stderr: {}",
+        output.stderr
+    );
+}
+
+#[test]
+fn an_unknown_account_exits_2_and_lists_the_configured_ids() {
+    let home = temp_home();
+    write_config(home.path(), TWO_ACCOUNTS);
+
+    let output = run(home.path(), &["get", "nosuch", "--json"]);
+
+    assert_eq!(output.code, 2);
+    assert!(output.stdout.is_empty(), "stdout: {}", output.stdout);
+    assert!(
+        output.stderr.contains("nosuch"),
+        "stderr: {}",
+        output.stderr
+    );
+    assert!(
+        output.stderr.contains("codex-work") && output.stderr.contains("codex-home"),
+        "stderr: {}",
+        output.stderr
+    );
+}
+
+#[test]
+fn an_account_argument_selects_a_single_account() {
+    let home = temp_home();
+    write_config(home.path(), TWO_ACCOUNTS);
+
+    let output = run(home.path(), &["get", "codex-home", "--json"]);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+
+    let value: serde_json::Value = serde_json::from_str(&output.stdout).expect("json on stdout");
+    let accounts = value["accounts"].as_array().expect("accounts array");
+
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(accounts[0]["account"], "codex-home");
+}
+
+#[test]
+fn a_disabled_account_is_not_listed_but_can_be_asked_for_by_id() {
+    let home = temp_home();
+    write_config(
+        home.path(),
+        concat!(
+            "[[accounts]]\n",
+            "id = \"codex-work\"\n",
+            "provider = \"codex\"\n",
+            "enabled = false\n",
+        ),
+    );
+
+    let listed = run(home.path(), &["get", "--json"]);
+    assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
+    assert_eq!(listed.stdout, "{\"schema_version\":1,\"accounts\":[]}\n");
+
+    let asked = run(home.path(), &["get", "codex-work", "--json"]);
+    assert_eq!(asked.code, 0, "stderr: {}", asked.stderr);
+    assert!(
+        asked.stdout.contains("\"account\":\"codex-work\""),
+        "stdout: {}",
+        asked.stdout
+    );
+}
+
+#[test]
+fn cached_only_reports_an_unrefreshed_account_without_numbers() {
+    let home = temp_home();
+    write_config(
+        home.path(),
+        "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\n",
+    );
+
+    let output = run(home.path(), &["get", "--cached-only", "--json"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let value: serde_json::Value = serde_json::from_str(&output.stdout).expect("json on stdout");
+    let account = &value["accounts"][0];
+
+    assert_eq!(account["account"], "codex-work");
+    assert_eq!(account["status"], "unavailable");
+    assert_eq!(account["windows"], serde_json::json!([]));
+    assert_eq!(account["observed_at"], serde_json::Value::Null);
+    assert_eq!(account["age_secs"], serde_json::Value::Null);
+    assert_eq!(account["stale"], serde_json::json!(false));
+}
+
+#[test]
+fn quorgi_home_relocates_config_cache_and_state() {
+    let temp = temp_home();
+    let elsewhere = temp_home();
+    write_config(temp.path(), TWO_ACCOUNTS);
+    fs::write(
+        elsewhere.path().join("config.toml"),
+        "[[accounts]]\nid = \"xdg-account\"\nprovider = \"codex\"\n",
+    )
+    .expect("write the decoy config");
+
+    let output = run_with(
+        temp.path(),
+        &["get", "--json"],
+        &[("XDG_CONFIG_HOME", elsewhere.path())],
+    );
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert!(
+        output.stdout.contains("codex-work"),
+        "stdout: {}",
+        output.stdout
+    );
+    assert!(
+        !output.stdout.contains("xdg-account"),
+        "the XDG config must be ignored: {}",
+        output.stdout
+    );
+    assert!(
+        temp.path().join("cache").is_dir(),
+        "cache under QUORGI_HOME"
+    );
+    assert!(
+        temp.path().join("state").is_dir(),
+        "state under QUORGI_HOME"
+    );
+    assert!(
+        !temp.path().join("secrets.toml").exists(),
+        "the secret store must not be created by a read"
+    );
+}
+
+#[test]
+fn no_credential_path_or_value_reaches_the_output() {
+    let home = temp_home();
+    write_config(
+        home.path(),
+        concat!(
+            "[[accounts]]\n",
+            "id = \"codex-file\"\n",
+            "provider = \"codex\"\n",
+            "credential = { kind = \"file\", name = \"/nonexistent/quorgi-test-credential-SECRET.json\" }\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"codex-env\"\n",
+            "provider = \"codex\"\n",
+            "credential = { kind = \"env\", name = \"QUORGI_TEST_SECRET_ENV_NAME\" }\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"codex-secret\"\n",
+            "provider = \"codex\"\n",
+            "credential = { kind = \"secret\", name = \"QUORGI_TEST_SECRET_STORE_KEY\" }\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"codex-none\"\n",
+            "provider = \"codex\"\n",
+            "credential = { kind = \"none\" }\n",
+        ),
+    );
+
+    let output = run(home.path(), &["get", "--json"]);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+
+    for secret in [
+        "/nonexistent/quorgi-test-credential-SECRET.json",
+        "quorgi-test-credential-SECRET.json",
+        "QUORGI_TEST_SECRET_ENV_NAME",
+        "QUORGI_TEST_SECRET_STORE_KEY",
+    ] {
+        assert!(
+            !output.stdout.contains(secret),
+            "{secret} leaked to stdout: {}",
+            output.stdout
+        );
+        assert!(
+            !output.stderr.contains(secret),
+            "{secret} leaked to stderr: {}",
+            output.stderr
+        );
+    }
+
+    let value: serde_json::Value = serde_json::from_str(&output.stdout).expect("json on stdout");
+    let accounts = value["accounts"].as_array().expect("accounts array");
+    assert_eq!(accounts.len(), 4, "all four credential kinds are listed");
+    assert_eq!(accounts[0]["status"], "misconfigured");
+    assert_eq!(accounts[1]["status"], "unavailable");
+    assert_eq!(accounts[2]["status"], "unavailable");
+    assert_eq!(accounts[3]["status"], "unavailable");
+}
+
+#[test]
+fn a_readable_file_credential_stays_unavailable_not_misconfigured() {
+    let home = temp_home();
+    let credential = home.path().join("credential.json");
+    fs::write(&credential, "{}").expect("write a fake credential");
+    write_config(
+        home.path(),
+        &format!(
+            "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\ncredential = {{ kind = \"file\", name = \"{}\" }}\n",
+            credential.display()
+        ),
+    );
+
+    let output = run(home.path(), &["get", "--json"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert!(
+        output.stdout.contains("\"status\":\"unavailable\""),
+        "stdout: {}",
+        output.stdout
+    );
+    assert!(
+        !output.stdout.contains("credential.json"),
+        "stdout: {}",
+        output.stdout
+    );
+}
+
+#[test]
+fn the_text_output_is_one_line_per_account() {
+    let home = temp_home();
+    write_config(home.path(), TWO_ACCOUNTS);
+
+    let output = run(home.path(), &["get"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stdout,
+        "codex-work  unavailable\ncodex-home  unavailable\n"
+    );
+    assert!(
+        !output.stdout.contains('\u{1b}'),
+        "no escape bytes: {}",
+        output.stdout
+    );
+}
