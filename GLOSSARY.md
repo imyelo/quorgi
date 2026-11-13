@@ -56,6 +56,10 @@ _Avoid_: voucher, coupon
 Any host that shows or consumes quorgi's output — a terminal, a tab bar, a panel, an agent, an editor.
 _Avoid_: carrier, host, UI
 
+**Refresh**:
+One coordinated attempt to bring one account's snapshot up to date. It may issue several provider requests, and it is the unit that locks, minimum intervals and backoff are measured in.
+_Avoid_: poll, fetch, update, sync
+
 **Request coordination**:
 The shared arbitration that keeps several surfaces from querying the same account at once, and that remembers when each account was last attempted.
 _Avoid_: rate limiter, scheduler, daemon
