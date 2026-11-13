@@ -1,0 +1,5 @@
+synthetic = true
+note = "synthetic, not recorded; built from the documented Codex usage and reset-credit response shapes"
+http_status = 200
+reset_cards_status = 200
+referenced_by = ["ADP-14"]

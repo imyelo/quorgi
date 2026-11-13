@@ -1,8 +1,12 @@
 //! Fixture replay for adapter tests.
 //!
-//! A scenario directory holds a synthetic `usage.json`, an `auth.json` with fixed
-//! placeholders, and a `meta.toml` that records the HTTP status. Nothing here
-//! touches a real credential or a real provider.
+//! A scenario directory holds a synthetic `usage.json`, an optional `reset-cards.json`
+//! for the detail endpoint, an `auth.json` with fixed placeholders, and a `meta.toml`
+//! that records the HTTP status of each. Nothing here touches a real credential or a
+//! real provider.
+//!
+//! A scenario without `reset-cards.json` queues no detail response: the adapter's
+//! second call then fails, which is the count-only degradation, not a fixture error.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -17,6 +21,8 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 pub struct Scenario {
     pub status: u16,
     pub body: Vec<u8>,
+    pub reset_cards_status: u16,
+    pub reset_cards_body: Option<Vec<u8>>,
     pub auth_path: PathBuf,
 }
 
@@ -27,15 +33,19 @@ impl Scenario {
             .unwrap_or_else(|error| panic!("reading {name}/usage.json: {error}"));
         let meta = std::fs::read_to_string(dir.join("meta.toml"))
             .unwrap_or_else(|error| panic!("reading {name}/meta.toml: {error}"));
-        let status = meta
-            .lines()
-            .find_map(|line| line.strip_prefix("http_status = "))
-            .and_then(|value| value.trim().parse().ok())
+        let status = meta_value(&meta, "http_status")
+            .and_then(|value| value.parse().ok())
             .unwrap_or(200);
+        let reset_cards_status = meta_value(&meta, "reset_cards_status")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(200);
+        let reset_cards_body = std::fs::read(dir.join("reset-cards.json")).ok();
 
         Self {
             status,
             body,
+            reset_cards_status,
+            reset_cards_body,
             auth_path: dir.join("auth.json"),
         }
     }
@@ -62,9 +72,23 @@ impl Scenario {
         account
     }
 
+    /// The queued answers of one refresh: usage, then the detail response if the
+    /// scenario has one.
     pub fn replay(&self) -> Replay {
-        Replay::new(vec![Ok(HttpResponse::new(self.status, self.body.clone()))])
+        let mut responses = vec![Ok(HttpResponse::new(self.status, self.body.clone()))];
+        if let Some(body) = &self.reset_cards_body {
+            responses.push(Ok(HttpResponse::new(self.reset_cards_status, body.clone())));
+        }
+        Replay::new(responses)
     }
+}
+
+fn meta_value<'a>(meta: &'a str, key: &str) -> Option<&'a str> {
+    meta.lines().find_map(|line| {
+        line.strip_prefix(key)
+            .and_then(|rest| rest.strip_prefix(" = "))
+            .map(str::trim)
+    })
 }
 
 pub struct Replay {

@@ -1,7 +1,7 @@
 //! Adapter behaviour against synthetic fixture responses.
 //!
-//! Each case asserts the snapshot quorgi would store and the request that was
-//! actually made. A refresh issues exactly one request in this ticket.
+//! Each case asserts the snapshot quorgi would store and the requests that were
+//! actually made. A refresh issues one request without reset-card detail, two with it.
 
 mod support;
 
@@ -55,6 +55,20 @@ fn run_with_base(scenario_name: &str, base: &str) -> Run {
     }
 }
 
+/// Runs one refresh on top of an earlier snapshot, as a later refresh does.
+fn run_after(scenario_name: &str, previous: Snapshot) -> Run {
+    let scenario = Scenario::load(scenario_name);
+    let account = scenario.account();
+    let replay = scenario.replay();
+    let snapshot = fetch(&account, &previous, &replay, now());
+
+    Run {
+        snapshot,
+        replay,
+        account,
+    }
+}
+
 // ADP-01
 #[test]
 fn a_full_response_becomes_windows_balance_and_cards() {
@@ -84,23 +98,21 @@ fn a_full_response_becomes_windows_balance_and_cards() {
 
     let cards = snapshot.reset_cards.as_ref().expect("reset cards");
     assert_eq!(cards.count, 2);
-    assert!(
-        cards.cards.is_none(),
-        "detail belongs to ticket 04, not this refresh"
-    );
+    let cards = cards.cards.as_ref().expect("card detail");
+    assert_eq!(cards.len(), 2);
 
     assert_eq!(snapshot.observed_at, Some(now()));
     assert_eq!(snapshot.source_time, Some(at("2026-11-12T23:59:30Z")));
-    assert_eq!(run.replay.requests().len(), 1);
+    assert_eq!(run.replay.requests().len(), 2);
 }
 
 // ADP-02
 #[test]
-fn the_request_carries_the_token_the_account_id_and_a_quorgi_user_agent() {
+fn the_requests_carry_the_token_the_account_id_and_a_quorgi_user_agent() {
     let run = run("ok-full");
     let requests = run.replay.requests();
 
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     let request = &requests[0];
     assert_eq!(request.url, "https://chatgpt.com/backend-api/wham/usage");
     assert_eq!(
@@ -118,21 +130,46 @@ fn the_request_carries_the_token_the_account_id_and_a_quorgi_user_agent() {
         "headers: {:?}",
         request.headers
     );
+
+    let detail = &requests[1];
+    assert_eq!(
+        detail.url,
+        "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+    );
+    assert_eq!(
+        detail.header_value("Authorization"),
+        Some("Bearer redacted-access-token")
+    );
+    assert_eq!(
+        detail.header_value("ChatGPT-Account-ID"),
+        Some("00000000-0000-4000-8000-000000000000")
+    );
+    assert_eq!(
+        detail.header_value("User-Agent"),
+        request.header_value("User-Agent")
+    );
 }
 
 // ADP-03
 #[test]
 fn the_official_host_keeps_backend_api_and_a_relay_gets_the_relay_path() {
     let official = run_with_base("ok-full", "https://chat.openai.com/backend-api");
+    let requests = official.replay.requests();
     assert_eq!(
-        official.replay.requests()[0].url,
+        requests[0].url,
         "https://chat.openai.com/backend-api/wham/usage"
+    );
+    assert_eq!(
+        requests[1].url,
+        "https://chat.openai.com/backend-api/wham/rate-limit-reset-credits"
     );
 
     let relay = run_with_base("ok-full", "https://relay.example.com");
+    let requests = relay.replay.requests();
+    assert_eq!(requests[0].url, "https://relay.example.com/api/codex/usage");
     assert_eq!(
-        relay.replay.requests()[0].url,
-        "https://relay.example.com/api/codex/usage"
+        requests[1].url,
+        "https://relay.example.com/api/codex/rate-limit-reset-credits"
     );
 }
 
@@ -255,6 +292,104 @@ fn credit_values_are_kept_exactly() {
     );
 }
 
+// ADP-14
+#[test]
+fn reset_card_detail_carries_expiry_and_raw_status() {
+    let run = run("ok-reset-cards");
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    assert!(run.snapshot.error.is_none());
+
+    let reset_cards = run.snapshot.reset_cards.as_ref().expect("reset cards");
+    assert_eq!(reset_cards.count, 2);
+    let cards = reset_cards.cards.as_ref().expect("card detail");
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].expires_at, Some(at("2026-12-01T00:00:00Z")));
+    assert_eq!(cards[0].status, "available");
+    assert_eq!(
+        cards[1].expires_at, None,
+        "a null expiry means it never expires"
+    );
+    assert_eq!(cards[1].status, "available");
+
+    assert_eq!(run.replay.requests().len(), 2);
+}
+
+// ADP-15
+#[test]
+fn a_failed_detail_call_keeps_the_count_and_leaves_the_cards_unknown() {
+    let previous = run("ok-full").snapshot;
+    assert!(
+        previous
+            .reset_cards
+            .as_ref()
+            .and_then(|cards| cards.cards.as_ref())
+            .is_some(),
+        "the earlier refresh did have detail"
+    );
+
+    let run = run_after("reset-cards-500", previous);
+    let snapshot = &run.snapshot;
+
+    assert_eq!(snapshot.status, Status::Ok);
+    assert!(snapshot.error.is_none());
+    let cards = snapshot.reset_cards.as_ref().expect("reset cards");
+    assert_eq!(cards.count, 2);
+    assert!(
+        cards.cards.is_none(),
+        "a failed detail call means unknown detail, not the previous cards"
+    );
+
+    let requests = run.replay.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].url,
+        "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+    );
+}
+
+// ADP-16
+#[test]
+fn an_empty_detail_list_is_distinct_from_a_failed_detail_call() {
+    let run = run("ok-empty-reset-cards");
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    let cards = run.snapshot.reset_cards.as_ref().expect("reset cards");
+    assert_eq!(cards.count, 2);
+    assert_eq!(
+        cards.cards.as_ref().map(Vec::len),
+        Some(0),
+        "an empty list is known detail, not a failure"
+    );
+}
+
+#[test]
+fn a_detail_timeout_or_malformed_body_degrades_to_the_count_only() {
+    let scenario = Scenario::load("ok-full");
+    let account = scenario.account();
+    let previous = Snapshot::unrefreshed(&account);
+
+    let failures = [
+        Err(HttpError::Timeout),
+        Ok(HttpResponse::new(200, "not json")),
+    ];
+
+    for failure in failures {
+        let replay = Replay::new(vec![
+            Ok(HttpResponse::new(200, scenario.body.clone())),
+            failure,
+        ]);
+        let snapshot = fetch(&account, &previous, &replay, now());
+
+        assert_eq!(snapshot.status, Status::Ok);
+        assert!(snapshot.error.is_none());
+        let cards = snapshot.reset_cards.as_ref().expect("reset cards");
+        assert_eq!(cards.count, 2);
+        assert!(cards.cards.is_none());
+        assert_eq!(replay.requests().len(), 2);
+    }
+}
+
 // ADP-26
 #[test]
 fn fields_outside_the_contract_do_not_create_keys_or_windows() {
@@ -324,6 +459,11 @@ fn a_non_2xx_response_is_unavailable_with_a_short_message() {
     assert!(message.contains("HTTP 500"), "{message}");
     assert!(message.contains("internal error"), "{message}");
     assert!(message.chars().count() <= 200, "{message}");
+    assert_eq!(
+        run.replay.requests().len(),
+        1,
+        "a failed usage call never asks for detail"
+    );
 }
 
 #[test]
@@ -331,6 +471,12 @@ fn a_failed_refresh_keeps_the_previous_values_and_observation_time() {
     let good = run("ok-full");
     let observed = good.snapshot.observed_at;
     let last_window = good.snapshot.windows[0].id.clone();
+    let card_count = good
+        .snapshot
+        .reset_cards
+        .as_ref()
+        .and_then(|cards| cards.cards.as_ref())
+        .map(Vec::len);
 
     let scenario = Scenario::load("http-500");
     let account = scenario.account();
@@ -346,6 +492,15 @@ fn a_failed_refresh_keeps_the_previous_values_and_observation_time() {
     assert_eq!(failed_snapshot.observed_at, observed);
     assert_eq!(failed_snapshot.windows[0].id, last_window);
     assert!(failed_snapshot.error.is_some());
+    assert_eq!(
+        failed_snapshot
+            .reset_cards
+            .as_ref()
+            .and_then(|cards| cards.cards.as_ref())
+            .map(Vec::len),
+        card_count,
+        "a failed refresh keeps the previous card detail"
+    );
 }
 
 #[test]

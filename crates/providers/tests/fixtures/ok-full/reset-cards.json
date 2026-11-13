@@ -1,0 +1,22 @@
+{
+  "credits": [
+    {
+      "id": "reset-card-0001",
+      "reset_type": "manual",
+      "status": "available",
+      "granted_at": "2026-11-01T00:00:00Z",
+      "expires_at": "2026-12-01T00:00:00Z",
+      "title": "Full reset",
+      "description": "One free reset of your active limits"
+    },
+    {
+      "id": "reset-card-0002",
+      "reset_type": "manual",
+      "status": "available",
+      "granted_at": "2026-11-05T00:00:00Z",
+      "expires_at": null,
+      "title": "Full reset",
+      "description": "One free reset of your active limits"
+    }
+  ]
+}

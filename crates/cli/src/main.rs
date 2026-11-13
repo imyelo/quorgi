@@ -204,6 +204,9 @@ fn selected<'a>(config: &'a Config, requested: Option<&str>) -> Result<Vec<&'a A
 
 /// Fetches one account, merges the outcome with what was already known, and stores it.
 ///
+/// One call is one refresh: the adapter may issue one or two requests inside it, and
+/// intervals and locks belong around this call, not around individual requests.
+///
 /// A failed fetch keeps the previous values and the previous `observed_at`; only
 /// the status and the error change. A snapshot is never rewritten with nulls.
 fn refresh_one(

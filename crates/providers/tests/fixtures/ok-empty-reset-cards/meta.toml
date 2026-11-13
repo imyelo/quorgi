@@ -1,0 +1,5 @@
+synthetic = true
+note = "synthetic, not recorded; the usage endpoint is a normal response, the detail endpoint returns an empty credits array"
+http_status = 200
+reset_cards_status = 200
+referenced_by = ["ADP-16"]

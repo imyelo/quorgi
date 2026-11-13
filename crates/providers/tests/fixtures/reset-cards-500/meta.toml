@@ -1,0 +1,5 @@
+synthetic = true
+note = "synthetic, not recorded; the usage endpoint is a normal response, the detail endpoint fails with 500"
+http_status = 200
+reset_cards_status = 500
+referenced_by = ["ADP-15"]

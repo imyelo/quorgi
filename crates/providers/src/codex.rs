@@ -1,9 +1,18 @@
-//! The Codex adapter: one GET, normalised into the domain model.
+//! The Codex adapter: one refresh, one or two GETs, normalised into the domain model.
 //!
 //! Codex exposes a usage endpoint at `/wham/usage` on its own hosts and at
 //! `/api/codex/usage` on relays. The response carries both windows, the plan name,
-//! the credit balance and the number of reset cards. Fetching the reset-card detail
-//! is a later ticket; this adapter issues exactly one request per refresh.
+//! the credit balance and the number of reset cards. When that count is present a
+//! second GET to `/wham/rate-limit-reset-credits` (`/api/codex/rate-limit-reset-credits`
+//! on relays) adds per-card expiry and status.
+//!
+//! A second request is issued only after a successful usage response. A failed detail
+//! call degrades to the count alone: the refresh stays `ok`, keeps its `error: null`
+//! and stores `cards: null`. An empty card list is stored as `cards: []`; the two
+//! states stay distinguishable.
+//!
+//! One [`fetch`] call is one refresh, and a refresh may issue one or two requests.
+//! Callers meter intervals and locks per refresh, never per request.
 //!
 //! Credentials are read, never written (ADR-0001). An unreadable or unparsable
 //! credential is `misconfigured` and produces no request; an expired token is
@@ -16,7 +25,8 @@ use serde::Deserialize;
 use toml_edit::Item;
 
 use quorgi_core::domain::{
-    Account, Balance, CredentialKind, ErrorInfo, ResetCards, Snapshot, Status, Unit, Window,
+    Account, Balance, CredentialKind, ErrorInfo, ResetCard, ResetCards, Snapshot, Status, Unit,
+    Window,
 };
 use quorgi_core::normalise::{
     dedupe_id, duration_id, percentages, slug, timestamp_from_epoch, window_id, window_kind,
@@ -47,6 +57,9 @@ struct Failure {
 
 /// Fetches and normalises one account into the snapshot a surface reads.
 ///
+/// This is the refresh unit: it may issue one request (no reset cards to detail, or a
+/// failed usage call) or two (usage, then reset-card detail).
+///
 /// A failure keeps `previous`'s values and observation time; only the status and
 /// the error change. This is the whole adapter contract.
 pub fn fetch(
@@ -60,18 +73,8 @@ pub fn fetch(
         Err(failure) => return failed(previous, failure),
     };
 
-    let url = usage_url(&base_url(account));
-    let mut request = HttpRequest::get(url)
-        .header(
-            "Authorization",
-            format!("Bearer {}", credentials.access_token),
-        )
-        .header("User-Agent", USER_AGENT);
-    if let Some(account_id) = credentials.account_id.as_deref() {
-        request = request.header("ChatGPT-Account-ID", account_id);
-    }
-
-    let response = match http.execute(&request) {
+    let base = base_url(account);
+    let response = match http.execute(&signed_get(&usage_url(&base), &credentials)) {
         Ok(response) => response,
         Err(error) => {
             return failed(
@@ -114,7 +117,11 @@ pub fn fetch(
         }
     };
 
-    let normalised = normalise(usage, now);
+    let mut normalised = normalise(usage, now);
+    if let Some(reset_cards) = normalised.reset_cards.as_mut() {
+        reset_cards.cards = detail_cards(&base, &credentials, http);
+    }
+
     Snapshot {
         account: account.id.clone(),
         provider: account.provider.clone(),
@@ -127,6 +134,44 @@ pub fn fetch(
         source_time: normalised.source_time,
         error: None,
     }
+}
+
+/// A GET carrying the credential of the same account, for either endpoint.
+fn signed_get(url: &str, credentials: &Credentials) -> HttpRequest {
+    let mut request = HttpRequest::get(url)
+        .header(
+            "Authorization",
+            format!("Bearer {}", credentials.access_token),
+        )
+        .header("User-Agent", USER_AGENT);
+    if let Some(account_id) = credentials.account_id.as_deref() {
+        request = request.header("ChatGPT-Account-ID", account_id);
+    }
+    request
+}
+
+/// The per-card detail, or `None` when the endpoint did not answer usefully.
+///
+/// Any failure — transport, non-2xx, malformed body or an unreadable expiry — is
+/// reported as `None`; the caller keeps the count from the usage response.
+fn detail_cards(
+    base: &str,
+    credentials: &Credentials,
+    http: &dyn HttpClient,
+) -> Option<Vec<ResetCard>> {
+    let response = http
+        .execute(&signed_get(&reset_cards_url(base), credentials))
+        .ok()?;
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+
+    let payload: ResetCardsResponse = serde_json::from_slice(&response.body).ok()?;
+    payload
+        .credits
+        .into_iter()
+        .map(ResetCardPayload::into_card)
+        .collect()
 }
 
 /// The base URL an account asks for, or Codex's own host.
@@ -145,6 +190,19 @@ fn base_url(account: &Account) -> String {
 /// The usage path for one base URL: official hosts keep `backend-api`, relays use
 /// the relay path. `backend-api` is never appended twice.
 fn usage_url(base: &str) -> String {
+    endpoint_url(base, "/wham/usage", "/api/codex/usage")
+}
+
+/// The reset-card detail path, one segment further than the usage path.
+fn reset_cards_url(base: &str) -> String {
+    endpoint_url(
+        base,
+        "/wham/rate-limit-reset-credits",
+        "/api/codex/rate-limit-reset-credits",
+    )
+}
+
+fn endpoint_url(base: &str, official_path: &str, relay_path: &str) -> String {
     let base = base.trim_end_matches('/');
     let after_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
     let host = after_scheme
@@ -164,12 +222,12 @@ fn usage_url(base: &str) -> String {
             .split_once('/')
             .is_some_and(|(_, path)| !path.is_empty());
         if has_path {
-            format!("{base}/wham/usage")
+            format!("{base}{official_path}")
         } else {
-            format!("{base}/backend-api/wham/usage")
+            format!("{base}/backend-api{official_path}")
         }
     } else {
-        format!("{base}/api/codex/usage")
+        format!("{base}{relay_path}")
     }
 }
 
@@ -370,6 +428,33 @@ struct ResetCredits {
     available_count: Option<u32>,
 }
 
+/// The detail endpoint's body. The remaining per-card fields are outside the contract.
+#[derive(Debug, Deserialize)]
+struct ResetCardsResponse {
+    credits: Vec<ResetCardPayload>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResetCardPayload {
+    /// The provider's own status string, kept as sent.
+    status: String,
+    /// `null` means the card never expires.
+    expires_at: Option<String>,
+}
+
+impl ResetCardPayload {
+    fn into_card(self) -> Option<ResetCard> {
+        let expires_at = match self.expires_at {
+            Some(text) => Some(parse_timestamp(&text)?),
+            None => None,
+        };
+        Some(ResetCard {
+            expires_at,
+            status: self.status,
+        })
+    }
+}
+
 fn normalise(usage: UsageResponse, now: Timestamp) -> Normalised {
     let mut used_ids = HashSet::new();
     let mut windows = Vec::new();
@@ -555,7 +640,7 @@ fn truncate(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64url_decode, jwt_expired, usage_url};
+    use super::{base64url_decode, jwt_expired, reset_cards_url, usage_url};
     use jiff::Timestamp;
 
     #[test]
@@ -579,6 +664,22 @@ mod tests {
         assert_eq!(
             usage_url("https://relay.example.com"),
             "https://relay.example.com/api/codex/usage"
+        );
+    }
+
+    #[test]
+    fn the_detail_endpoint_follows_the_same_host_rules() {
+        assert_eq!(
+            reset_cards_url("https://chatgpt.com/backend-api"),
+            "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+        );
+        assert_eq!(
+            reset_cards_url("https://chatgpt.com"),
+            "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
+        );
+        assert_eq!(
+            reset_cards_url("https://relay.example.com"),
+            "https://relay.example.com/api/codex/rate-limit-reset-credits"
         );
     }
 

@@ -75,7 +75,11 @@ fn refresh_then_cached_get_reads_the_same_snapshot_without_another_request() {
 
     let refreshed = run(home.path(), &["refresh", "--json"]);
     assert_eq!(refreshed.code, 0, "stderr: {}", refreshed.stderr);
-    assert_eq!(server.hits(), 1, "one refresh is one request");
+    assert_eq!(
+        server.hits(),
+        2,
+        "one refresh is two requests: usage and reset-card detail"
+    );
 
     let value = envelope(&refreshed);
     assert_eq!(value["schema_version"], 1);
@@ -107,7 +111,7 @@ fn refresh_then_cached_get_reads_the_same_snapshot_without_another_request() {
 
     let cached = run(home.path(), &["get", "--cached-only", "--json"]);
     assert_eq!(cached.code, 0, "stderr: {}", cached.stderr);
-    assert_eq!(server.hits(), 1, "cached-only must not request");
+    assert_eq!(server.hits(), 2, "cached-only must not request");
 
     let cached_value = envelope(&cached);
     assert_eq!(cached_value["accounts"][0]["observed_at"], observed_at);
@@ -133,8 +137,15 @@ fn get_refreshes_by_default_and_writes_a_snapshot() {
     let output = run(home.path(), &["get", "--json"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(server.hits(), 1);
+    assert_eq!(server.hits(), 2);
     assert_eq!(envelope(&output)["accounts"][0]["status"], "ok");
+    let reset_cards = &envelope(&output)["accounts"][0]["reset_cards"];
+    assert_eq!(reset_cards["count"], 2, "the count comes from usage");
+    assert_eq!(
+        reset_cards["cards"],
+        serde_json::Value::Null,
+        "this endpoint answered both calls with the usage body, so detail is unknown"
+    );
     assert!(
         home.path()
             .join("cache/snapshots/codex-work.json")
@@ -142,11 +153,16 @@ fn get_refreshes_by_default_and_writes_a_snapshot() {
     );
 
     let requests = server.requests();
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     assert!(
         requests[0].starts_with("GET /api/codex/usage HTTP/1.1"),
         "{}",
         requests[0]
+    );
+    assert!(
+        requests[1].starts_with("GET /api/codex/rate-limit-reset-credits HTTP/1.1"),
+        "{}",
+        requests[1]
     );
     assert!(
         requests[0]
@@ -179,7 +195,7 @@ fn cached_only_keeps_the_last_snapshot_when_the_credential_is_unreadable() {
     let cached = run(home.path(), &["get", "--cached-only", "--json"]);
 
     assert_eq!(cached.code, 0, "stderr: {}", cached.stderr);
-    assert_eq!(server.hits(), 1, "cached-only must not request");
+    assert_eq!(server.hits(), 2, "cached-only must not request");
     let value = envelope(&cached);
     assert_eq!(value["accounts"][0]["status"], "ok");
     assert_eq!(
