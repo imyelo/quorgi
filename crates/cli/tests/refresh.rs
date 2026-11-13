@@ -125,6 +125,50 @@ fn refresh_then_cached_get_reads_the_same_snapshot_without_another_request() {
 }
 
 #[test]
+fn refresh_with_an_account_narrows_the_run_to_that_account() {
+    let home = temp_home();
+    let first = Server::start(fixture_text("ok-full", "usage.json"));
+    let second = Server::start(fixture_text("ok-full", "usage.json"));
+    let credential = fixture("ok-full", "auth.json");
+    fs::write(
+        home.path().join("config.toml"),
+        format!(
+            concat!(
+                "[providers.codex]\n",
+                "min_interval_secs = 60\n",
+                "ttl_secs = 300\n",
+                "\n",
+                "[[accounts]]\n",
+                "id = \"codex-work\"\n",
+                "provider = \"codex\"\n",
+                "credential = {{ kind = \"file\", name = \"{credential}\" }}\n",
+                "options = {{ base_url = \"{first}\" }}\n",
+                "\n",
+                "[[accounts]]\n",
+                "id = \"codex-home\"\n",
+                "provider = \"codex\"\n",
+                "credential = {{ kind = \"file\", name = \"{credential}\" }}\n",
+                "options = {{ base_url = \"{second}\" }}\n",
+            ),
+            credential = credential.display(),
+            first = first.base_url(),
+            second = second.base_url(),
+        ),
+    )
+    .expect("write config");
+
+    let output = run(home.path(), &["refresh", "codex-home", "--json"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(first.hits(), 0, "the unasked account is not refreshed");
+    assert_eq!(second.hits(), 2);
+    let value = envelope(&output);
+    let accounts = value["accounts"].as_array().expect("accounts array");
+    assert_eq!(accounts.len(), 1, "one account in the envelope");
+    assert_eq!(accounts[0]["account"], "codex-home");
+}
+
+#[test]
 fn get_refreshes_by_default_and_writes_a_snapshot() {
     let home = temp_home();
     let server = Server::start(fixture_text("ok-full", "usage.json"));

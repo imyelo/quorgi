@@ -121,6 +121,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
         &clock,
     );
     let mut ttls: HashMap<String, u64> = HashMap::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
     let mut snapshots = Vec::with_capacity(accounts.len());
 
     for account in accounts {
@@ -128,6 +129,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
             return fail(&no_adapter(account));
         };
         ttls.insert(account.id.as_str().to_string(), limits.ttl_secs);
+        labels.insert(account.id.as_str().to_string(), account.label.clone());
 
         let mut note = None;
         let snapshot = match client.as_ref() {
@@ -155,7 +157,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
         snapshots.push(snapshot);
     }
 
-    print(&snapshots, parsed.json, &ttls);
+    print(&snapshots, parsed.json, &ttls, &labels);
     ExitCode::SUCCESS
 }
 
@@ -189,6 +191,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         &clock,
     );
     let mut ttls: HashMap<String, u64> = HashMap::new();
+    let mut labels: HashMap<String, String> = HashMap::new();
     let mut snapshots = Vec::with_capacity(accounts.len());
     let mut failed = false;
 
@@ -197,6 +200,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
             return fail(&no_adapter(account));
         };
         ttls.insert(account.id.as_str().to_string(), limits.ttl_secs);
+        labels.insert(account.id.as_str().to_string(), account.label.clone());
 
         let outcome = coordinator.run(account, Trigger::Explicit, limits, |previous, now| {
             codex::fetch(account, previous, &client, now)
@@ -225,7 +229,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         snapshots.push(snapshot);
     }
 
-    print(&snapshots, parsed.json, &ttls);
+    print(&snapshots, parsed.json, &ttls, &labels);
 
     if failed {
         ExitCode::from(1)
@@ -333,9 +337,14 @@ fn diagnostics(verbose: bool, account: &Account, note: Option<&str>, snapshot: &
     }
 }
 
-fn print(snapshots: &[Snapshot], json: bool, ttls: &HashMap<String, u64>) {
+fn print(
+    snapshots: &[Snapshot],
+    json: bool,
+    ttls: &HashMap<String, u64>,
+    labels: &HashMap<String, String>,
+) {
+    let now = Timestamp::now();
     if json {
-        let now = Timestamp::now();
         println!(
             "{}",
             envelope::render_json_at_with(snapshots, now, |snapshot| {
@@ -343,7 +352,15 @@ fn print(snapshots: &[Snapshot], json: bool, ttls: &HashMap<String, u64>) {
             })
         );
     } else {
-        print!("{}", envelope::render_text(snapshots));
+        print!(
+            "{}",
+            envelope::render_text_at_with(
+                snapshots,
+                now,
+                |snapshot| ttls.get(snapshot.account.as_str()).copied(),
+                |snapshot| labels.get(snapshot.account.as_str()).cloned(),
+            )
+        );
     }
 }
 

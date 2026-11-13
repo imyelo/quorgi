@@ -145,7 +145,9 @@ pub fn window_kind(starts_at: Option<Timestamp>, expires_at: Option<Timestamp>) 
     }
 }
 
-/// A reset countdown in the shape the human format uses: `42s`, `5m12s`, `2h5m`, `3d4h`.
+/// A reset countdown in the shape the human format uses: `42s`, `5m12s`, `2h5m`,
+/// `3d4h`. Above a minute the next smaller unit is always shown, including a zero
+/// (`1h0m`), so the column does not jump between one and two units.
 pub fn format_countdown(seconds: i64) -> String {
     if seconds <= 0 {
         return "now".to_string();
@@ -157,23 +159,11 @@ pub fn format_countdown(seconds: i64) -> String {
     let rest = seconds % 60;
 
     if days > 0 {
-        if hours > 0 {
-            format!("{days}d{hours}h")
-        } else {
-            format!("{days}d")
-        }
+        format!("{days}d{hours}h")
     } else if hours > 0 {
-        if minutes > 0 {
-            format!("{hours}h{minutes}m")
-        } else {
-            format!("{hours}h")
-        }
+        format!("{hours}h{minutes}m")
     } else if minutes > 0 {
-        if rest > 0 {
-            format!("{minutes}m{rest}s")
-        } else {
-            format!("{minutes}m")
-        }
+        format!("{minutes}m{rest}s")
     } else {
         format!("{rest}s")
     }

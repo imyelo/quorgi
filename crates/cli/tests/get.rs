@@ -44,6 +44,29 @@ fn run_with(home: &Path, arguments: &[&str], environment: &[(&str, &Path)]) -> O
     }
 }
 
+/// A run with plain string environment variables, such as `COLUMNS`.
+fn run_env(home: &Path, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_quorgi"));
+    command
+        .args(arguments)
+        .env("QUORGI_HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME");
+
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+
+    let output = command.output().expect("running the quorgi binary");
+
+    Output {
+        code: output.status.code().expect("the binary exits with a code"),
+        stdout: String::from_utf8(output.stdout).expect("utf8 on stdout"),
+        stderr: String::from_utf8(output.stderr).expect("utf8 on stderr"),
+    }
+}
+
 fn temp_home() -> TempDir {
     TempDir::new().expect("temp dir")
 }
@@ -508,23 +531,147 @@ fn cached_only_reports_old_data_as_stale_without_requesting() {
     );
     assert_eq!(value["accounts"][0]["stale"], true);
     assert_eq!(value["accounts"][0]["windows"][0]["used_percent"], 42.0);
+
+    // CLI-04: the human line trails the age and still shows the last numbers.
+    let text = run(home.path(), &["get", "--cached-only"]);
+    assert_eq!(text.code, 0, "stderr: {}", text.stderr);
+    let lines: Vec<&str> = text.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "one line per window: {lines:?}");
+    assert!(
+        lines[0].starts_with("codex-work  5h  42%  "),
+        "the old number is still shown: {:?}",
+        lines[0]
+    );
+    assert!(
+        lines[0].ends_with("~12m"),
+        "the age trails the line: {:?}",
+        lines[0]
+    );
+    assert!(
+        lines[1].ends_with("~12m"),
+        "the age trails every window: {:?}",
+        lines[1]
+    );
+    assert_eq!(server.hits(), 2, "the human read is cached too");
 }
 
 #[test]
-fn the_text_output_is_one_line_per_account() {
+fn an_account_with_no_windows_still_shows_its_status_marker() {
     let home = temp_home();
     write_config(home.path(), TWO_ACCOUNTS);
 
     let output = run(home.path(), &["get", "--cached-only"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(
-        output.stdout,
-        "codex-work  unavailable\ncodex-home  unavailable\n"
-    );
+    assert_eq!(output.stdout, "codex-work  !\ncodex-home  !\n");
     assert!(
         !output.stdout.contains('\u{1b}'),
         "no escape bytes: {}",
         output.stdout
     );
+}
+
+/// A token the countdown column can carry: `42s`, `5m12s`, `2h5m`, `3d4h`, `now`.
+fn is_countdown(token: &str) -> bool {
+    if token == "now" {
+        return true;
+    }
+
+    let mut rest = token;
+    let mut units = 0;
+    while !rest.is_empty() && units < 2 {
+        let digits = rest.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 {
+            return false;
+        }
+        rest = &rest[digits..];
+        let mut chars = rest.chars();
+        match chars.next() {
+            Some('d' | 'h' | 'm' | 's') => {}
+            _ => return false,
+        }
+        rest = chars.as_str();
+        units += 1;
+    }
+
+    rest.is_empty()
+}
+
+#[test]
+fn cli_02_the_human_surface_is_one_line_per_window_and_ignores_the_terminal_width() {
+    let home = temp_home();
+    let server = support::Server::start(support::fixture_text("ok-full", "usage.json"));
+    write_config(
+        home.path(),
+        &format!(
+            concat!(
+                "[providers.codex]\n",
+                "min_interval_secs = 60\n",
+                "ttl_secs = 300\n",
+                "\n",
+                "[[accounts]]\n",
+                "id = \"codex-work\"\n",
+                "provider = \"codex\"\n",
+                "credential = {{ kind = \"file\", name = \"{}\" }}\n",
+                "options = {{ base_url = \"{}\" }}\n",
+            ),
+            support::fixture("ok-full", "auth.json").display(),
+            server.base_url()
+        ),
+    );
+
+    let refreshed = run(home.path(), &["refresh", "--json"]);
+    assert_eq!(refreshed.code, 0, "stderr: {}", refreshed.stderr);
+
+    // Both runs must see the same `now` for a byte-for-byte comparison, so the reset
+    // moment is pinned into the past: the countdown is then `now` in both runs.
+    let path = home.path().join("cache/snapshots/codex-work.json");
+    let mut stored: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("snapshot on disk"))
+            .expect("parseable snapshot");
+    let past = "2026-11-13T00:00:00Z";
+    let fresh = Timestamp::now().to_string();
+    stored["observed_at"] = serde_json::json!(fresh);
+    for window in stored["windows"].as_array_mut().expect("windows") {
+        if window["resets_at"].is_string() {
+            window["resets_at"] = serde_json::json!(past);
+        }
+    }
+    fs::write(&path, serde_json::to_string(&stored).expect("serialise")).expect("rewrite snapshot");
+
+    let narrow = run_env(home.path(), &["get", "--cached-only"], &[("COLUMNS", "40")]);
+    let wide = run_env(
+        home.path(),
+        &["get", "--cached-only"],
+        &[("COLUMNS", "200")],
+    );
+
+    assert_eq!(narrow.code, 0, "stderr: {}", narrow.stderr);
+    assert_eq!(wide.code, 0, "stderr: {}", wide.stderr);
+    assert_eq!(
+        narrow.stdout, wide.stdout,
+        "the output must not depend on the terminal width"
+    );
+    assert_eq!(server.hits(), 2, "cached reads never request");
+
+    let lines: Vec<&str> = narrow.stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "one line per window: {:?}", lines);
+    assert_eq!(lines[0], "codex-work  5h  42%  now");
+    assert_eq!(lines[1], "codex-work  7d  71%  now");
+
+    for line in &lines {
+        let columns: Vec<&str> = line.split("  ").collect();
+        assert_eq!(columns.len(), 4, "four columns: {line:?}");
+        assert_eq!(columns[0], "codex-work");
+        assert!(columns[2].ends_with('%'), "used percent: {line:?}");
+        assert!(is_countdown(columns[3]), "countdown token: {line:?}");
+    }
+
+    for forbidden in ["\u{1b}", "…", "..", "█", "░", "▒", "│", "─"] {
+        assert!(
+            !narrow.stdout.contains(forbidden),
+            "the human surface stays plain: {forbidden:?} in {}",
+            narrow.stdout
+        );
+    }
 }

@@ -209,6 +209,32 @@ fn cli_05_one_failing_account_does_not_hide_the_other() {
     let text = run(home.path(), &["get"]);
     assert_eq!(text.code, 0, "stderr: {}", text.stderr);
     assert!(healthy.hits() >= 2, "the healthy account was queried");
+    let lines: Vec<&str> = text.stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "one line per window per account: {:?}",
+        lines
+    );
+    assert!(
+        lines[..2]
+            .iter()
+            .all(|line| line.starts_with("codex-work  ")),
+        "{:?}",
+        &lines[..2]
+    );
+    assert!(
+        lines[2..]
+            .iter()
+            .all(|line| line.starts_with("codex-home  ") && line.ends_with("auth!")),
+        "the failed account keeps its numbers and is marked: {:?}",
+        &lines[2..]
+    );
+    assert!(
+        lines[2].contains("  42%  ") && lines[3].contains("  71%  "),
+        "{:?}",
+        &lines[2..]
+    );
 }
 
 // CRD-06
