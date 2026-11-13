@@ -1,10 +1,10 @@
 //! Provider adapters.
 //!
 //! One module per provider. An adapter fetches and normalises one provider's
-//! numbers; it does not schedule, cache, or format. Until an adapter exists, this
-//! crate's job is to say which providers a build can route.
+//! numbers; it does not schedule, cache, or format. Every adapter depends on the
+//! small HTTP seam in [`http`], which is what makes it testable without a network.
 
-/// Provider ids this build can validate and, eventually, query.
+/// Provider ids this build can validate and query.
 pub const PROVIDER_IDS: &[&str] = &["codex"];
 
 /// Reports whether `id` names a provider this build knows.
@@ -12,12 +12,8 @@ pub fn is_known(id: &str) -> bool {
     PROVIDER_IDS.contains(&id)
 }
 
-pub mod codex {
-    //! The Codex adapter.
-    //!
-    //! Fetching and normalising arrive in the next ticket; the module is present so
-    //! the shape of this crate is already the one adapters are added to.
-}
+pub mod codex;
+pub mod http;
 
 #[cfg(test)]
 mod tests {

@@ -16,9 +16,17 @@ pub const SCHEMA_VERSION: u32 = 1;
 
 /// `{"schema_version":1,"accounts":[...]}`
 pub fn render_json(snapshots: &[Snapshot]) -> String {
+    render_json_at(snapshots, Timestamp::now())
+}
+
+/// `{"schema_version":1,"accounts":[...]}`, with age measured against `now`.
+pub fn render_json_at(snapshots: &[Snapshot], now: Timestamp) -> String {
     let envelope = Envelope {
         schema_version: SCHEMA_VERSION,
-        accounts: snapshots.iter().map(AccountWire::from).collect(),
+        accounts: snapshots
+            .iter()
+            .map(|snapshot| AccountWire::new(snapshot, now))
+            .collect(),
     };
 
     serde_json::to_string(&envelope).expect("the envelope holds nothing that cannot be serialised")
@@ -60,8 +68,8 @@ struct AccountWire<'a> {
     error: Option<&'a ErrorInfo>,
 }
 
-impl<'a> From<&'a Snapshot> for AccountWire<'a> {
-    fn from(snapshot: &'a Snapshot) -> Self {
+impl<'a> AccountWire<'a> {
+    fn new(snapshot: &'a Snapshot, now: Timestamp) -> Self {
         Self {
             account: &snapshot.account,
             provider: &snapshot.provider,
@@ -72,10 +80,10 @@ impl<'a> From<&'a Snapshot> for AccountWire<'a> {
             reset_cards: snapshot.reset_cards.as_ref(),
             observed_at: snapshot.observed_at,
             source_time: snapshot.source_time,
-            // Age and staleness are derived from `observed_at`. Until a snapshot
-            // store exists, every snapshot is unrefreshed, so both stay at their
-            // "never observed" values rather than being guessed.
-            age_secs: None,
+            age_secs: snapshot
+                .observed_at
+                .map(|observed| now.as_second().saturating_sub(observed.as_second()).max(0) as u64),
+            // TTL ownership belongs to ticket 05; until then every snapshot is fresh.
             stale: false,
             error: snapshot.error.as_ref(),
         }

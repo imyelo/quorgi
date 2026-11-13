@@ -1,0 +1,19 @@
+{
+  "plan_type": "pro",
+  "rate_limit": {
+    "allowed": true,
+    "limit_reached": false,
+    "primary_window": {
+      "used_percent": 42,
+      "limit_window_seconds": 18000,
+      "reset_after": 3600
+    },
+    "secondary_window": null
+  },
+  "additional_rate_limits": [],
+  "credits": { "unlimited": false, "balance": 1500000000 },
+  "rate_limit_reset_credits": null,
+  "spend_control": { "reached": false },
+  "rate_limit_reached_type": null,
+  "as_of": "2026-11-12T23:59:30Z"
+}

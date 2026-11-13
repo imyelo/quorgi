@@ -1,0 +1,15 @@
+{
+  "plan_type": "pro",
+  "rate_limit": {
+    "primary_window": {
+      "used_percent": null,
+      "limit_window_seconds": 18000,
+      "reset_after": 3600
+    },
+    "secondary_window": {
+      "used_percent": 71,
+      "limit_window_seconds": 604800,
+      "reset_after": 43200
+    }
+  }
+}

@@ -1,0 +1,386 @@
+//! Adapter behaviour against synthetic fixture responses.
+//!
+//! Each case asserts the snapshot quorgi would store and the request that was
+//! actually made. A refresh issues exactly one request in this ticket.
+
+mod support;
+
+use jiff::Timestamp;
+use quorgi_core::domain::{Account, Snapshot, Status, Unit};
+use quorgi_providers::codex::fetch;
+use quorgi_providers::http::{HttpError, HttpResponse};
+
+use support::{Replay, Scenario};
+
+fn now() -> Timestamp {
+    "2026-11-13T00:00:00Z".parse().expect("timestamp")
+}
+
+fn at(text: &str) -> Timestamp {
+    text.parse().expect("timestamp")
+}
+
+struct Run {
+    snapshot: Snapshot,
+    replay: Replay,
+    #[allow(dead_code)]
+    account: Account,
+}
+
+fn run(scenario_name: &str) -> Run {
+    let scenario = Scenario::load(scenario_name);
+    let account = scenario.account();
+    let previous = Snapshot::unrefreshed(&account);
+    let replay = scenario.replay();
+    let snapshot = fetch(&account, &previous, &replay, now());
+
+    Run {
+        snapshot,
+        replay,
+        account,
+    }
+}
+
+fn run_with_base(scenario_name: &str, base: &str) -> Run {
+    let scenario = Scenario::load(scenario_name);
+    let account = scenario.account_with_base(base);
+    let previous = Snapshot::unrefreshed(&account);
+    let replay = scenario.replay();
+    let snapshot = fetch(&account, &previous, &replay, now());
+
+    Run {
+        snapshot,
+        replay,
+        account,
+    }
+}
+
+// ADP-01
+#[test]
+fn a_full_response_becomes_windows_balance_and_cards() {
+    let run = run("ok-full");
+    let snapshot = &run.snapshot;
+
+    assert_eq!(snapshot.status, Status::Ok);
+    assert_eq!(snapshot.plan.as_deref(), Some("pro"));
+    assert!(snapshot.error.is_none());
+
+    assert_eq!(snapshot.windows.len(), 2);
+    let primary = &snapshot.windows[0];
+    assert_eq!(primary.id, "5h");
+    assert!(primary.primary);
+    assert_eq!(primary.duration_secs, Some(18_000));
+    assert_eq!(primary.resets_at, Some(at("2026-11-13T01:00:00Z")));
+
+    let secondary = &snapshot.windows[1];
+    assert_eq!(secondary.id, "7d");
+    assert!(!secondary.primary);
+    assert_eq!(secondary.duration_secs, Some(604_800));
+    assert_eq!(secondary.resets_at, Some(at("2026-11-13T12:00:00Z")));
+
+    let balance = snapshot.balance.as_ref().expect("balance");
+    assert_eq!(balance.value, 12.5);
+    assert_eq!(balance.unit, Unit::Credits);
+
+    let cards = snapshot.reset_cards.as_ref().expect("reset cards");
+    assert_eq!(cards.count, 2);
+    assert!(
+        cards.cards.is_none(),
+        "detail belongs to ticket 04, not this refresh"
+    );
+
+    assert_eq!(snapshot.observed_at, Some(now()));
+    assert_eq!(snapshot.source_time, Some(at("2026-11-12T23:59:30Z")));
+    assert_eq!(run.replay.requests().len(), 1);
+}
+
+// ADP-02
+#[test]
+fn the_request_carries_the_token_the_account_id_and_a_quorgi_user_agent() {
+    let run = run("ok-full");
+    let requests = run.replay.requests();
+
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.url, "https://chatgpt.com/backend-api/wham/usage");
+    assert_eq!(
+        request.header_value("Authorization"),
+        Some("Bearer redacted-access-token")
+    );
+    assert_eq!(
+        request.header_value("ChatGPT-Account-ID"),
+        Some("00000000-0000-4000-8000-000000000000")
+    );
+    assert!(
+        request
+            .header_value("User-Agent")
+            .is_some_and(|agent| agent.starts_with("quorgi/")),
+        "headers: {:?}",
+        request.headers
+    );
+}
+
+// ADP-03
+#[test]
+fn the_official_host_keeps_backend_api_and_a_relay_gets_the_relay_path() {
+    let official = run_with_base("ok-full", "https://chat.openai.com/backend-api");
+    assert_eq!(
+        official.replay.requests()[0].url,
+        "https://chat.openai.com/backend-api/wham/usage"
+    );
+
+    let relay = run_with_base("ok-full", "https://relay.example.com");
+    assert_eq!(
+        relay.replay.requests()[0].url,
+        "https://relay.example.com/api/codex/usage"
+    );
+}
+
+// ADP-04
+#[test]
+fn a_null_plan_leaves_plan_empty_and_data_intact() {
+    let run = run("ok-null-plan");
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    assert!(run.snapshot.plan.is_none());
+    assert_eq!(run.snapshot.windows.len(), 2);
+    assert!(run.snapshot.balance.is_some());
+}
+
+// ADP-05
+#[test]
+fn an_unknown_plan_is_passed_through_without_complaint() {
+    let run = run("ok-unknown-plan");
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    assert_eq!(run.snapshot.plan.as_deref(), Some("quantum-max"));
+    assert!(run.snapshot.error.is_none());
+}
+
+// ADP-06
+#[test]
+fn a_null_rate_limit_means_no_windows_but_keeps_the_rest() {
+    let run = run("ok-null-rate-limit");
+
+    assert!(run.snapshot.windows.is_empty());
+    assert!(run.snapshot.balance.is_some());
+    assert_eq!(
+        run.snapshot.reset_cards.as_ref().map(|cards| cards.count),
+        Some(2)
+    );
+    assert_eq!(run.snapshot.status, Status::Ok);
+}
+
+// ADP-07
+#[test]
+fn a_null_used_percent_stays_null_instead_of_becoming_zero() {
+    let run = run("ok-null-used-percent");
+    let primary = &run.snapshot.windows[0];
+
+    assert_eq!(primary.id, "5h");
+    assert_eq!(primary.resets_at, Some(at("2026-11-13T01:00:00Z")));
+    assert_eq!(primary.used_percent, None);
+    assert_eq!(primary.remaining_percent, None);
+}
+
+// ADP-08
+#[test]
+fn a_null_secondary_window_leaves_only_the_primary() {
+    let run = run("ok-null-secondary");
+
+    assert_eq!(run.snapshot.windows.len(), 1);
+    assert!(run.snapshot.windows[0].primary);
+    assert_eq!(run.snapshot.windows[0].id, "5h");
+}
+
+// ADP-09
+#[test]
+fn additional_limits_become_named_windows_with_a_dedupe_suffix() {
+    let run = run("ok-additional-limits");
+    let windows = &run.snapshot.windows;
+
+    assert_eq!(windows.len(), 4);
+    let ids: Vec<&str> = windows.iter().map(|window| window.id.as_str()).collect();
+    assert_eq!(ids, ["5h", "7d", "code-review", "5h-2"]);
+    assert_eq!(windows[2].name, "Code review");
+    assert!(!windows[2].primary);
+    assert!(!windows[3].primary);
+}
+
+// ADP-10
+#[test]
+fn additional_limits_may_be_null_or_empty_without_placeholders() {
+    for name in ["ok-null-additional", "ok-empty-additional"] {
+        let run = run(name);
+        assert_eq!(run.snapshot.windows.len(), 2, "{name}");
+        assert_eq!(run.snapshot.status, Status::Ok, "{name}");
+    }
+}
+
+// ADP-11
+#[test]
+fn unlimited_credits_suppress_the_balance() {
+    let run = run("ok-unlimited");
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    assert!(run.snapshot.balance.is_none());
+}
+
+// ADP-12
+#[test]
+fn null_credits_leave_no_balance() {
+    let run = run("ok-null-credits");
+
+    assert!(run.snapshot.balance.is_none());
+    assert_eq!(run.snapshot.windows.len(), 2);
+}
+
+// ADP-13
+#[test]
+fn credit_values_are_kept_exactly() {
+    let small = run("ok-unit-small");
+    assert_eq!(
+        small.snapshot.balance.as_ref().map(|balance| balance.value),
+        Some(0.001)
+    );
+
+    let large = run("ok-unit-large");
+    assert_eq!(
+        large.snapshot.balance.as_ref().map(|balance| balance.value),
+        Some(1_500_000_000.0)
+    );
+    assert_eq!(
+        large.snapshot.balance.as_ref().map(|balance| &balance.unit),
+        Some(&Unit::Credits)
+    );
+}
+
+// ADP-26
+#[test]
+fn fields_outside_the_contract_do_not_create_keys_or_windows() {
+    let run = run("ok-full");
+    let value = serde_json::to_value(&run.snapshot).expect("snapshot json");
+
+    assert_eq!(run.snapshot.windows.len(), 2);
+    assert_eq!(run.snapshot.status, Status::Ok);
+    assert!(value.get("spend_control").is_none());
+    assert!(value.get("rate_limit_reached_type").is_none());
+}
+
+// ADP-27
+#[test]
+fn an_empty_response_is_a_successful_empty_snapshot() {
+    let run = run("ok-all-null");
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    assert!(run.snapshot.windows.is_empty());
+    assert!(run.snapshot.balance.is_none());
+    assert!(run.snapshot.reset_cards.is_none());
+    assert_eq!(run.replay.requests().len(), 1);
+}
+
+// A file credential without a token is misconfigured and never reaches the network.
+#[test]
+fn a_credential_without_a_token_is_misconfigured_and_sends_nothing() {
+    let run = run("auth-missing-token");
+
+    assert_eq!(run.snapshot.status, Status::Misconfigured);
+    assert!(run.replay.requests().is_empty());
+    let message = &run.snapshot.error.as_ref().expect("error").message;
+    assert!(message.contains("auth.json"), "{message}");
+}
+
+#[test]
+fn a_corrupt_credential_is_misconfigured_and_sends_nothing() {
+    let run = run("auth-corrupt-json");
+
+    assert_eq!(run.snapshot.status, Status::Misconfigured);
+    assert!(run.replay.requests().is_empty());
+    let message = &run.snapshot.error.as_ref().expect("error").message;
+    assert!(message.contains("auth.json"), "{message}");
+}
+
+#[test]
+fn an_unreadable_credential_path_is_misconfigured() {
+    let scenario = Scenario::load("ok-full");
+    let mut account = scenario.account();
+    account.credential.name = Some("/nonexistent/quorgi-test-auth.json".to_string());
+    let previous = Snapshot::unrefreshed(&account);
+    let replay = scenario.replay();
+
+    let snapshot = fetch(&account, &previous, &replay, now());
+
+    assert_eq!(snapshot.status, Status::Misconfigured);
+    assert!(replay.requests().is_empty());
+}
+
+// Any non-2xx is unavailable. Special cases (401, 429) belong to ticket 06.
+#[test]
+fn a_non_2xx_response_is_unavailable_with_a_short_message() {
+    let run = run("http-500");
+
+    assert_eq!(run.snapshot.status, Status::Unavailable);
+    let message = &run.snapshot.error.as_ref().expect("error").message;
+    assert!(message.contains("HTTP 500"), "{message}");
+    assert!(message.contains("internal error"), "{message}");
+    assert!(message.chars().count() <= 200, "{message}");
+}
+
+#[test]
+fn a_failed_refresh_keeps_the_previous_values_and_observation_time() {
+    let good = run("ok-full");
+    let observed = good.snapshot.observed_at;
+    let last_window = good.snapshot.windows[0].id.clone();
+
+    let scenario = Scenario::load("http-500");
+    let account = scenario.account();
+    let replay = scenario.replay();
+    let failed_snapshot = fetch(
+        &account,
+        &good.snapshot,
+        &replay,
+        at("2026-11-13T01:00:00Z"),
+    );
+
+    assert_eq!(failed_snapshot.status, Status::Unavailable);
+    assert_eq!(failed_snapshot.observed_at, observed);
+    assert_eq!(failed_snapshot.windows[0].id, last_window);
+    assert!(failed_snapshot.error.is_some());
+}
+
+#[test]
+fn a_timeout_is_unavailable_and_does_not_leak_the_token() {
+    let scenario = Scenario::load("ok-full");
+    let account = scenario.account();
+    let previous = Snapshot::unrefreshed(&account);
+    let replay = Replay::failing(HttpError::Timeout);
+
+    let snapshot = fetch(&account, &previous, &replay, now());
+
+    assert_eq!(snapshot.status, Status::Unavailable);
+    let message = &snapshot.error.as_ref().expect("error").message;
+    assert_eq!(message, "request timed out");
+    assert!(!message.contains("redacted-access-token"));
+}
+
+#[test]
+fn an_error_body_is_redacted_and_truncated() {
+    let scenario = Scenario::load("ok-full");
+    let account = scenario.account();
+    let previous = Snapshot::unrefreshed(&account);
+    let body = format!(
+        "{{\"error\":\"bad token redacted-access-token for user@example.com with Bearer {} {}\"}}",
+        "eyJhbGciOiJub25lIn0.payload.signature",
+        "x".repeat(2_000)
+    );
+    let replay = Replay::new(vec![Ok(HttpResponse::new(401, body))]);
+
+    let snapshot = fetch(&account, &previous, &replay, now());
+    let message = &snapshot.error.as_ref().expect("error").message;
+
+    assert_eq!(snapshot.status, Status::Unavailable);
+    assert!(message.chars().count() <= 200, "{}", message.len());
+    assert!(!message.contains("redacted-access-token"), "{message}");
+    assert!(!message.contains("user@example.com"), "{message}");
+    assert!(!message.contains("eyJhbGci"), "{message}");
+}

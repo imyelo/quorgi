@@ -87,7 +87,7 @@ fn accounts_keep_config_order_and_carry_no_order_field() {
     let home = temp_home();
     write_config(home.path(), TWO_ACCOUNTS);
 
-    let output = run(home.path(), &["get", "--json"]);
+    let output = run(home.path(), &["get", "--cached-only", "--json"]);
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
 
     let value: serde_json::Value = serde_json::from_str(&output.stdout).expect("json on stdout");
@@ -109,7 +109,7 @@ fn an_unrefreshed_account_has_exactly_the_contract_shape() {
         "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\n",
     );
 
-    let output = run(home.path(), &["get", "--json"]);
+    let output = run(home.path(), &["get", "--cached-only", "--json"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert_eq!(
@@ -257,7 +257,10 @@ fn an_account_argument_selects_a_single_account() {
     let home = temp_home();
     write_config(home.path(), TWO_ACCOUNTS);
 
-    let output = run(home.path(), &["get", "codex-home", "--json"]);
+    let output = run(
+        home.path(),
+        &["get", "codex-home", "--cached-only", "--json"],
+    );
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
 
     let value: serde_json::Value = serde_json::from_str(&output.stdout).expect("json on stdout");
@@ -280,11 +283,14 @@ fn a_disabled_account_is_not_listed_but_can_be_asked_for_by_id() {
         ),
     );
 
-    let listed = run(home.path(), &["get", "--json"]);
+    let listed = run(home.path(), &["get", "--cached-only", "--json"]);
     assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
     assert_eq!(listed.stdout, "{\"schema_version\":1,\"accounts\":[]}\n");
 
-    let asked = run(home.path(), &["get", "codex-work", "--json"]);
+    let asked = run(
+        home.path(),
+        &["get", "codex-work", "--cached-only", "--json"],
+    );
     assert_eq!(asked.code, 0, "stderr: {}", asked.stderr);
     assert!(
         asked.stdout.contains("\"account\":\"codex-work\""),
@@ -328,7 +334,7 @@ fn quorgi_home_relocates_config_cache_and_state() {
 
     let output = run_with(
         temp.path(),
-        &["get", "--json"],
+        &["get", "--cached-only", "--json"],
         &[("XDG_CONFIG_HOME", elsewhere.path())],
     );
 
@@ -358,7 +364,7 @@ fn quorgi_home_relocates_config_cache_and_state() {
 }
 
 #[test]
-fn no_credential_path_or_value_reaches_the_output() {
+fn a_credential_that_cannot_be_used_is_misconfigured_without_network() {
     let home = temp_home();
     write_config(
         home.path(),
@@ -366,7 +372,7 @@ fn no_credential_path_or_value_reaches_the_output() {
             "[[accounts]]\n",
             "id = \"codex-file\"\n",
             "provider = \"codex\"\n",
-            "credential = { kind = \"file\", name = \"/nonexistent/quorgi-test-credential-SECRET.json\" }\n",
+            "credential = { kind = \"file\", name = \"/nonexistent/quorgi-test-credential.json\" }\n",
             "\n",
             "[[accounts]]\n",
             "id = \"codex-env\"\n",
@@ -388,20 +394,18 @@ fn no_credential_path_or_value_reaches_the_output() {
     let output = run(home.path(), &["get", "--json"]);
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
 
-    for secret in [
-        "/nonexistent/quorgi-test-credential-SECRET.json",
-        "quorgi-test-credential-SECRET.json",
+    for name in [
         "QUORGI_TEST_SECRET_ENV_NAME",
         "QUORGI_TEST_SECRET_STORE_KEY",
     ] {
         assert!(
-            !output.stdout.contains(secret),
-            "{secret} leaked to stdout: {}",
+            !output.stdout.contains(name),
+            "{name} leaked to stdout: {}",
             output.stdout
         );
         assert!(
-            !output.stderr.contains(secret),
-            "{secret} leaked to stderr: {}",
+            !output.stderr.contains(name),
+            "{name} leaked to stderr: {}",
             output.stderr
         );
     }
@@ -409,14 +413,20 @@ fn no_credential_path_or_value_reaches_the_output() {
     let value: serde_json::Value = serde_json::from_str(&output.stdout).expect("json on stdout");
     let accounts = value["accounts"].as_array().expect("accounts array");
     assert_eq!(accounts.len(), 4, "all four credential kinds are listed");
-    assert_eq!(accounts[0]["status"], "misconfigured");
-    assert_eq!(accounts[1]["status"], "unavailable");
-    assert_eq!(accounts[2]["status"], "unavailable");
-    assert_eq!(accounts[3]["status"], "unavailable");
+    for account in accounts {
+        assert_eq!(account["status"], "misconfigured", "{}", output.stdout);
+    }
+    assert!(
+        output
+            .stdout
+            .contains("/nonexistent/quorgi-test-credential.json"),
+        "a credential path is allowed in the diagnostic: {}",
+        output.stdout
+    );
 }
 
 #[test]
-fn a_readable_file_credential_stays_unavailable_not_misconfigured() {
+fn a_readable_credential_without_a_token_is_misconfigured() {
     let home = temp_home();
     let credential = home.path().join("credential.json");
     fs::write(&credential, "{}").expect("write a fake credential");
@@ -431,13 +441,12 @@ fn a_readable_file_credential_stays_unavailable_not_misconfigured() {
     let output = run(home.path(), &["get", "--json"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let value: serde_json::Value = serde_json::from_str(&output.stdout).expect("json on stdout");
+    assert_eq!(value["accounts"][0]["status"], "misconfigured");
     assert!(
-        output.stdout.contains("\"status\":\"unavailable\""),
-        "stdout: {}",
-        output.stdout
-    );
-    assert!(
-        !output.stdout.contains("credential.json"),
+        value["accounts"][0]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("credential.json")),
         "stdout: {}",
         output.stdout
     );
@@ -448,7 +457,7 @@ fn the_text_output_is_one_line_per_account() {
     let home = temp_home();
     write_config(home.path(), TWO_ACCOUNTS);
 
-    let output = run(home.path(), &["get"]);
+    let output = run(home.path(), &["get", "--cached-only"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert_eq!(

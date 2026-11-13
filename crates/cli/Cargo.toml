@@ -10,6 +10,7 @@ name = "quorgi"
 path = "src/main.rs"
 
 [dependencies]
+jiff = { workspace = true, features = ["serde"] }
 quorgi-core.workspace = true
 quorgi-providers.workspace = true
 

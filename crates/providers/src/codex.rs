@@ -1,0 +1,640 @@
+//! The Codex adapter: one GET, normalised into the domain model.
+//!
+//! Codex exposes a usage endpoint at `/wham/usage` on its own hosts and at
+//! `/api/codex/usage` on relays. The response carries both windows, the plan name,
+//! the credit balance and the number of reset cards. Fetching the reset-card detail
+//! is a later ticket; this adapter issues exactly one request per refresh.
+//!
+//! Credentials are read, never written (ADR-0001). An unreadable or unparsable
+//! credential is `misconfigured` and produces no request; an expired token is
+//! `unauthenticated` and also produces no request.
+
+use std::collections::HashSet;
+
+use jiff::Timestamp;
+use serde::Deserialize;
+use toml_edit::Item;
+
+use quorgi_core::domain::{
+    Account, Balance, CredentialKind, ErrorInfo, ResetCards, Snapshot, Status, Unit, Window,
+};
+use quorgi_core::normalise::{
+    dedupe_id, duration_id, percentages, slug, timestamp_from_epoch, window_id, window_kind,
+    window_name,
+};
+
+use crate::http::{HttpClient, HttpError, HttpRequest};
+
+/// Where Codex's own API lives when an account does not override it.
+pub const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
+
+const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
+const MAX_ERROR_CHARS: usize = 200;
+
+/// What one refresh produced, before it is stored.
+struct Normalised {
+    plan: Option<String>,
+    windows: Vec<Window>,
+    balance: Option<Balance>,
+    reset_cards: Option<ResetCards>,
+    source_time: Option<Timestamp>,
+}
+
+struct Failure {
+    status: Status,
+    message: String,
+}
+
+/// Fetches and normalises one account into the snapshot a surface reads.
+///
+/// A failure keeps `previous`'s values and observation time; only the status and
+/// the error change. This is the whole adapter contract.
+pub fn fetch(
+    account: &Account,
+    previous: &Snapshot,
+    http: &dyn HttpClient,
+    now: Timestamp,
+) -> Snapshot {
+    let credentials = match credentials(account, now) {
+        Ok(credentials) => credentials,
+        Err(failure) => return failed(previous, failure),
+    };
+
+    let url = usage_url(&base_url(account));
+    let mut request = HttpRequest::get(url)
+        .header(
+            "Authorization",
+            format!("Bearer {}", credentials.access_token),
+        )
+        .header("User-Agent", USER_AGENT);
+    if let Some(account_id) = credentials.account_id.as_deref() {
+        request = request.header("ChatGPT-Account-ID", account_id);
+    }
+
+    let response = match http.execute(&request) {
+        Ok(response) => response,
+        Err(error) => {
+            return failed(
+                previous,
+                Failure {
+                    status: Status::Unavailable,
+                    message: describe_http_error(&error, &credentials.access_token),
+                },
+            );
+        }
+    };
+
+    if !(200..300).contains(&response.status) {
+        return failed(
+            previous,
+            Failure {
+                status: Status::Unavailable,
+                message: http_failure_message(
+                    response.status,
+                    &response.body,
+                    &credentials.access_token,
+                ),
+            },
+        );
+    }
+
+    let usage: UsageResponse = match serde_json::from_slice(&response.body) {
+        Ok(usage) => usage,
+        Err(_) => {
+            return failed(
+                previous,
+                Failure {
+                    status: Status::Unavailable,
+                    message: format!(
+                        "provider returned HTTP {} with malformed JSON",
+                        response.status
+                    ),
+                },
+            );
+        }
+    };
+
+    let normalised = normalise(usage, now);
+    Snapshot {
+        account: account.id.clone(),
+        provider: account.provider.clone(),
+        status: Status::Ok,
+        plan: normalised.plan,
+        windows: normalised.windows,
+        balance: normalised.balance,
+        reset_cards: normalised.reset_cards,
+        observed_at: Some(now),
+        source_time: normalised.source_time,
+        error: None,
+    }
+}
+
+/// The base URL an account asks for, or Codex's own host.
+fn base_url(account: &Account) -> String {
+    account
+        .options
+        .get("base_url")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+        .unwrap_or(DEFAULT_BASE_URL)
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// The usage path for one base URL: official hosts keep `backend-api`, relays use
+/// the relay path. `backend-api` is never appended twice.
+fn usage_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let after_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
+    let host = after_scheme
+        .split('/')
+        .next()
+        .unwrap_or(after_scheme)
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if matches!(
+        host.as_str(),
+        "chatgpt.com" | "www.chatgpt.com" | "chat.openai.com"
+    ) {
+        let has_path = after_scheme
+            .split_once('/')
+            .is_some_and(|(_, path)| !path.is_empty());
+        if has_path {
+            format!("{base}/wham/usage")
+        } else {
+            format!("{base}/backend-api/wham/usage")
+        }
+    } else {
+        format!("{base}/api/codex/usage")
+    }
+}
+
+struct Credentials {
+    access_token: String,
+    account_id: Option<String>,
+}
+
+fn credentials(account: &Account, now: Timestamp) -> Result<Credentials, Failure> {
+    match account.credential.kind {
+        CredentialKind::File => {
+            let Some(path) = account.credential.name.as_deref() else {
+                return Err(misconfigured("credential file is not configured"));
+            };
+
+            let text = std::fs::read_to_string(path).map_err(|error| {
+                misconfigured(format!(
+                    "cannot read credential file {path}: {}",
+                    error.kind()
+                ))
+            })?;
+
+            let file: AuthFile = serde_json::from_str(&text)
+                .map_err(|_| misconfigured(format!("cannot parse credential file {path}")))?;
+
+            let tokens = file.tokens.unwrap_or_default();
+            let access_token = tokens
+                .access_token
+                .filter(|token| !token.trim().is_empty())
+                .ok_or_else(|| {
+                    misconfigured(format!("credential file {path} has no access token"))
+                })?;
+
+            if jwt_expired(&access_token, now) {
+                return Err(Failure {
+                    status: Status::Unauthenticated,
+                    message: format!("access token in {path} is expired"),
+                });
+            }
+
+            Ok(Credentials {
+                access_token,
+                account_id: tokens.account_id.filter(|id| !id.trim().is_empty()),
+            })
+        }
+        CredentialKind::Env => {
+            let Some(name) = account.credential.name.as_deref() else {
+                return Err(misconfigured(
+                    "credential environment variable is not configured",
+                ));
+            };
+            let access_token = std::env::var(name)
+                .ok()
+                .filter(|token| !token.trim().is_empty())
+                .ok_or_else(|| misconfigured("credential environment variable is not set"))?;
+            if jwt_expired(&access_token, now) {
+                return Err(Failure {
+                    status: Status::Unauthenticated,
+                    message: "access token from the environment is expired".to_string(),
+                });
+            }
+            Ok(Credentials {
+                access_token,
+                account_id: None,
+            })
+        }
+        CredentialKind::Secret => Err(misconfigured(
+            "secret credentials are not supported by the codex adapter yet",
+        )),
+        CredentialKind::None => Err(misconfigured("codex requires a credential")),
+    }
+}
+
+fn misconfigured(message: impl Into<String>) -> Failure {
+    Failure {
+        status: Status::Misconfigured,
+        message: message.into(),
+    }
+}
+
+fn failed(previous: &Snapshot, failure: Failure) -> Snapshot {
+    Snapshot::failed(previous, failure.status, ErrorInfo::new(failure.message))
+}
+
+/// The documented Codex `auth.json`, with only the fields this adapter reads.
+#[derive(Debug, Default, Deserialize)]
+struct AuthFile {
+    tokens: Option<AuthTokens>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AuthTokens {
+    access_token: Option<String>,
+    account_id: Option<String>,
+}
+
+/// An expired JWT is `unauthenticated`; anything that is not a JWT cannot be judged.
+fn jwt_expired(token: &str, now: Timestamp) -> bool {
+    jwt_expiry(token).is_some_and(|expiry| expiry <= now.as_second())
+}
+
+fn jwt_expiry(token: &str) -> Option<i64> {
+    let mut parts = token.split('.');
+    let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
+    if header.is_empty() || signature.is_empty() || parts.next().is_some() {
+        return None;
+    }
+
+    let decoded = base64url_decode(payload)?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    value.get("exp")?.as_i64()
+}
+
+fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+    let mut accumulator = 0u32;
+    let mut bits = 0u32;
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+
+    for byte in input.bytes() {
+        let value = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'-' => 62,
+            b'_' => 63,
+            b'=' => continue,
+            _ => return None,
+        } as u32;
+
+        accumulator = (accumulator << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((accumulator >> bits) as u8);
+        }
+    }
+
+    Some(out)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UsageResponse {
+    plan_type: Option<String>,
+    rate_limit: Option<RateLimit>,
+    additional_rate_limits: Option<Vec<AdditionalLimit>>,
+    credits: Option<Credits>,
+    rate_limit_reset_credits: Option<ResetCredits>,
+    /// The provider's own observation time, when it sends one.
+    as_of: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+struct RateLimit {
+    primary_window: Option<WindowPayload>,
+    secondary_window: Option<WindowPayload>,
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+struct WindowPayload {
+    used_percent: Option<f64>,
+    used: Option<f64>,
+    limit: Option<f64>,
+    limit_window_seconds: Option<u64>,
+    reset_after: Option<f64>,
+    reset_after_seconds: Option<f64>,
+    reset_at: Option<i64>,
+    starts_at: Option<String>,
+    expires_at: Option<String>,
+    name: Option<String>,
+    key: Option<String>,
+}
+
+impl WindowPayload {
+    fn reset_seconds(&self) -> Option<i64> {
+        self.reset_after
+            .or(self.reset_after_seconds)
+            .filter(|seconds| seconds.is_finite())
+            .map(|seconds| seconds.round() as i64)
+    }
+}
+
+#[derive(Debug, Default, Clone, Deserialize)]
+struct AdditionalLimit {
+    limit_name: Option<String>,
+    rate_limit: Option<RateLimit>,
+    #[serde(flatten)]
+    window: WindowPayload,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Credits {
+    balance: Option<f64>,
+    unlimited: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResetCredits {
+    available_count: Option<u32>,
+}
+
+fn normalise(usage: UsageResponse, now: Timestamp) -> Normalised {
+    let mut used_ids = HashSet::new();
+    let mut windows = Vec::new();
+
+    if let Some(rate_limit) = usage.rate_limit.as_ref() {
+        if let Some(payload) = rate_limit.primary_window.as_ref() {
+            windows.push(build_window(payload, None, None, true, now, &mut used_ids));
+        }
+        if let Some(payload) = rate_limit.secondary_window.as_ref() {
+            windows.push(build_window(payload, None, None, false, now, &mut used_ids));
+        }
+    }
+
+    for limit in usage.additional_rate_limits.unwrap_or_default() {
+        let payload = limit
+            .rate_limit
+            .as_ref()
+            .and_then(|rate_limit| rate_limit.primary_window.as_ref())
+            .unwrap_or(&limit.window)
+            .clone();
+
+        // An additional window is identified by its name when it has one; only an
+        // unnamed entry falls back to its duration, which may collide with a main
+        // window and take a numeric suffix.
+        let id_base = limit
+            .limit_name
+            .as_deref()
+            .map(slug)
+            .filter(|slug| !slug.is_empty())
+            .or_else(|| payload.limit_window_seconds.map(duration_id));
+
+        windows.push(build_window(
+            &payload,
+            limit.limit_name.as_deref(),
+            id_base,
+            false,
+            now,
+            &mut used_ids,
+        ));
+    }
+
+    Normalised {
+        plan: usage.plan_type,
+        windows,
+        balance: balance(usage.credits.as_ref()),
+        reset_cards: reset_cards(usage.rate_limit_reset_credits.as_ref()),
+        source_time: usage.as_of.as_deref().and_then(parse_timestamp),
+    }
+}
+
+fn build_window(
+    payload: &WindowPayload,
+    display_name: Option<&str>,
+    id_base: Option<String>,
+    primary: bool,
+    now: Timestamp,
+    used_ids: &mut HashSet<String>,
+) -> Window {
+    let base_id = id_base.unwrap_or_else(|| {
+        window_id(
+            payload.key.as_deref(),
+            payload.limit_window_seconds,
+            payload.name.as_deref().or(display_name),
+        )
+    });
+    let name = window_name(payload.name.as_deref().or(display_name), &base_id);
+    let id = dedupe_id(base_id, used_ids);
+
+    let starts_at = payload.starts_at.as_deref().and_then(parse_timestamp);
+    let expires_at = payload.expires_at.as_deref().and_then(parse_timestamp);
+    let resets_at = payload.reset_at.and_then(timestamp_from_epoch).or_else(|| {
+        payload
+            .reset_seconds()
+            .and_then(|seconds| timestamp_from_epoch(now.as_second().saturating_add(seconds)))
+    });
+
+    let (used_percent, remaining_percent) =
+        percentages(payload.used_percent, payload.used, payload.limit);
+
+    Window {
+        id,
+        name,
+        primary,
+        kind: window_kind(starts_at, expires_at),
+        duration_secs: payload.limit_window_seconds,
+        anchor: None,
+        starts_at,
+        resets_at,
+        expires_at,
+        used: None,
+        limit: None,
+        remaining: None,
+        used_percent,
+        remaining_percent,
+    }
+}
+
+fn balance(credits: Option<&Credits>) -> Option<Balance> {
+    let credits = credits?;
+    if credits.unlimited == Some(true) {
+        return None;
+    }
+    credits.balance.map(|value| Balance {
+        value,
+        unit: Unit::Credits,
+    })
+}
+
+fn reset_cards(reset_credits: Option<&ResetCredits>) -> Option<ResetCards> {
+    let count = reset_credits?.available_count?;
+    Some(ResetCards { count, cards: None })
+}
+
+fn parse_timestamp(text: &str) -> Option<Timestamp> {
+    text.parse().ok()
+}
+
+fn describe_http_error(error: &HttpError, access_token: &str) -> String {
+    match error {
+        HttpError::Timeout => "request timed out".to_string(),
+        HttpError::Transport(detail) => truncate(
+            &redact(&format!("network error: {detail}"), access_token),
+            MAX_ERROR_CHARS,
+        ),
+    }
+}
+
+fn http_failure_message(status: u16, body: &[u8], access_token: &str) -> String {
+    let body = String::from_utf8_lossy(body);
+    let snippet = truncate(&redact(&body, access_token), MAX_ERROR_CHARS);
+
+    if snippet.trim().is_empty() {
+        format!("provider returned HTTP {status}")
+    } else {
+        truncate(
+            &format!("provider returned HTTP {status}: {snippet}"),
+            MAX_ERROR_CHARS,
+        )
+    }
+}
+
+/// Removes anything that looks like a credential before text reaches an error.
+fn redact(text: &str, access_token: &str) -> String {
+    let replaced = if access_token.is_empty() {
+        text.to_string()
+    } else {
+        text.replace(access_token, "[redacted-token]")
+    };
+
+    let mut out = Vec::new();
+    let mut after_bearer = false;
+    for word in replaced.split_whitespace() {
+        if after_bearer {
+            after_bearer = false;
+            out.push("[redacted-token]".to_string());
+        } else if word.eq_ignore_ascii_case("bearer") {
+            after_bearer = true;
+            out.push(word.to_string());
+        } else if word.contains('@')
+            && !word.starts_with('@')
+            && !word.ends_with('@')
+            && word.len() > 1
+        {
+            out.push("[redacted-email]".to_string());
+        } else if word.starts_with("sk-") || word.starts_with("eyJ") {
+            out.push("[redacted-token]".to_string());
+        } else {
+            out.push(word.to_string());
+        }
+    }
+
+    out.join(" ")
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{base64url_decode, jwt_expired, usage_url};
+    use jiff::Timestamp;
+
+    #[test]
+    fn official_hosts_keep_the_backend_api_segment() {
+        assert_eq!(
+            usage_url("https://chatgpt.com/backend-api"),
+            "https://chatgpt.com/backend-api/wham/usage"
+        );
+        assert_eq!(
+            usage_url("https://chat.openai.com/backend-api"),
+            "https://chat.openai.com/backend-api/wham/usage"
+        );
+        assert_eq!(
+            usage_url("https://chatgpt.com"),
+            "https://chatgpt.com/backend-api/wham/usage"
+        );
+    }
+
+    #[test]
+    fn a_relay_uses_the_relay_path() {
+        assert_eq!(
+            usage_url("https://relay.example.com"),
+            "https://relay.example.com/api/codex/usage"
+        );
+    }
+
+    #[test]
+    fn a_backend_api_segment_is_not_added_again() {
+        assert_eq!(
+            usage_url("https://chatgpt.com/backend-api/backend-api"),
+            "https://chatgpt.com/backend-api/backend-api/wham/usage"
+        );
+    }
+
+    #[test]
+    fn an_expired_jwt_is_detected() {
+        let token = synthetic_jwt(1_700_000_000);
+        let now: Timestamp = "2026-11-13T00:00:00Z".parse().expect("timestamp");
+
+        assert!(jwt_expired(&token, now));
+        assert!(!jwt_expired("redacted-access-token", now));
+    }
+
+    fn synthetic_jwt(exp: i64) -> String {
+        let payload = format!("{{\"exp\":{exp}}}");
+        format!(
+            "eyJhbGciOiJub25lIn0.{}.signature",
+            base64url_encode(payload.as_bytes())
+        )
+    }
+
+    fn base64url_encode(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                chunk.get(1).copied().unwrap_or(0),
+                chunk.get(2).copied().unwrap_or(0),
+            ];
+            let value = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            out.push(ALPHABET[(value >> 18 & 63) as usize] as char);
+            out.push(ALPHABET[(value >> 12 & 63) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[(value >> 6 & 63) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[(value & 63) as usize] as char);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn base64url_round_trips() {
+        assert_eq!(
+            base64url_decode(&base64url_encode(b"{\"exp\":123}")),
+            Some(b"{\"exp\":123}".to_vec())
+        );
+    }
+}

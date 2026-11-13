@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; built from the documented Codex usage response shape"
+http_status = 200
+referenced_by = ["ADP-10"]

@@ -8,4 +8,6 @@ pub mod config;
 pub mod credential;
 pub mod domain;
 pub mod envelope;
+pub mod normalise;
 pub mod paths;
+pub mod store;

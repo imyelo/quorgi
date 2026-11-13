@@ -1,19 +1,22 @@
 //! `quorgi` — a local-first observer for AI subscription quotas.
 //!
-//! This slice does one thing end to end: read `config.toml`, turn it into account
-//! snapshots, and print them. No network request is made and no snapshot is stored,
-//! so every account is `unavailable` — which is information, not a failure.
+//! `refresh` fetches one account (or all enabled accounts), normalises the answer
+//! and writes a snapshot. `get` refreshes by default and reads the same snapshots,
+//! while `get --cached-only` never opens a socket.
 
 use std::process::ExitCode;
 
+use jiff::Timestamp;
+
 use quorgi_core::config::{self, Config};
-use quorgi_core::credential;
-use quorgi_core::domain::{Account, Snapshot};
+use quorgi_core::domain::{Account, Snapshot, Status};
 use quorgi_core::envelope;
 use quorgi_core::paths::Paths;
-use quorgi_providers::PROVIDER_IDS;
+use quorgi_core::store::SnapshotStore;
+use quorgi_providers::http::{HttpClient, ReqwestClient};
+use quorgi_providers::{PROVIDER_IDS, codex};
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--json]";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--json]\n       quorgi refresh [<account>] [--json]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -23,6 +26,7 @@ fn main() -> ExitCode {
 
     match command.as_str() {
         "get" => get(arguments),
+        "refresh" => refresh(arguments),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -31,30 +35,138 @@ fn main() -> ExitCode {
     }
 }
 
-fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
-    let mut requested_account: Option<String> = None;
-    let mut json = false;
+#[derive(Debug, Default)]
+struct Parsed {
+    account: Option<String>,
+    json: bool,
+    cached_only: bool,
+}
+
+fn parse(
+    arguments: impl Iterator<Item = String>,
+    allow_cached_only: bool,
+) -> Result<Parsed, ExitCode> {
+    let mut parsed = Parsed::default();
 
     for argument in arguments {
         match argument.as_str() {
-            "--json" => json = true,
-            // Accepted for contract compatibility. Nothing can be refreshed yet, so
-            // reading only the cache and reading the cache are the same thing.
-            "--cached-only" => {}
+            "--json" => parsed.json = true,
+            "--cached-only" if allow_cached_only => parsed.cached_only = true,
             flag if flag.starts_with('-') => {
-                return usage_error(&format!("unknown option \"{flag}\""));
+                return Err(usage_error(&format!("unknown option \"{flag}\"")));
             }
             account => {
-                if requested_account.replace(account.to_string()).is_some() {
-                    return usage_error("expected at most one account");
+                if parsed.account.replace(account.to_string()).is_some() {
+                    return Err(usage_error("expected at most one account"));
                 }
             }
         }
     }
 
+    Ok(parsed)
+}
+
+fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = match parse(arguments, true) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+
+    let (config, store) = match environment() {
+        Ok(environment) => environment,
+        Err(code) => return code,
+    };
+
+    let accounts = match selected(&config, parsed.account.as_deref()) {
+        Ok(accounts) => accounts,
+        Err(code) => return code,
+    };
+
+    let client = if parsed.cached_only {
+        None
+    } else {
+        match ReqwestClient::new() {
+            Ok(client) => Some(client),
+            Err(error) => return fail(&format!("cannot prepare the HTTP client: {error}")),
+        }
+    };
+
+    let now = Timestamp::now();
+    let mut snapshots = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        let previous = store
+            .load(&account.id)
+            .unwrap_or_else(|| Snapshot::unrefreshed(account));
+
+        let snapshot = match client.as_ref() {
+            Some(client) => match refresh_one(account, &previous, &store, client, now) {
+                Ok(snapshot) => snapshot,
+                Err(message) => return fail(&message),
+            },
+            None => previous,
+        };
+
+        snapshots.push(snapshot);
+    }
+
+    print(&snapshots, parsed.json);
+    ExitCode::SUCCESS
+}
+
+fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = match parse(arguments, false) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+
+    let (config, store) = match environment() {
+        Ok(environment) => environment,
+        Err(code) => return code,
+    };
+
+    let accounts = match selected(&config, parsed.account.as_deref()) {
+        Ok(accounts) => accounts,
+        Err(code) => return code,
+    };
+
+    let client = match ReqwestClient::new() {
+        Ok(client) => client,
+        Err(error) => return fail(&format!("cannot prepare the HTTP client: {error}")),
+    };
+
+    let now = Timestamp::now();
+    let mut snapshots = Vec::with_capacity(accounts.len());
+    let mut failed = false;
+    for account in accounts {
+        let previous = store
+            .load(&account.id)
+            .unwrap_or_else(|| Snapshot::unrefreshed(account));
+
+        let snapshot = match refresh_one(account, &previous, &store, &client, now) {
+            Ok(snapshot) => snapshot,
+            Err(message) => return fail(&message),
+        };
+
+        if snapshot.status != Status::Ok {
+            failed = true;
+        }
+        snapshots.push(snapshot);
+    }
+
+    print(&snapshots, parsed.json);
+
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// Reads config and prepares the snapshot store. Only hard errors reach the caller.
+fn environment() -> Result<(Config, SnapshotStore), ExitCode> {
     let paths = Paths::from_env();
     if let Err(error) = paths.ensure_layout() {
-        return fail(&format!("cannot prepare the data directory: {error}"));
+        return Err(fail(&format!("cannot prepare the data directory: {error}")));
     }
 
     let config = match config::load(&paths.config_file(), PROVIDER_IDS) {
@@ -66,44 +178,55 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
             );
             Config::default()
         }
-        Err(error) => return fail(&error.to_string()),
+        Err(error) => return Err(fail(&error.to_string())),
     };
 
-    let selected = match requested_account {
+    Ok((config, SnapshotStore::new(paths.snapshots_dir())))
+}
+
+fn selected<'a>(config: &'a Config, requested: Option<&str>) -> Result<Vec<&'a Account>, ExitCode> {
+    match requested {
         Some(id) => match config
             .accounts
             .iter()
             .find(|account| account.id.as_str() == id)
         {
-            Some(account) => vec![account],
-            None => return unknown_account(&config, &id),
+            Some(account) => Ok(vec![account]),
+            None => Err(unknown_account(config, id)),
         },
-        None => config
+        None => Ok(config
             .accounts
             .iter()
             .filter(|account| account.enabled)
-            .collect(),
-    };
-
-    let snapshots: Vec<Snapshot> = selected.into_iter().map(snapshot_for).collect();
-
-    if json {
-        println!("{}", envelope::render_json(&snapshots));
-    } else {
-        print!("{}", envelope::render_text(&snapshots));
+            .collect()),
     }
-
-    ExitCode::SUCCESS
 }
 
-/// The snapshot of an account that has not been refreshed.
+/// Fetches one account, merges the outcome with what was already known, and stores it.
 ///
-/// A credential that cannot be read is reported on the account, not as a process
-/// failure: one broken account must not hide the others.
-fn snapshot_for(account: &Account) -> Snapshot {
-    match credential::unreadable(&account.credential) {
-        Some(error) => Snapshot::misconfigured(account, error),
-        None => Snapshot::unrefreshed(account),
+/// A failed fetch keeps the previous values and the previous `observed_at`; only
+/// the status and the error change. A snapshot is never rewritten with nulls.
+fn refresh_one(
+    account: &Account,
+    previous: &Snapshot,
+    store: &SnapshotStore,
+    http: &dyn HttpClient,
+    now: Timestamp,
+) -> Result<Snapshot, String> {
+    let snapshot = codex::fetch(account, previous, http, now);
+
+    store
+        .save(&snapshot)
+        .map_err(|error| format!("cannot write snapshot for {}: {error}", account.id))?;
+
+    Ok(snapshot)
+}
+
+fn print(snapshots: &[Snapshot], json: bool) {
+    if json {
+        println!("{}", envelope::render_json_at(snapshots, Timestamp::now()));
+    } else {
+        print!("{}", envelope::render_text(snapshots));
     }
 }
 

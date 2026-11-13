@@ -1,0 +1,6 @@
+{
+  "plan_type": "pro",
+  "rate_limit": null,
+  "credits": { "has_credits": true, "unlimited": false, "balance": 12.5 },
+  "rate_limit_reset_credits": { "available_count": 2 }
+}

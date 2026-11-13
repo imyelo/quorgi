@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; error body is not a provider response"
+http_status = 500
+referenced_by = ["generic non-2xx"]

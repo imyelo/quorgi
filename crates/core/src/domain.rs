@@ -5,11 +5,11 @@
 
 use jiff::Timestamp;
 use serde::ser::SerializeMap;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use toml_edit::Table;
 
 /// Stable identity of an account, a slug such as `codex-work`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AccountId(String);
 
@@ -30,7 +30,7 @@ impl std::fmt::Display for AccountId {
 }
 
 /// Stable identity of a provider, such as `codex`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ProviderId(String);
 
@@ -84,7 +84,8 @@ pub struct CredentialRef {
 }
 
 /// The outcome of the last refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Status {
     Ok,
     Unauthenticated,
@@ -112,7 +113,7 @@ impl Serialize for Status {
 }
 
 /// One limit or allowance an account reports.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Window {
     /// Stable key: the provider's own, else derived from `duration_secs`.
     pub id: String,
@@ -134,7 +135,7 @@ pub struct Window {
     pub remaining_percent: Option<f64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowKind {
     /// A window that refills periodically.
@@ -143,7 +144,7 @@ pub enum WindowKind {
     Allowance,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Anchor {
     Rolling,
@@ -152,7 +153,7 @@ pub enum Anchor {
 }
 
 /// A quantity and the unit it is measured in.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Amount {
     pub value: f64,
     pub unit: Unit,
@@ -189,22 +190,44 @@ impl Serialize for Unit {
     }
 }
 
+impl<'de> Deserialize<'de> for Unit {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Name(String),
+            Usd { usd: String },
+        }
+
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Name(name) => match name.as_str() {
+                "tokens" => Self::Tokens,
+                "credits" => Self::Credits,
+                "requests" => Self::Requests,
+                "searches" => Self::Searches,
+                _ => Self::Unknown,
+            },
+            Wire::Usd { usd } => Self::Usd { currency: usd },
+        })
+    }
+}
+
 /// Prepaid money or credits an account holds.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Balance {
     pub value: f64,
     pub unit: Unit,
 }
 
 /// Reset cards the account holds. The count is always known; the cards may not be.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResetCards {
     pub count: u32,
     /// `None` when the detail endpoint failed, an empty list when it returned none.
     pub cards: Option<Vec<ResetCard>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResetCard {
     /// Absent means the card never expires.
     pub expires_at: Option<Timestamp>,
@@ -213,7 +236,7 @@ pub struct ResetCard {
 }
 
 /// Why a snapshot is not `ok`. Carries no credential paths or values.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorInfo {
     pub message: String,
 }
@@ -230,7 +253,7 @@ impl ErrorInfo {
 ///
 /// `observed_at` is when the data was actually read. A failed refresh leaves it
 /// alone, so staleness grows instead of being reset by an attempt.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub account: AccountId,
     pub provider: ProviderId,
@@ -267,6 +290,16 @@ impl Snapshot {
             status: Status::Misconfigured,
             error: Some(error),
             ..Self::unrefreshed(account)
+        }
+    }
+
+    /// A failed refresh: keep every observed value and the old observation time,
+    /// change only what the attempt learned. A failure never erases numbers.
+    pub fn failed(previous: &Snapshot, status: Status, error: ErrorInfo) -> Self {
+        Self {
+            status,
+            error: Some(error),
+            ..previous.clone()
         }
     }
 }

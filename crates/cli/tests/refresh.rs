@@ -1,0 +1,250 @@
+//! `quorgi refresh` and the roundtrip through the snapshot store.
+//!
+//! The endpoint is loopback and the fixtures are synthetic, so no test reaches a
+//! real provider and no test reads a real credential.
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use support::{Server, fixture, fixture_text};
+use tempfile::TempDir;
+
+struct Output {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn run(home: &Path, arguments: &[&str]) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_quorgi"))
+        .args(arguments)
+        .env("QUORGI_HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .output()
+        .expect("running the quorgi binary");
+
+    Output {
+        code: output.status.code().expect("the binary exits with a code"),
+        stdout: String::from_utf8(output.stdout).expect("utf8 on stdout"),
+        stderr: String::from_utf8(output.stderr).expect("utf8 on stderr"),
+    }
+}
+
+fn temp_home() -> TempDir {
+    TempDir::new().expect("temp dir")
+}
+
+fn write_codex_config(home: &Path, base_url: &str, credential: &Path) -> PathBuf {
+    let path = home.join("config.toml");
+    fs::write(
+        &path,
+        format!(
+            concat!(
+                "[[accounts]]\n",
+                "id = \"codex-work\"\n",
+                "provider = \"codex\"\n",
+                "credential = {{ kind = \"file\", name = \"{}\" }}\n",
+                "options = {{ base_url = \"{}\" }}\n",
+            ),
+            credential.display(),
+            base_url
+        ),
+    )
+    .expect("write config");
+    path
+}
+
+fn envelope(output: &Output) -> serde_json::Value {
+    serde_json::from_str(&output.stdout).expect("json on stdout")
+}
+
+#[test]
+fn refresh_then_cached_get_reads_the_same_snapshot_without_another_request() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_codex_config(
+        home.path(),
+        &server.base_url(),
+        &fixture("ok-full", "auth.json"),
+    );
+
+    let refreshed = run(home.path(), &["refresh", "--json"]);
+    assert_eq!(refreshed.code, 0, "stderr: {}", refreshed.stderr);
+    assert_eq!(server.hits(), 1, "one refresh is one request");
+
+    let value = envelope(&refreshed);
+    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["accounts"][0]["status"], "ok");
+    assert_eq!(
+        value["accounts"][0]["windows"].as_array().map(Vec::len),
+        Some(2)
+    );
+    let observed_at = value["accounts"][0]["observed_at"].clone();
+    assert!(observed_at.is_string(), "{observed_at}");
+
+    let snapshot_path = home.path().join("cache/snapshots/codex-work.json");
+    let snapshot: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&snapshot_path).expect("snapshot on disk"))
+            .expect("parseable snapshot");
+    assert_eq!(snapshot["observed_at"], observed_at);
+
+    let entries: Vec<String> = fs::read_dir(home.path().join("cache/snapshots"))
+        .expect("snapshots dir")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(entries, ["codex-work.json"], "no temporary file remains");
+
+    let cached = run(home.path(), &["get", "--cached-only", "--json"]);
+    assert_eq!(cached.code, 0, "stderr: {}", cached.stderr);
+    assert_eq!(server.hits(), 1, "cached-only must not request");
+
+    let cached_value = envelope(&cached);
+    assert_eq!(cached_value["accounts"][0]["observed_at"], observed_at);
+    assert_eq!(cached_value["accounts"][0]["status"], "ok");
+    assert!(
+        cached_value["accounts"][0]["age_secs"].is_u64(),
+        "age is derived: {}",
+        cached_value["accounts"][0]["age_secs"]
+    );
+    assert_eq!(cached_value["accounts"][0]["stale"], false);
+}
+
+#[test]
+fn get_refreshes_by_default_and_writes_a_snapshot() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_codex_config(
+        home.path(),
+        &server.base_url(),
+        &fixture("ok-full", "auth.json"),
+    );
+
+    let output = run(home.path(), &["get", "--json"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(server.hits(), 1);
+    assert_eq!(envelope(&output)["accounts"][0]["status"], "ok");
+    assert!(
+        home.path()
+            .join("cache/snapshots/codex-work.json")
+            .is_file()
+    );
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("GET /api/codex/usage HTTP/1.1"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[0]
+            .to_ascii_lowercase()
+            .contains("authorization: bearer redacted-access-token"),
+        "{}",
+        requests[0]
+    );
+}
+
+#[test]
+fn cached_only_keeps_the_last_snapshot_when_the_credential_is_unreadable() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_codex_config(
+        home.path(),
+        &server.base_url(),
+        &fixture("ok-full", "auth.json"),
+    );
+    let refreshed = run(home.path(), &["refresh", "--json"]);
+    assert_eq!(refreshed.code, 0, "stderr: {}", refreshed.stderr);
+    let observed_at = envelope(&refreshed)["accounts"][0]["observed_at"].clone();
+
+    write_codex_config(
+        home.path(),
+        &server.base_url(),
+        Path::new("/nonexistent/quorgi-test-missing-auth.json"),
+    );
+
+    let cached = run(home.path(), &["get", "--cached-only", "--json"]);
+
+    assert_eq!(cached.code, 0, "stderr: {}", cached.stderr);
+    assert_eq!(server.hits(), 1, "cached-only must not request");
+    let value = envelope(&cached);
+    assert_eq!(value["accounts"][0]["status"], "ok");
+    assert_eq!(
+        value["accounts"][0]["windows"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(value["accounts"][0]["observed_at"], observed_at);
+}
+
+#[test]
+fn refresh_reports_a_failed_account_with_exit_1() {
+    let home = temp_home();
+    let server = Server::with_status(500, "{\"error\":{\"message\":\"internal error\"}}");
+    write_codex_config(
+        home.path(),
+        &server.base_url(),
+        &fixture("ok-full", "auth.json"),
+    );
+
+    let output = run(home.path(), &["refresh", "--json"]);
+
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert_eq!(server.hits(), 1);
+    let value = envelope(&output);
+    assert_eq!(value["accounts"][0]["status"], "unavailable");
+    assert!(
+        value["accounts"][0]["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("HTTP 500")),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        home.path()
+            .join("cache/snapshots/codex-work.json")
+            .is_file()
+    );
+}
+
+#[test]
+fn neither_output_contains_the_access_token() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_codex_config(
+        home.path(),
+        &server.base_url(),
+        &fixture("ok-full", "auth.json"),
+    );
+
+    let cases: &[&[&str]] = &[
+        &["refresh", "--json"],
+        &["get", "--json"],
+        &["get", "--cached-only", "--json"],
+    ];
+    for arguments in cases {
+        let output = run(home.path(), arguments);
+        assert!(
+            !output.stdout.contains("redacted-access-token"),
+            "stdout leaked a token: {}",
+            output.stdout
+        );
+        assert!(
+            !output.stderr.contains("redacted-access-token"),
+            "stderr leaked a token: {}",
+            output.stderr
+        );
+    }
+}
