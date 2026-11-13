@@ -11,6 +11,7 @@ pub mod coordinator;
 pub mod credential;
 pub mod domain;
 pub mod envelope;
+pub mod freshness;
 pub mod lock;
 pub mod normalise;
 pub mod paths;

@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic; windows carry raw counts next to their percentages, so amounts can be kept without inventing a unit"
+http_status = 200
+referenced_by = ["ADP-30"]

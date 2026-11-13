@@ -106,6 +106,86 @@ fn an_error_message_leaves_the_process_with_its_identifiers_rewritten() {
     assert!(!message.contains("user@example.com"), "{message}");
 }
 
+#[test]
+fn every_provider_echoed_string_leaves_the_process_redacted() {
+    // Long, mixed case and alphanumeric: the shape the structural pass rewrites.
+    let secret = "Ab3SecretTokenValue42zz";
+    let mut snapshot = snapshot(Some(at("2026-11-13T00:00:00Z")));
+    snapshot.status = Status::Ok;
+    snapshot.plan = Some(secret.to_string());
+    snapshot.windows = vec![Window {
+        id: secret.to_string(),
+        name: secret.to_string(),
+        primary: true,
+        kind: WindowKind::Recurring,
+        duration_secs: Some(18_000),
+        anchor: None,
+        starts_at: None,
+        resets_at: None,
+        expires_at: None,
+        used: None,
+        limit: None,
+        remaining: None,
+        used_percent: Some(42.0),
+        remaining_percent: Some(58.0),
+    }];
+    snapshot.reset_cards = Some(quorgi_core::domain::ResetCards {
+        count: 1,
+        cards: Some(vec![quorgi_core::domain::ResetCard {
+            expires_at: None,
+            status: secret.to_string(),
+        }]),
+    });
+
+    let rendered = render_json_at(&[snapshot], at("2026-11-13T00:05:00Z"));
+    let value: serde_json::Value = serde_json::from_str(&rendered).expect("json");
+    let account = &value["accounts"][0];
+
+    assert!(
+        !rendered.contains(secret),
+        "a provider-echoed value reached the envelope: {rendered}"
+    );
+    assert_eq!(account["plan"], "[redacted-token]");
+    assert_eq!(account["windows"][0]["id"], "[redacted-token]");
+    assert_eq!(account["windows"][0]["name"], "[redacted-token]");
+    assert_eq!(
+        account["reset_cards"]["cards"][0]["status"],
+        "[redacted-token]"
+    );
+}
+
+#[test]
+fn an_ordinary_provider_string_passes_through_unchanged() {
+    let mut snapshot = snapshot(Some(at("2026-11-13T00:00:00Z")));
+    snapshot.status = Status::Ok;
+    snapshot.plan = Some("pro".to_string());
+    snapshot.windows = vec![Window {
+        id: "5h".to_string(),
+        name: "Code review".to_string(),
+        primary: true,
+        kind: WindowKind::Recurring,
+        duration_secs: Some(18_000),
+        anchor: None,
+        starts_at: None,
+        resets_at: None,
+        expires_at: None,
+        used: None,
+        limit: None,
+        remaining: None,
+        used_percent: Some(42.0),
+        remaining_percent: Some(58.0),
+    }];
+
+    let value: serde_json::Value =
+        serde_json::from_str(&render_json_at(&[snapshot], at("2026-11-13T00:05:00Z")))
+            .expect("json");
+    let account = &value["accounts"][0];
+
+    assert_eq!(account["plan"], "pro");
+    assert_eq!(account["windows"][0]["id"], "5h", "a derived id is ours");
+    assert_eq!(account["windows"][0]["name"], "Code review");
+}
+
 fn window(name: &str, used_percent: Option<f64>, resets_in_secs: i64, now: Timestamp) -> Window {
     Window {
         id: name.to_string(),
@@ -133,7 +213,7 @@ fn render(snapshot: &Snapshot, now: Timestamp, ttl_secs: Option<u64>) -> String 
 }
 
 #[test]
-fn a_human_line_names_the_account_the_window_the_used_side_and_the_countdown() {
+fn a_human_line_names_the_account_the_window_the_remaining_side_and_the_countdown() {
     let now = at("2026-11-13T00:00:00Z");
     let mut account = snapshot(Some(now));
     account.status = Status::Ok;
@@ -144,7 +224,7 @@ fn a_human_line_names_the_account_the_window_the_used_side_and_the_countdown() {
 
     assert_eq!(
         render(&account, now, None),
-        "codex-work  5h  42%  1h0m\ncodex-work  7d  71.5%  12h0m\n"
+        "codex-work  5h  58%  1h0m\ncodex-work  7d  28.5%  12h0m\n"
     );
 }
 
@@ -168,7 +248,7 @@ fn a_window_without_a_reset_shows_no_countdown() {
     only.remaining_percent = Some(90.0);
     account.windows = vec![only];
 
-    assert_eq!(render(&account, now, None), "codex-work  usage  10%  --\n");
+    assert_eq!(render(&account, now, None), "codex-work  usage  90%  --\n");
 }
 
 #[test]
@@ -185,7 +265,7 @@ fn an_allowance_shows_its_start_and_end_instead_of_a_countdown() {
 
     assert_eq!(
         render(&account, now, None),
-        "codex-work  allowance  70%  2026-11-13T00:00:00Z → 2026-12-01T00:00:00Z\n"
+        "codex-work  allowance  30%  2026-11-13T00:00:00Z → 2026-12-01T00:00:00Z\n"
     );
 }
 
@@ -206,7 +286,7 @@ fn every_failure_status_has_its_own_marker_and_a_reset_moment_reads_now() {
 
         assert_eq!(
             render(&account, now, None),
-            format!("codex-work  5h  42%  now  {marker}\n"),
+            format!("codex-work  5h  58%  now  {marker}\n"),
             "{}",
             status.as_str()
         );
@@ -223,7 +303,7 @@ fn a_stale_account_trails_its_age_and_still_shows_the_last_numbers() {
 
     assert_eq!(
         render(&account, now, Some(300)),
-        "codex-work  5h  42%  1h0m  auth!  ~12m\n"
+        "codex-work  5h  58%  1h0m  auth!  ~12m\n"
     );
 }
 

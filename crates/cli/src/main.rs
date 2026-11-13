@@ -9,21 +9,23 @@
 //! independent per-account decisions: one account's lock or backoff never delays
 //! another's output.
 
-use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use jiff::Timestamp;
 
 use quorgi_core::clock::SystemClock;
 use quorgi_core::config::{self, Config};
-use quorgi_core::coordinator::{Coordinator, Limits, Outcome, Trigger};
-use quorgi_core::domain::{Account, ErrorInfo, Snapshot, Status};
+use quorgi_core::coordinator::{Coordinator, Outcome, RefreshPolicy, Trigger};
+use quorgi_core::credential;
+use quorgi_core::domain::{Account, ErrorInfo, Failure, Observation, Snapshot, Status};
 use quorgi_core::envelope;
+use quorgi_core::lock::AccountLock;
 use quorgi_core::paths::Paths;
 use quorgi_core::redact::redact;
 use quorgi_core::state::StateStore;
 use quorgi_core::store::SnapshotStore;
-use quorgi_providers::http::ReqwestClient;
+use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::{PROVIDER_IDS, codex};
 
 const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]";
@@ -83,7 +85,19 @@ struct Environment {
     config: Config,
     store: SnapshotStore,
     state: StateStore,
-    locks: std::path::PathBuf,
+    locks: PathBuf,
+    /// Where `kind = "secret"` accounts are resolved from. Never created here.
+    secrets: PathBuf,
+}
+
+/// Everything one account contributes to the printed output.
+///
+/// The label and the TTL travel with the snapshot, so the printer does not need two
+/// parallel maps keyed by account id.
+struct Report {
+    snapshot: Snapshot,
+    label: String,
+    ttl_secs: u64,
 }
 
 fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
@@ -96,7 +110,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
         Ok(environment) => environment,
         Err(code) => return code,
     };
-    let (config, store) = (&environment.config, &environment.store);
+    let config = &environment.config;
 
     let accounts = match selected(config, parsed.account.as_deref()) {
         Ok(accounts) => accounts,
@@ -112,52 +126,21 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
             Err(error) => return fail(&format!("cannot prepare the HTTP client: {error}")),
         }
     };
+    let live: Option<&dyn HttpClient> = client.as_ref().map(|client| client as &dyn HttpClient);
 
-    let clock = SystemClock;
-    let coordinator = Coordinator::new(
-        &environment.store,
-        &environment.state,
-        &environment.locks,
-        &clock,
-    );
-    let mut ttls: HashMap<String, u64> = HashMap::new();
-    let mut labels: HashMap<String, String> = HashMap::new();
-    let mut snapshots = Vec::with_capacity(accounts.len());
+    let (reports, _) = match gather(
+        &environment,
+        &parsed,
+        config,
+        accounts,
+        live,
+        Trigger::Implicit,
+    ) {
+        Ok(result) => result,
+        Err(code) => return code,
+    };
 
-    for account in accounts {
-        let Some(limits) = limits(config, account) else {
-            return fail(&no_adapter(account));
-        };
-        ttls.insert(account.id.as_str().to_string(), limits.ttl_secs);
-        labels.insert(account.id.as_str().to_string(), account.label.clone());
-
-        let mut note = None;
-        let snapshot = match client.as_ref() {
-            None => store
-                .load(&account.id)
-                .unwrap_or_else(|| Snapshot::unrefreshed(account)),
-            Some(client) => {
-                let outcome =
-                    coordinator.run(account, Trigger::Implicit, limits, |previous, now| {
-                        codex::fetch(account, previous, client, now)
-                    });
-                note = outcome.as_ref().ok().map(describe_outcome);
-
-                match outcome {
-                    Ok(Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot)) => snapshot,
-                    Ok(Outcome::TimedOut(previous)) => busy(account, previous),
-                    Err(error) => {
-                        return fail(&format!("cannot refresh {}: {error}", account.id));
-                    }
-                }
-            }
-        };
-
-        diagnostics(parsed.verbose, account, note, &snapshot);
-        snapshots.push(snapshot);
-    }
-
-    print(&snapshots, parsed.json, &ttls, &labels);
+    print(&reports, parsed.json);
     ExitCode::SUCCESS
 }
 
@@ -183,6 +166,42 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(error) => return fail(&format!("cannot prepare the HTTP client: {error}")),
     };
 
+    let (reports, failed) = match gather(
+        &environment,
+        &parsed,
+        config,
+        accounts,
+        Some(&client),
+        Trigger::Explicit,
+    ) {
+        Ok(result) => result,
+        Err(code) => return code,
+    };
+
+    print(&reports, parsed.json);
+
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// The per-account loop both commands share: policy lookup, the refresh decision,
+/// diagnostics and the report the printer needs.
+///
+/// `live` is `None` for a cached read. The trigger decides two things: an implicit
+/// run reuses fresh data and turns a lock timeout into an output-only `unavailable`
+/// snapshot, while an explicit run ignores backoff and fails the command when an
+/// account did not end up `ok`.
+fn gather(
+    environment: &Environment,
+    parsed: &Parsed,
+    config: &Config,
+    accounts: Vec<&Account>,
+    live: Option<&dyn HttpClient>,
+    trigger: Trigger,
+) -> Result<(Vec<Report>, bool), ExitCode> {
     let clock = SystemClock;
     let coordinator = Coordinator::new(
         &environment.store,
@@ -190,52 +209,64 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         &environment.locks,
         &clock,
     );
-    let mut ttls: HashMap<String, u64> = HashMap::new();
-    let mut labels: HashMap<String, String> = HashMap::new();
-    let mut snapshots = Vec::with_capacity(accounts.len());
+    let mut reports = Vec::with_capacity(accounts.len());
     let mut failed = false;
 
     for account in accounts {
-        let Some(limits) = limits(config, account) else {
-            return fail(&no_adapter(account));
+        let Some(policy) = policy(config, account) else {
+            return Err(fail(&no_adapter(account)));
         };
-        ttls.insert(account.id.as_str().to_string(), limits.ttl_secs);
-        labels.insert(account.id.as_str().to_string(), account.label.clone());
 
-        let outcome = coordinator.run(account, Trigger::Explicit, limits, |previous, now| {
-            codex::fetch(account, previous, &client, now)
-        });
-        let note = outcome.as_ref().ok().map(describe_outcome);
+        let mut note = None;
+        let snapshot = match live {
+            None => environment
+                .store
+                .load(&account.id)
+                .unwrap_or_else(|| Snapshot::unrefreshed(account)),
+            Some(client) => {
+                let outcome = coordinator.run(account, trigger, policy, |now| {
+                    attempt(account, client, &environment.secrets, now)
+                });
+                note = outcome.as_ref().ok().map(describe_outcome);
 
-        let snapshot = match outcome {
-            // Reused is a legitimate outcome: the minimum interval has not elapsed,
-            // or another process just refreshed the same account.
-            Ok(Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot)) => snapshot,
-            Ok(Outcome::TimedOut(previous)) => {
-                eprintln!(
-                    "error: timed out waiting for another quorgi refresh of {}; nothing written",
-                    account.id
-                );
-                failed = true;
-                previous.unwrap_or_else(|| Snapshot::unrefreshed(account))
+                match outcome {
+                    // Reused is a legitimate outcome: the minimum interval has not
+                    // elapsed, or another process just refreshed the same account.
+                    Ok(Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot)) => snapshot,
+                    Ok(Outcome::TimedOut(previous)) => {
+                        if trigger == Trigger::Explicit {
+                            eprintln!(
+                                "error: timed out waiting for another quorgi refresh of {}; nothing written",
+                                account.id
+                            );
+                            failed = true;
+                        }
+                        diagnostic_when_held(parsed.verbose, environment, account);
+                        if trigger == Trigger::Explicit {
+                            previous.unwrap_or_else(|| Snapshot::unrefreshed(account))
+                        } else {
+                            busy(account, previous)
+                        }
+                    }
+                    Err(error) => {
+                        return Err(fail(&format!("cannot refresh {}: {error}", account.id)));
+                    }
+                }
             }
-            Err(error) => return fail(&format!("cannot refresh {}: {error}", account.id)),
         };
 
         diagnostics(parsed.verbose, account, note, &snapshot);
-        if snapshot.status != Status::Ok {
+        if trigger == Trigger::Explicit && snapshot.status != Status::Ok {
             failed = true;
         }
-        snapshots.push(snapshot);
+        reports.push(Report {
+            snapshot,
+            label: account.label.clone(),
+            ttl_secs: policy.ttl_secs,
+        });
     }
 
-    print(&snapshots, parsed.json, &ttls, &labels);
-
-    if failed {
-        ExitCode::from(1)
-    } else {
-        ExitCode::SUCCESS
-    }
+    Ok((reports, failed))
 }
 
 /// Reads config and prepares the stores. Only hard errors reach the caller.
@@ -262,7 +293,28 @@ fn environment() -> Result<Environment, ExitCode> {
         store: SnapshotStore::new(paths.snapshots_dir()),
         state: StateStore::new(paths.state_file()),
         locks: paths.locks_dir(),
+        secrets: paths.secrets_file(),
     })
+}
+
+/// One refresh attempt: resolve the credential, then let the adapter fetch.
+///
+/// The credential is resolved in core, so the adapter is handed a token and never
+/// learns where it came from. A resolution failure is an attempt that produced no
+/// data; the coordinator turns it into a snapshot without erasing the last one.
+fn attempt(
+    account: &Account,
+    http: &dyn HttpClient,
+    secrets: &Path,
+    now: Timestamp,
+) -> Result<Observation, Failure> {
+    let credential = credential::resolve(&account.credential, secrets, now)?;
+    let context = codex::FetchContext {
+        http,
+        now,
+        credential: &credential,
+    };
+    codex::fetch(account, &context)
 }
 
 fn selected<'a>(config: &'a Config, requested: Option<&str>) -> Result<Vec<&'a Account>, ExitCode> {
@@ -284,7 +336,7 @@ fn selected<'a>(config: &'a Config, requested: Option<&str>) -> Result<Vec<&'a A
 }
 
 /// The TTL and interval in force for one account.
-fn limits(config: &Config, account: &Account) -> Option<Limits> {
+fn policy(config: &Config, account: &Account) -> Option<RefreshPolicy> {
     quorgi_providers::limits(
         account.provider.as_str(),
         config.providers.get(account.provider.as_str()),
@@ -337,28 +389,45 @@ fn diagnostics(verbose: bool, account: &Account, note: Option<&str>, snapshot: &
     }
 }
 
-fn print(
-    snapshots: &[Snapshot],
-    json: bool,
-    ttls: &HashMap<String, u64>,
-    labels: &HashMap<String, String>,
-) {
+/// Says when the holder of a contended lock started, so `--verbose` explains a wait.
+///
+/// The lock file records the moment for exactly this: a timeout is silent about why
+/// it lasted as long as it did.
+fn diagnostic_when_held(verbose: bool, environment: &Environment, account: &Account) {
+    if !verbose {
+        return;
+    }
+    if let Some(since) = AccountLock::held_since(&environment.locks, &account.id) {
+        eprintln!("diag: {}: refreshing since {since}", account.id);
+    }
+}
+
+/// The report for one snapshot, which carries everything the printer looks up.
+fn report_for<'a>(reports: &'a [Report], snapshot: &Snapshot) -> Option<&'a Report> {
+    reports
+        .iter()
+        .find(|report| report.snapshot.account == snapshot.account)
+}
+
+fn print(reports: &[Report], json: bool) {
     let now = Timestamp::now();
+    let snapshots: Vec<&Snapshot> = reports.iter().map(|report| &report.snapshot).collect();
+
     if json {
         println!(
             "{}",
-            envelope::render_json_at_with(snapshots, now, |snapshot| {
-                ttls.get(snapshot.account.as_str()).copied()
+            envelope::render_json_at_with(&snapshots, now, |snapshot| {
+                report_for(reports, snapshot).map(|report| report.ttl_secs)
             })
         );
     } else {
         print!(
             "{}",
             envelope::render_text_at_with(
-                snapshots,
+                &snapshots,
                 now,
-                |snapshot| ttls.get(snapshot.account.as_str()).copied(),
-                |snapshot| labels.get(snapshot.account.as_str()).cloned(),
+                |snapshot| report_for(reports, snapshot).map(|report| report.ttl_secs),
+                |snapshot| report_for(reports, snapshot).map(|report| report.label.clone()),
             )
         );
     }

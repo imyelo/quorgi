@@ -1,9 +1,10 @@
 //! Cross-process request coordination state.
 //!
 //! `state.json` records, per account, when a refresh was last attempted, how many
-//! attempts in a row have failed, and when the next implicit attempt becomes
-//! allowed. It lives next to the lock files rather than next to the snapshots
-//! because it describes attempts, not observations.
+//! attempts in a row have failed, and when the most recent failure happened. The
+//! next allowed attempt is derived from those last two. It lives next to the lock
+//! files rather than next to the snapshots because it describes attempts, not
+//! observations.
 //!
 //! Missing and unreadable state are both treated as empty: a damaged state file must
 //! cost one extra refresh, never a failure.
@@ -31,6 +32,11 @@ const BACKOFF_BASE_SECS: u64 = 60;
 const BACKOFF_CAP_SECS: u64 = 1_800;
 
 /// What one account's coordination record says.
+///
+/// The next allowed attempt is not stored: it is `last_failure_at` plus the wait for
+/// `backoff_level`. Storing both the level and the derived moment would let the two
+/// disagree, and an old-shaped file that lacks `last_failure_at` simply has no
+/// backoff scheduled.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountState {
     /// When a refresh was last attempted, successful or not.
@@ -39,9 +45,9 @@ pub struct AccountState {
     /// Consecutive failures; zero after a success.
     #[serde(default)]
     pub backoff_level: u32,
-    /// When an implicit refresh becomes allowed again.
+    /// When the most recent failure happened; absent before the first failure.
     #[serde(default)]
-    pub next_attempt_at: Option<Timestamp>,
+    pub last_failure_at: Option<Timestamp>,
 }
 
 impl AccountState {
@@ -49,7 +55,7 @@ impl AccountState {
     pub fn record_success(&mut self, at: Timestamp) {
         self.last_attempt_at = Some(at);
         self.backoff_level = 0;
-        self.next_attempt_at = None;
+        self.last_failure_at = None;
     }
 
     /// Records a failed refresh and schedules the next implicit attempt.
@@ -59,14 +65,19 @@ impl AccountState {
     pub fn record_failure(&mut self, at: Timestamp) {
         self.last_attempt_at = Some(at);
         self.backoff_level = self.backoff_level.saturating_add(1);
+        self.last_failure_at = Some(at);
+    }
+
+    /// When an implicit refresh becomes allowed again, derived from the failure.
+    pub fn next_attempt_at(&self) -> Option<Timestamp> {
+        let failed_at = self.last_failure_at?;
         let wait = backoff_secs(self.backoff_level);
-        self.next_attempt_at =
-            Timestamp::from_second(at.as_second().saturating_add(wait as i64)).ok();
+        Timestamp::from_second(failed_at.as_second().saturating_add(wait as i64)).ok()
     }
 
     /// Whether an implicit refresh is still blocked by a previous failure.
     pub fn is_backing_off(&self, now: Timestamp) -> bool {
-        self.next_attempt_at.is_some_and(|next| now < next)
+        self.next_attempt_at().is_some_and(|next| now < next)
     }
 
     /// Whether the minimum interval has elapsed since the last attempt.
@@ -96,19 +107,17 @@ pub fn backoff_secs(level: u32) -> u64 {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CoordinationState {
-    accounts: BTreeMap<String, AccountState>,
+    accounts: BTreeMap<AccountId, AccountState>,
 }
 
 impl CoordinationState {
     pub fn get(&self, account: &AccountId) -> Option<&AccountState> {
-        self.accounts.get(account.as_str())
+        self.accounts.get(account)
     }
 
     /// The record for one account, created empty on first use.
     pub fn entry(&mut self, account: &AccountId) -> &mut AccountState {
-        self.accounts
-            .entry(account.as_str().to_string())
-            .or_default()
+        self.accounts.entry(account.clone()).or_default()
     }
 }
 
@@ -177,6 +186,27 @@ mod tests {
     }
 
     #[test]
+    fn an_old_shaped_record_loads_with_absent_fields_empty() {
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let path = home.path().join("state.json");
+        // The previous shape stored the derived `next_attempt_at`; the new one does
+        // not. Loading it must not fail, and the missing failure time is just absent.
+        std::fs::write(
+            &path,
+            r#"{"codex-work":{"last_attempt_at":"2026-11-13T00:00:00Z","backoff_level":2,"next_attempt_at":"2026-11-13T00:02:00Z"}}"#,
+        )
+        .expect("write old state");
+        let store = StateStore::new(&path);
+
+        let state = store.load();
+        let account = crate::domain::AccountId::new("codex-work");
+        let recorded = state.get(&account).expect("the account survives");
+        assert_eq!(recorded.backoff_level, 2);
+        assert_eq!(recorded.last_failure_at, None, "the old field is absent");
+        assert_eq!(recorded.next_attempt_at(), None);
+    }
+
+    #[test]
     fn state_round_trips_through_disk() {
         let home = tempfile::TempDir::new().expect("temp dir");
         let store = StateStore::new(home.path().join("state.json"));
@@ -191,8 +221,9 @@ mod tests {
         let recorded = store.load();
         let entry = recorded.get(&account).expect("recorded account");
         assert_eq!(entry.backoff_level, 1);
+        assert_eq!(entry.last_failure_at, Some(at));
         assert_eq!(
-            entry.next_attempt_at,
+            entry.next_attempt_at(),
             Some("2026-11-13T00:01:00Z".parse().expect("next attempt"))
         );
     }

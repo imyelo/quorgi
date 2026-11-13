@@ -6,22 +6,26 @@
 //! second GET to `/wham/rate-limit-reset-credits` (`/api/codex/rate-limit-reset-credits`
 //! on relays) adds per-card expiry and status.
 //!
-//! A second request is issued only after a successful usage response. A failed detail
-//! call degrades to the count alone: the refresh stays `ok`, keeps its `error: null`
-//! and stores `cards: null`. An empty card list is stored as `cards: []`; the two
-//! states stay distinguishable.
+//! A second request is issued only after a successful usage response, and only when
+//! the provider reports at least one card. A failed detail call degrades to the count
+//! alone: the refresh stays `ok`, keeps its `error: null` and stores `cards: null`. An
+//! empty card list is stored as `cards: []`; the two states stay distinguishable. A
+//! count of zero is itself knowledge — there are no cards — so it is stored as `[]`
+//! without asking the detail endpoint. A single card whose expiry cannot be read is
+//! dropped on its own; it never costs the rest of the list.
 //!
 //! One [`fetch`] call is one refresh, and a refresh may issue one or two requests.
 //! Callers meter intervals and locks per refresh, never per request.
 //!
-//! Credentials are read, never written (ADR-0001). An unreadable or unparsable
-//! credential is `misconfigured` and produces no request; an expired token is
-//! `unauthenticated` and also produces no request.
+//! The adapter only fetches and normalises. It is handed a credential that core has
+//! already resolved ([`quorgi_core::credential`]), and it returns provider data or a
+//! failure. It never touches a credential file or the environment, and it keeps no
+//! memory of an earlier snapshot: merging cached values is the coordinator's job.
 //!
 //! A non-2xx answer is classified rather than flattened: a 401 or a body naming
 //! `token_expired` is `unauthenticated`, a 429 is `rate_limited`, and everything
 //! else — 5xx, a transport error, a timeout, a malformed success body — is
-//! `unavailable`. No mapping erases what the last good refresh observed.
+//! `unavailable`.
 //!
 //! Numeric fields are read leniently (PRD C26): providers send the same value as a
 //! JSON number or as a string holding one, and one unreadable value becomes unknown
@@ -34,10 +38,10 @@ use serde::{Deserialize, Deserializer};
 use toml_edit::Item;
 
 use quorgi_core::config::ProviderConfig;
-use quorgi_core::coordinator::Limits;
+use quorgi_core::coordinator::RefreshPolicy;
+use quorgi_core::credential::ResolvedCredential;
 use quorgi_core::domain::{
-    Account, Balance, CredentialKind, ErrorInfo, ResetCard, ResetCards, Snapshot, Status, Unit,
-    Window,
+    Account, Amount, Balance, Failure, Observation, ResetCard, ResetCards, Status, Unit, Window,
 };
 use quorgi_core::normalise::{
     dedupe_id, duration_id, percentages, slug, timestamp_from_epoch, window_id, window_kind,
@@ -58,99 +62,76 @@ pub const DEFAULT_TTL_SECS: u64 = 300;
 const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
 const MAX_ERROR_CHARS: usize = 200;
 
-/// What one refresh produced, before it is stored.
-struct Normalised {
-    plan: Option<String>,
-    windows: Vec<Window>,
-    balance: Option<Balance>,
-    reset_cards: Option<ResetCards>,
-    source_time: Option<Timestamp>,
+/// Everything one refresh needs besides the account.
+///
+/// The client, the moment and the already-resolved credential travel together so a
+/// caller cannot pass the wrong token to the wrong clock. There is deliberately no
+/// cancellation token: this slice has no daemon, and the caller's 8 s lock timeout
+/// already bounds how long a refresh may wait.
+pub struct FetchContext<'a> {
+    pub http: &'a dyn HttpClient,
+    pub now: Timestamp,
+    pub credential: &'a ResolvedCredential,
 }
 
-struct Failure {
-    status: Status,
-    message: String,
-}
-
-/// Fetches and normalises one account into the snapshot a surface reads.
+/// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
 /// This is the refresh unit: it may issue one request (no reset cards to detail, or a
-/// failed usage call) or two (usage, then reset-card detail).
-///
-/// A failure keeps `previous`'s values and observation time; only the status and
-/// the error change. This is the whole adapter contract.
-pub fn fetch(
-    account: &Account,
-    previous: &Snapshot,
-    http: &dyn HttpClient,
-    now: Timestamp,
-) -> Snapshot {
-    let credentials = match credentials(account, now) {
-        Ok(credentials) => credentials,
-        Err(failure) => return failed(previous, failure),
-    };
-    let redactor = Redactor::new().with_secret(credentials.access_token.clone());
+/// failed usage call) or two (usage, then reset-card detail). It knows nothing about
+/// a previous snapshot; the caller merges.
+pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
+    let redactor = Redactor::new().with_secret(ctx.credential.access_token.clone());
 
     let base = base_url(account);
-    let response = match http.execute(&signed_get(&usage_url(&base), &credentials)) {
+    let response = match ctx
+        .http
+        .execute(&signed_get(&usage_url(&base), ctx.credential))
+    {
         Ok(response) => response,
         Err(error) => {
-            return failed(
-                previous,
-                Failure {
-                    status: Status::Unavailable,
-                    message: describe_http_error(&error, &redactor),
-                },
-            );
+            return Err(Failure {
+                status: Status::Unavailable,
+                message: describe_http_error(&error, &redactor),
+            });
         }
     };
 
     if !(200..300).contains(&response.status) {
-        return failed(
-            previous,
-            provider_failure(response.status, &response.body, &redactor),
-        );
+        return Err(provider_failure(response.status, &response.body, &redactor));
     }
 
     let usage: UsageResponse = match serde_json::from_slice(&response.body) {
         Ok(usage) => usage,
         Err(_) => {
-            return failed(
-                previous,
-                Failure {
-                    status: Status::Unavailable,
-                    message: format!(
-                        "provider returned HTTP {} with malformed JSON",
-                        response.status
-                    ),
-                },
-            );
+            return Err(Failure {
+                status: Status::Unavailable,
+                message: format!(
+                    "provider returned HTTP {} with malformed JSON",
+                    response.status
+                ),
+            });
         }
     };
 
-    let mut normalised = normalise(usage, now);
-    if let Some(reset_cards) = normalised.reset_cards.as_mut() {
-        reset_cards.cards = detail_cards(&base, &credentials, http);
+    let mut observation = normalise(usage, ctx.now);
+    // A count of zero means there are none. That is knowledge, not a missing answer,
+    // so it becomes an empty list without a request. A positive count is unknown
+    // until the detail call answers, and stays `null` when that call fails.
+    if let Some(reset_cards) = observation.reset_cards.as_mut() {
+        reset_cards.cards = if reset_cards.count == 0 {
+            Some(Vec::new())
+        } else {
+            detail_cards(&base, ctx.credential, ctx.http)
+        };
     }
 
-    Snapshot {
-        account: account.id.clone(),
-        provider: account.provider.clone(),
-        status: Status::Ok,
-        plan: normalised.plan,
-        windows: normalised.windows,
-        balance: normalised.balance,
-        reset_cards: normalised.reset_cards,
-        observed_at: Some(now),
-        source_time: normalised.source_time,
-        error: None,
-    }
+    Ok(observation)
 }
 
 /// The coordination limits for a Codex account: adapter defaults, minus any
 /// `[providers.codex]` override.
-pub fn limits(overrides: Option<&ProviderConfig>) -> Limits {
-    Limits::new(
+pub fn limits(overrides: Option<&ProviderConfig>) -> RefreshPolicy {
+    RefreshPolicy::new(
         overrides
             .and_then(|config| config.min_interval_secs)
             .unwrap_or(DEFAULT_MIN_INTERVAL_SECS),
@@ -160,15 +141,15 @@ pub fn limits(overrides: Option<&ProviderConfig>) -> Limits {
     )
 }
 
-/// A GET carrying the credential of the same account, for either endpoint.
-fn signed_get(url: &str, credentials: &Credentials) -> HttpRequest {
+/// A GET carrying the credential core resolved, for either endpoint.
+fn signed_get(url: &str, credential: &ResolvedCredential) -> HttpRequest {
     let mut request = HttpRequest::get(url)
         .header(
             "Authorization",
-            format!("Bearer {}", credentials.access_token),
+            format!("Bearer {}", credential.access_token),
         )
         .header("User-Agent", USER_AGENT);
-    if let Some(account_id) = credentials.account_id.as_deref() {
+    if let Some(account_id) = credential.account_id.as_deref() {
         request = request.header("ChatGPT-Account-ID", account_id);
     }
     request
@@ -176,26 +157,29 @@ fn signed_get(url: &str, credentials: &Credentials) -> HttpRequest {
 
 /// The per-card detail, or `None` when the endpoint did not answer usefully.
 ///
-/// Any failure — transport, non-2xx, malformed body or an unreadable expiry — is
-/// reported as `None`; the caller keeps the count from the usage response.
+/// Any failure — transport, non-2xx or malformed body — is reported as `None`; the
+/// caller keeps the count from the usage response. A card whose own expiry cannot be
+/// read is dropped individually: one odd card must not cost the whole list.
 fn detail_cards(
     base: &str,
-    credentials: &Credentials,
+    credential: &ResolvedCredential,
     http: &dyn HttpClient,
 ) -> Option<Vec<ResetCard>> {
     let response = http
-        .execute(&signed_get(&reset_cards_url(base), credentials))
+        .execute(&signed_get(&reset_cards_url(base), credential))
         .ok()?;
     if !(200..300).contains(&response.status) {
         return None;
     }
 
     let payload: ResetCardsResponse = serde_json::from_slice(&response.body).ok()?;
-    payload
-        .credits
-        .into_iter()
-        .map(ResetCardPayload::into_card)
-        .collect()
+    Some(
+        payload
+            .credits
+            .into_iter()
+            .filter_map(ResetCardPayload::into_card)
+            .collect(),
+    )
 }
 
 /// The base URL an account asks for, or Codex's own host.
@@ -253,143 +237,6 @@ fn endpoint_url(base: &str, official_path: &str, relay_path: &str) -> String {
     } else {
         format!("{base}{relay_path}")
     }
-}
-
-struct Credentials {
-    access_token: String,
-    account_id: Option<String>,
-}
-
-fn credentials(account: &Account, now: Timestamp) -> Result<Credentials, Failure> {
-    match account.credential.kind {
-        CredentialKind::File => {
-            let Some(path) = account.credential.name.as_deref() else {
-                return Err(misconfigured("credential file is not configured"));
-            };
-
-            let text = std::fs::read_to_string(path).map_err(|error| {
-                misconfigured(format!(
-                    "cannot read credential file {path}: {}",
-                    error.kind()
-                ))
-            })?;
-
-            let file: AuthFile = serde_json::from_str(&text)
-                .map_err(|_| misconfigured(format!("cannot parse credential file {path}")))?;
-
-            let tokens = file.tokens.unwrap_or_default();
-            let access_token = tokens
-                .access_token
-                .filter(|token| !token.trim().is_empty())
-                .ok_or_else(|| {
-                    misconfigured(format!("credential file {path} has no access token"))
-                })?;
-
-            if jwt_expired(&access_token, now) {
-                return Err(Failure {
-                    status: Status::Unauthenticated,
-                    message: format!("access token in {path} is expired"),
-                });
-            }
-
-            Ok(Credentials {
-                access_token,
-                account_id: tokens.account_id.filter(|id| !id.trim().is_empty()),
-            })
-        }
-        CredentialKind::Env => {
-            let Some(name) = account.credential.name.as_deref() else {
-                return Err(misconfigured(
-                    "credential environment variable is not configured",
-                ));
-            };
-            let access_token = std::env::var(name)
-                .ok()
-                .filter(|token| !token.trim().is_empty())
-                .ok_or_else(|| misconfigured("credential environment variable is not set"))?;
-            if jwt_expired(&access_token, now) {
-                return Err(Failure {
-                    status: Status::Unauthenticated,
-                    message: "access token from the environment is expired".to_string(),
-                });
-            }
-            Ok(Credentials {
-                access_token,
-                account_id: None,
-            })
-        }
-        CredentialKind::Secret => Err(misconfigured(
-            "secret credentials are not supported by the codex adapter yet",
-        )),
-        CredentialKind::None => Err(misconfigured("codex requires a credential")),
-    }
-}
-
-fn misconfigured(message: impl Into<String>) -> Failure {
-    Failure {
-        status: Status::Misconfigured,
-        message: message.into(),
-    }
-}
-
-fn failed(previous: &Snapshot, failure: Failure) -> Snapshot {
-    Snapshot::failed(previous, failure.status, ErrorInfo::new(failure.message))
-}
-
-/// The documented Codex `auth.json`, with only the fields this adapter reads.
-#[derive(Debug, Default, Deserialize)]
-struct AuthFile {
-    tokens: Option<AuthTokens>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct AuthTokens {
-    access_token: Option<String>,
-    account_id: Option<String>,
-}
-
-/// An expired JWT is `unauthenticated`; anything that is not a JWT cannot be judged.
-fn jwt_expired(token: &str, now: Timestamp) -> bool {
-    jwt_expiry(token).is_some_and(|expiry| expiry <= now.as_second())
-}
-
-fn jwt_expiry(token: &str) -> Option<i64> {
-    let mut parts = token.split('.');
-    let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
-    if header.is_empty() || signature.is_empty() || parts.next().is_some() {
-        return None;
-    }
-
-    let decoded = base64url_decode(payload)?;
-    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    value.get("exp")?.as_i64()
-}
-
-fn base64url_decode(input: &str) -> Option<Vec<u8>> {
-    let mut accumulator = 0u32;
-    let mut bits = 0u32;
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-
-    for byte in input.bytes() {
-        let value = match byte {
-            b'A'..=b'Z' => byte - b'A',
-            b'a'..=b'z' => byte - b'a' + 26,
-            b'0'..=b'9' => byte - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            b'=' => continue,
-            _ => return None,
-        } as u32;
-
-        accumulator = (accumulator << 6) | value;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((accumulator >> bits) as u8);
-        }
-    }
-
-    Some(out)
 }
 
 /// The parsed numeric value of a JSON scalar, or `None` when it is not a number.
@@ -536,6 +383,8 @@ struct ResetCardPayload {
 }
 
 impl ResetCardPayload {
+    /// One card, or nothing when its expiry cannot be read. A `null` expiry is not a
+    /// parse failure: it means the card never expires.
     fn into_card(self) -> Option<ResetCard> {
         let expires_at = match self.expires_at {
             Some(text) => Some(parse_timestamp(&text)?),
@@ -548,7 +397,7 @@ impl ResetCardPayload {
     }
 }
 
-fn normalise(usage: UsageResponse, now: Timestamp) -> Normalised {
+fn normalise(usage: UsageResponse, now: Timestamp) -> Observation {
     let mut used_ids = HashSet::new();
     let mut windows = Vec::new();
 
@@ -589,7 +438,7 @@ fn normalise(usage: UsageResponse, now: Timestamp) -> Normalised {
         ));
     }
 
-    Normalised {
+    Observation {
         plan: usage.plan_type,
         windows,
         balance: balance(usage.credits.as_ref()),
@@ -637,12 +486,24 @@ fn build_window(
         starts_at,
         resets_at,
         expires_at,
-        used: None,
-        limit: None,
+        // The provider's raw counts are kept as they arrived. Codex does not say what
+        // they count, so the unit stays unknown rather than being guessed.
+        used: unknown_unit(payload.used),
+        limit: unknown_unit(payload.limit),
+        // Codex reports used and limit; a remaining count that was not sent is not
+        // derived, because a subtraction would be our arithmetic, not their number.
         remaining: None,
         used_percent,
         remaining_percent,
     }
+}
+
+/// A provider count whose unit the provider did not name.
+fn unknown_unit(value: Option<f64>) -> Option<Amount> {
+    value.map(|value| Amount {
+        value,
+        unit: Unit::Unknown,
+    })
 }
 
 fn balance(credits: Option<&Credits>) -> Option<Balance> {
@@ -719,8 +580,7 @@ fn truncate(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64url_decode, jwt_expired, limits, reset_cards_url, usage_url};
-    use jiff::Timestamp;
+    use super::{limits, reset_cards_url, usage_url};
     use quorgi_core::config::ProviderConfig;
 
     #[test]
@@ -793,54 +653,6 @@ mod tests {
         assert_eq!(
             usage_url("https://chatgpt.com/backend-api/backend-api"),
             "https://chatgpt.com/backend-api/backend-api/wham/usage"
-        );
-    }
-
-    #[test]
-    fn an_expired_jwt_is_detected() {
-        let token = synthetic_jwt(1_700_000_000);
-        let now: Timestamp = "2026-11-13T00:00:00Z".parse().expect("timestamp");
-
-        assert!(jwt_expired(&token, now));
-        assert!(!jwt_expired("redacted-access-token", now));
-    }
-
-    fn synthetic_jwt(exp: i64) -> String {
-        let payload = format!("{{\"exp\":{exp}}}");
-        format!(
-            "eyJhbGciOiJub25lIn0.{}.signature",
-            base64url_encode(payload.as_bytes())
-        )
-    }
-
-    fn base64url_encode(bytes: &[u8]) -> String {
-        const ALPHABET: &[u8; 64] =
-            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-        let mut out = String::new();
-        for chunk in bytes.chunks(3) {
-            let b = [
-                chunk[0],
-                chunk.get(1).copied().unwrap_or(0),
-                chunk.get(2).copied().unwrap_or(0),
-            ];
-            let value = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-            out.push(ALPHABET[(value >> 18 & 63) as usize] as char);
-            out.push(ALPHABET[(value >> 12 & 63) as usize] as char);
-            if chunk.len() > 1 {
-                out.push(ALPHABET[(value >> 6 & 63) as usize] as char);
-            }
-            if chunk.len() > 2 {
-                out.push(ALPHABET[(value & 63) as usize] as char);
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn base64url_round_trips() {
-        assert_eq!(
-            base64url_decode(&base64url_encode(b"{\"exp\":123}")),
-            Some(b"{\"exp\":123}".to_vec())
         );
     }
 }

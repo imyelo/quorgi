@@ -5,71 +5,12 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use jiff::Timestamp;
-use tempfile::TempDir;
 
 mod support;
 
-struct Output {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn run(home: &Path, arguments: &[&str]) -> Output {
-    run_with(home, arguments, &[])
-}
-
-fn run_with(home: &Path, arguments: &[&str], environment: &[(&str, &Path)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_quorgi"));
-    command
-        .args(arguments)
-        .env("QUORGI_HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("XDG_STATE_HOME");
-
-    for (name, value) in environment {
-        command.env(name, value);
-    }
-
-    let output = command.output().expect("running the quorgi binary");
-
-    Output {
-        code: output.status.code().expect("the binary exits with a code"),
-        stdout: String::from_utf8(output.stdout).expect("utf8 on stdout"),
-        stderr: String::from_utf8(output.stderr).expect("utf8 on stderr"),
-    }
-}
-
-/// A run with plain string environment variables, such as `COLUMNS`.
-fn run_env(home: &Path, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_quorgi"));
-    command
-        .args(arguments)
-        .env("QUORGI_HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("XDG_STATE_HOME");
-
-    for (name, value) in environment {
-        command.env(name, value);
-    }
-
-    let output = command.output().expect("running the quorgi binary");
-
-    Output {
-        code: output.status.code().expect("the binary exits with a code"),
-        stdout: String::from_utf8(output.stdout).expect("utf8 on stdout"),
-        stderr: String::from_utf8(output.stderr).expect("utf8 on stderr"),
-    }
-}
-
-fn temp_home() -> TempDir {
-    TempDir::new().expect("temp dir")
-}
+use support::{run, run_env, run_with, temp_home};
 
 fn write_config(home: &Path, body: &str) -> std::path::PathBuf {
     let path = home.join("config.toml");
@@ -538,8 +479,8 @@ fn cached_only_reports_old_data_as_stale_without_requesting() {
     let lines: Vec<&str> = text.stdout.lines().collect();
     assert_eq!(lines.len(), 2, "one line per window: {lines:?}");
     assert!(
-        lines[0].starts_with("codex-work  5h  42%  "),
-        "the old number is still shown: {:?}",
+        lines[0].starts_with("codex-work  5h  58%  "),
+        "the old (remaining) number is still shown: {:?}",
         lines[0]
     );
     assert!(
@@ -656,14 +597,14 @@ fn cli_02_the_human_surface_is_one_line_per_window_and_ignores_the_terminal_widt
 
     let lines: Vec<&str> = narrow.stdout.lines().collect();
     assert_eq!(lines.len(), 2, "one line per window: {:?}", lines);
-    assert_eq!(lines[0], "codex-work  5h  42%  now");
-    assert_eq!(lines[1], "codex-work  7d  71%  now");
+    assert_eq!(lines[0], "codex-work  5h  58%  now");
+    assert_eq!(lines[1], "codex-work  7d  29%  now");
 
     for line in &lines {
         let columns: Vec<&str> = line.split("  ").collect();
         assert_eq!(columns.len(), 4, "four columns: {line:?}");
         assert_eq!(columns[0], "codex-work");
-        assert!(columns[2].ends_with('%'), "used percent: {line:?}");
+        assert!(columns[2].ends_with('%'), "remaining percent: {line:?}");
         assert!(is_countdown(columns[3]), "countdown token: {line:?}");
     }
 

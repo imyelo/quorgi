@@ -1,0 +1,5 @@
+synthetic = true
+note = "synthetic; one of three cards carries an expiry that cannot be parsed, the other two are readable"
+http_status = 200
+reset_cards_status = 200
+referenced_by = ["ADP-32"]

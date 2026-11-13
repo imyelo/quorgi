@@ -13,4 +13,5 @@ serde_json.workspace = true
 toml_edit.workspace = true
 
 [dev-dependencies]
+proptest = "1"
 tempfile.workspace = true

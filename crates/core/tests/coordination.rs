@@ -15,10 +15,10 @@ use jiff::Timestamp;
 use tempfile::TempDir;
 
 use quorgi_core::clock::{Clock, ManualClock};
-use quorgi_core::coordinator::{Coordinator, Limits, Outcome, Trigger};
+use quorgi_core::coordinator::{Coordinator, Outcome, RefreshPolicy, Trigger};
 use quorgi_core::domain::{
-    Account, AccountId, CredentialKind, CredentialRef, ErrorInfo, ProviderId, Snapshot, Status,
-    Window, WindowKind,
+    Account, AccountId, CredentialKind, CredentialRef, Failure, Observation, ProviderId, ResetCard,
+    ResetCards, Snapshot, Status, Window, WindowKind,
 };
 use quorgi_core::envelope;
 use quorgi_core::state::{AccountState, StateStore};
@@ -28,6 +28,7 @@ use quorgi_core::store::SnapshotStore;
 #[derive(Debug, Clone, Copy)]
 enum Response {
     Ok,
+    OkWithCards,
     Failed(Status),
 }
 
@@ -74,22 +75,32 @@ impl Harness {
         &self,
         account: &Account,
         trigger: Trigger,
-        limits: Limits,
+        limits: RefreshPolicy,
         response: Response,
     ) -> Outcome {
         let coordinator = Coordinator::new(&self.store, &self.state, &self.locks, &self.clock);
         let calls = &self.calls;
 
         coordinator
-            .run(account, trigger, limits, |previous, now| {
+            .run(account, trigger, limits, |now| {
                 calls.set(calls.get() + 1);
                 match response {
-                    Response::Ok => observed(account, now),
-                    Response::Failed(status) => Snapshot::failed(
-                        previous,
+                    Response::Ok => Ok(observed(now)),
+                    Response::OkWithCards => {
+                        let mut observation = observed(now);
+                        observation.reset_cards = Some(ResetCards {
+                            count: 2,
+                            cards: Some(vec![ResetCard {
+                                expires_at: Timestamp::from_second(now.as_second() + 86_400).ok(),
+                                status: "available".to_string(),
+                            }]),
+                        });
+                        Ok(observation)
+                    }
+                    Response::Failed(status) => Err(Failure {
                         status,
-                        ErrorInfo::new("provider returned HTTP 500"),
-                    ),
+                        message: "provider returned HTTP 500".to_string(),
+                    }),
                 }
             })
             .expect("coordination")
@@ -112,7 +123,7 @@ impl Harness {
     }
 
     /// The account object as the envelope would print it right now.
-    fn envelope(&self, snapshot: &Snapshot, limits: Limits) -> serde_json::Value {
+    fn envelope(&self, snapshot: &Snapshot, limits: RefreshPolicy) -> serde_json::Value {
         let rendered =
             envelope::render_json_at_with(std::slice::from_ref(snapshot), self.now(), |_| {
                 Some(limits.ttl_secs)
@@ -135,11 +146,8 @@ fn account() -> Account {
     }
 }
 
-fn observed(account: &Account, now: Timestamp) -> Snapshot {
-    Snapshot {
-        account: account.id.clone(),
-        provider: account.provider.clone(),
-        status: Status::Ok,
+fn observed(now: Timestamp) -> Observation {
+    Observation {
         plan: Some("pro".to_string()),
         windows: vec![Window {
             id: "5h".to_string(),
@@ -159,9 +167,7 @@ fn observed(account: &Account, now: Timestamp) -> Snapshot {
         }],
         balance: None,
         reset_cards: None,
-        observed_at: Some(now),
         source_time: None,
-        error: None,
     }
 }
 
@@ -178,7 +184,7 @@ const T0: &str = "2026-11-13T00:00:00Z";
 fn crd_01_a_first_get_refreshes_once_and_stores_the_observation_time() {
     let harness = Harness::new(T0);
     let account = account();
-    let limits = Limits::new(60, 300);
+    let limits = RefreshPolicy::new(60, 300);
 
     let outcome = harness.run(&account, Trigger::Implicit, limits, Response::Ok);
 
@@ -199,7 +205,7 @@ fn crd_01_a_first_get_refreshes_once_and_stores_the_observation_time() {
 fn crd_02_fresh_data_is_reused_without_a_request_and_keeps_its_age() {
     let harness = Harness::new(T0);
     let account = account();
-    let limits = Limits::new(60, 300);
+    let limits = RefreshPolicy::new(60, 300);
 
     let first = harness.run(&account, Trigger::Implicit, limits, Response::Ok);
     let observed_at = snapshot_of(&first).observed_at;
@@ -224,13 +230,13 @@ fn crd_03_an_expired_ttl_does_not_by_itself_permit_a_request() {
     harness.run(
         &account,
         Trigger::Implicit,
-        Limits::new(60, 300),
+        RefreshPolicy::new(60, 300),
         Response::Ok,
     );
     harness.at("2026-11-13T00:10:00Z");
 
     // The TTL has run out, but the minimum interval has not: two gates, both needed.
-    let limits = Limits::new(900, 300);
+    let limits = RefreshPolicy::new(900, 300);
     let outcome = harness.run(&account, Trigger::Implicit, limits, Response::Ok);
 
     assert!(matches!(outcome, Outcome::Reused(_)));
@@ -245,7 +251,7 @@ fn crd_03_an_expired_ttl_does_not_by_itself_permit_a_request() {
 fn crd_04_an_explicit_refresh_ignores_backoff_and_a_success_cancels_it() {
     let harness = Harness::new(T0);
     let account = account();
-    let limits = Limits::new(60, 300);
+    let limits = RefreshPolicy::new(60, 300);
 
     harness.run(
         &account,
@@ -282,14 +288,14 @@ fn crd_04_an_explicit_refresh_ignores_backoff_and_a_success_cancels_it() {
     assert_eq!(harness.calls(), 3);
     let recorded = harness.recorded(&account);
     assert_eq!(recorded.backoff_level, 0, "a success resets the level");
-    assert_eq!(recorded.next_attempt_at, None);
+    assert_eq!(recorded.next_attempt_at(), None);
 }
 
 #[test]
 fn crd_05_an_explicit_refresh_inside_the_interval_is_not_a_failure() {
     let harness = Harness::new(T0);
     let account = account();
-    let limits = Limits::new(60, 300);
+    let limits = RefreshPolicy::new(60, 300);
 
     harness.run(&account, Trigger::Implicit, limits, Response::Ok);
     harness.at("2026-11-13T00:00:05Z");
@@ -305,7 +311,7 @@ fn crd_05_an_explicit_refresh_inside_the_interval_is_not_a_failure() {
 fn crd_06_a_failed_refresh_keeps_the_numbers_and_staleness_keeps_growing() {
     let harness = Harness::new(T0);
     let account = account();
-    let limits = Limits::new(60, 300);
+    let limits = RefreshPolicy::new(60, 300);
 
     harness.run(&account, Trigger::Implicit, limits, Response::Ok);
     harness.at("2026-11-13T00:10:00Z");
@@ -345,10 +351,38 @@ fn crd_06_a_failed_refresh_keeps_the_numbers_and_staleness_keeps_growing() {
 }
 
 #[test]
+fn crd_06b_a_failed_refresh_keeps_the_card_detail_of_the_last_success() {
+    let harness = Harness::new(T0);
+    let account = account();
+    let limits = RefreshPolicy::new(60, 300);
+
+    harness.run(&account, Trigger::Implicit, limits, Response::OkWithCards);
+    let observed_at = harness.now();
+    harness.at("2026-11-13T00:10:00Z");
+
+    let outcome = harness.run(
+        &account,
+        Trigger::Explicit,
+        limits,
+        Response::Failed(Status::RateLimited),
+    );
+
+    let failed = snapshot_of(&outcome);
+    assert_eq!(failed.status, Status::RateLimited);
+    assert_eq!(failed.observed_at, Some(observed_at));
+    let cards = failed
+        .reset_cards
+        .as_ref()
+        .expect("the last detail survives");
+    assert_eq!(cards.count, 2);
+    assert!(cards.cards.is_some(), "a failure does not erase the detail");
+}
+
+#[test]
 fn crd_07_backoff_waits_one_minute_then_doubles() {
     let harness = Harness::new(T0);
     let account = account();
-    let limits = Limits::new(60, 300);
+    let limits = RefreshPolicy::new(60, 300);
     let start: Timestamp = T0.parse().expect("T0");
 
     // The first attempt is allowed because nothing has been tried yet.
@@ -403,7 +437,7 @@ fn crd_07_backoff_waits_one_minute_then_doubles() {
 fn crd_08_backoff_stops_growing_at_thirty_minutes() {
     let harness = Harness::new(T0);
     let account = account();
-    let limits = Limits::new(60, 300);
+    let limits = RefreshPolicy::new(60, 300);
     let waits = [60i64, 120, 240, 480, 960, 1_800, 1_800];
 
     for wait in waits {
@@ -452,7 +486,7 @@ fn crd_08_backoff_stops_growing_at_thirty_minutes() {
 
     let recorded = harness.recorded(&account);
     assert_eq!(recorded.backoff_level, 8);
-    let next = recorded.next_attempt_at.expect("scheduled retry");
+    let next = recorded.next_attempt_at().expect("scheduled retry");
     assert_eq!(
         next.as_second() - recorded.last_attempt_at.unwrap().as_second(),
         1_800

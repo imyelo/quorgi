@@ -5,6 +5,11 @@
 //! closure that performs the refresh; this module owns the ordering of "read state,
 //! take lock, re-check state, refresh, record attempt".
 //!
+//! The closure returns provider data or a failure, never a snapshot: merging with the
+//! previous snapshot belongs here, because "on success replace the values, on failure
+//! keep them and their observation time" is a rule about stored history, not about a
+//! provider. An adapter that knew about earlier snapshots would have to reimplement it.
+//!
 //! Two gates stand in front of an implicit refresh, and both have to pass:
 //!
 //! - fresh data is reused, because the TTL has not run out;
@@ -21,7 +26,8 @@ use std::time::Duration;
 use jiff::Timestamp;
 
 use crate::clock::Clock;
-use crate::domain::{Account, Snapshot, Status};
+use crate::domain::{Account, Failure, Observation, Snapshot, Status};
+use crate::freshness::Freshness;
 use crate::lock::AccountLock;
 use crate::state::{CoordinationState, StateStore};
 use crate::store::SnapshotStore;
@@ -39,13 +45,16 @@ pub enum Trigger {
 }
 
 /// The freshness and interval settings in force for one account.
+///
+/// The name is deliberately not `Limits`: "limit" already means a window's capacity
+/// in this product, and these are scheduling settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Limits {
+pub struct RefreshPolicy {
     pub min_interval_secs: u64,
     pub ttl_secs: u64,
 }
 
-impl Limits {
+impl RefreshPolicy {
     pub fn new(min_interval_secs: u64, ttl_secs: u64) -> Self {
         Self {
             min_interval_secs,
@@ -55,23 +64,23 @@ impl Limits {
 
     /// The age of a snapshot at `now`, in whole seconds.
     pub fn age_secs(&self, observed_at: Timestamp, now: Timestamp) -> u64 {
-        now.as_second()
-            .saturating_sub(observed_at.as_second())
-            .max(0) as u64
+        Freshness::measure(Some(observed_at), now, Some(self.ttl_secs))
+            .age_secs
+            .unwrap_or(0)
     }
 
     /// Whether the observation is older than the current TTL.
     ///
     /// A snapshot that was never observed is not stale: it has no age to compare.
     pub fn is_stale(&self, observed_at: Option<Timestamp>, now: Timestamp) -> bool {
-        observed_at.is_some_and(|observed| self.age_secs(observed, now) > self.ttl_secs)
+        Freshness::measure(observed_at, now, Some(self.ttl_secs)).stale
     }
 
     /// Whether the data is recent enough to answer without a request.
+    ///
+    /// The same measurement as [`Self::is_stale`]: fresh is observed and not stale.
     pub fn is_fresh(&self, snapshot: &Snapshot, now: Timestamp) -> bool {
-        snapshot
-            .observed_at
-            .is_some_and(|observed| self.age_secs(observed, now) <= self.ttl_secs)
+        Freshness::measure(snapshot.observed_at, now, Some(self.ttl_secs)).is_fresh()
     }
 }
 
@@ -112,34 +121,29 @@ impl<'a> Coordinator<'a> {
         }
     }
 
-    /// Replaces the wait for another process's refresh. Tests use a shorter one.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
     /// Decides whether to refresh `account`, and performs at most one refresh.
     ///
-    /// `refresh` is called inside the account lock and before any file is updated;
-    /// it returns the snapshot to store, whether the outcome was good or bad.
+    /// `refresh` is called inside the account lock and before any file is updated. It
+    /// returns what the provider gave or why it gave nothing; this method turns that
+    /// into the snapshot to store, merging with the previous one on failure.
     pub fn run<F>(
         &self,
         account: &Account,
         trigger: Trigger,
-        limits: Limits,
+        policy: RefreshPolicy,
         refresh: F,
     ) -> io::Result<Outcome>
     where
-        F: FnOnce(&Snapshot, Timestamp) -> Snapshot,
+        F: FnOnce(Timestamp) -> Result<Observation, Failure>,
     {
         let now = self.clock.now();
         let previous = self.previous(account);
 
-        if trigger == Trigger::Implicit && limits.is_fresh(&previous, now) {
+        if trigger == Trigger::Implicit && policy.is_fresh(&previous, now) {
             return Ok(Outcome::Reused(previous));
         }
 
-        if !gates_open(&self.state.load(), account, trigger, limits, now) {
+        if !gates_open(&self.state.load(), account, trigger, policy, now) {
             return Ok(Outcome::Reused(previous));
         }
 
@@ -155,14 +159,17 @@ impl<'a> Coordinator<'a> {
         let previous = self.previous(account);
         let mut state = self.state.load();
 
-        if !gates_open(&state, account, trigger, limits, now) {
+        if !gates_open(&state, account, trigger, policy, now) {
             return Ok(Outcome::Reused(previous));
         }
-        if trigger == Trigger::Implicit && limits.is_fresh(&previous, now) {
+        if trigger == Trigger::Implicit && policy.is_fresh(&previous, now) {
             return Ok(Outcome::Reused(previous));
         }
 
-        let refreshed = refresh(&previous, now);
+        let refreshed = match refresh(now) {
+            Ok(observation) => Snapshot::observed(account, now, observation),
+            Err(failure) => Snapshot::failed(&previous, failure),
+        };
         self.store.save(&refreshed)?;
 
         let entry = state.entry(&account.id);
@@ -192,14 +199,14 @@ fn gates_open(
     state: &CoordinationState,
     account: &Account,
     trigger: Trigger,
-    limits: Limits,
+    policy: RefreshPolicy,
     now: Timestamp,
 ) -> bool {
     let Some(recorded) = state.get(&account.id) else {
         return true;
     };
 
-    if !recorded.interval_elapsed(now, limits.min_interval_secs) {
+    if !recorded.interval_elapsed(now, policy.min_interval_secs) {
         return false;
     }
     if trigger == Trigger::Implicit && recorded.is_backing_off(now) {
@@ -211,7 +218,7 @@ fn gates_open(
 
 #[cfg(test)]
 mod tests {
-    use super::Limits;
+    use super::RefreshPolicy;
     use jiff::Timestamp;
 
     fn at(seconds: i64) -> Timestamp {
@@ -220,28 +227,28 @@ mod tests {
 
     #[test]
     fn staleness_starts_only_after_the_ttl_has_fully_elapsed() {
-        let limits = Limits::new(60, 300);
+        let policy = RefreshPolicy::new(60, 300);
 
-        assert!(!limits.is_stale(Some(at(0)), at(299)));
+        assert!(!policy.is_stale(Some(at(0)), at(299)));
         assert!(
-            !limits.is_stale(Some(at(0)), at(300)),
+            !policy.is_stale(Some(at(0)), at(300)),
             "the boundary is not stale"
         );
-        assert!(limits.is_stale(Some(at(0)), at(301)));
+        assert!(policy.is_stale(Some(at(0)), at(301)));
     }
 
     #[test]
     fn a_snapshot_that_was_never_observed_has_no_staleness() {
-        let limits = Limits::new(60, 300);
+        let policy = RefreshPolicy::new(60, 300);
 
-        assert!(!limits.is_stale(None, at(10_000)));
+        assert!(!policy.is_stale(None, at(10_000)));
     }
 
     #[test]
     fn a_clock_that_moves_backwards_does_not_produce_an_impossible_age() {
-        let limits = Limits::new(60, 300);
+        let policy = RefreshPolicy::new(60, 300);
 
-        assert_eq!(limits.age_secs(at(100), at(0)), 0);
-        assert!(!limits.is_stale(Some(at(100)), at(0)));
+        assert_eq!(policy.age_secs(at(100), at(0)), 0);
+        assert!(!policy.is_stale(Some(at(100)), at(0)));
     }
 }

@@ -103,6 +103,29 @@ impl AccountLock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// When the process currently holding this account's lock recorded taking it.
+    ///
+    /// `None` when nobody holds the lock, or when the record cannot be read. This is
+    /// diagnostic only: the reported moment may be a moment old by the time it is
+    /// printed, and it is never used to make a scheduling decision.
+    pub fn held_since(dir: &Path, account: &AccountId) -> Option<Timestamp> {
+        let path = Self::path_in(dir, account);
+        let file = File::open(&path).ok()?;
+
+        match file.try_lock() {
+            Err(TryLockError::WouldBlock) => {
+                let text = fs::read_to_string(&path).ok()?;
+                let holder: Holder = serde_json::from_str(&text).ok()?;
+                Some(holder.started_at)
+            }
+            Ok(()) => {
+                let _ = file.unlock();
+                None
+            }
+            Err(TryLockError::Error(_)) => None,
+        }
+    }
 }
 
 impl Drop for AccountLock {
@@ -208,6 +231,26 @@ mod tests {
             .expect("acquire")
             .expect("lock is free after release");
         assert_eq!(second.path(), AccountLock::path_in(home.path(), &account));
+    }
+
+    #[test]
+    fn a_held_lock_reports_when_its_holder_took_it() {
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let account = AccountId::new("codex-work");
+        let clock = SystemClock;
+
+        let guard = AccountLock::acquire(home.path(), &account, Duration::ZERO, &clock)
+            .expect("acquire")
+            .expect("first holder");
+        let recorded = AccountLock::held_since(home.path(), &account).expect("a held lock");
+
+        assert!(recorded.as_second() > 0, "a real timestamp was recorded");
+        drop(guard);
+        assert_eq!(
+            AccountLock::held_since(home.path(), &account),
+            None,
+            "a released lock is not held"
+        );
     }
 
     #[test]

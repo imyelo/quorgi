@@ -12,8 +12,9 @@ mod support;
 use std::fs;
 
 use jiff::Timestamp;
+use quorgi_core::credential;
 use quorgi_core::domain::{Snapshot, Status};
-use quorgi_providers::codex::fetch;
+use quorgi_providers::codex::{self, FetchContext};
 
 use support::Scenario;
 
@@ -28,8 +29,24 @@ fn now() -> Timestamp {
 fn recorded_refresh() -> Snapshot {
     let scenario = Scenario::load(RECORDED);
     let account = scenario.account();
-    let previous = Snapshot::unrefreshed(&account);
-    fetch(&account, &previous, &scenario.replay(), now())
+    let replay = scenario.replay();
+    let credential = credential::resolve(
+        &account.credential,
+        std::path::Path::new("/nonexistent/quorgi-test-secrets.toml"),
+        now(),
+    )
+    .expect("the fixture credential resolves");
+    let observation = codex::fetch(
+        &account,
+        &FetchContext {
+            http: &replay,
+            now: now(),
+            credential: &credential,
+        },
+    )
+    .unwrap_or_else(|failure| panic!("the capture must normalise: {failure:?}"));
+
+    Snapshot::observed(&account, now(), observation)
 }
 
 // REC-01

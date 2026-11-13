@@ -1,17 +1,29 @@
 //! Adapter behaviour against synthetic fixture responses.
 //!
-//! Each case asserts the snapshot quorgi would store and the requests that were
-//! actually made. A refresh issues one request without reset-card detail, two with it.
+//! Each case asserts what the adapter produced and which requests were actually made.
+//! A refresh issues one request without reset-card detail, two with it.
+//!
+//! The adapter is handed a credential core already resolved and returns provider data
+//! or a failure, so the helpers below do what the CLI and the coordinator do around
+//! it: resolve the credential, then merge the answer with the previous snapshot. That
+//! merge is tested where it lives, in `crates/core/tests/coordination.rs`.
 
 mod support;
 
+use std::path::Path;
+
 use jiff::Timestamp;
-use quorgi_core::domain::{Account, Snapshot, Status, Unit};
-use quorgi_providers::codex::fetch;
-use quorgi_providers::http::{HttpError, HttpResponse};
+use quorgi_core::credential;
+use quorgi_core::domain::{Account, Amount, Failure, Observation, Snapshot, Status, Unit};
+use quorgi_providers::codex::{self, FetchContext};
+use quorgi_providers::http::{HttpClient, HttpError, HttpResponse};
 use tempfile::TempDir;
 
 use support::{Replay, Scenario};
+
+/// A secret store that never exists: these accounts use a file or an environment
+/// variable, so `kind = "secret"` is not in play here.
+const NO_SECRETS: &str = "/nonexistent/quorgi-test-secrets.toml";
 
 fn now() -> Timestamp {
     "2026-11-13T00:00:00Z".parse().expect("timestamp")
@@ -19,6 +31,36 @@ fn now() -> Timestamp {
 
 fn at(text: &str) -> Timestamp {
     text.parse().expect("timestamp")
+}
+
+/// One refresh attempt, composed the way the CLI composes it: core resolves the
+/// credential, the adapter fetches and normalises.
+fn attempt(
+    account: &Account,
+    http: &dyn HttpClient,
+    now: Timestamp,
+) -> Result<Observation, Failure> {
+    let credential = credential::resolve(&account.credential, Path::new(NO_SECRETS), now)?;
+    let context = FetchContext {
+        http,
+        now,
+        credential: &credential,
+    };
+    codex::fetch(account, &context)
+}
+
+/// The snapshot the coordinator would store for one attempt: on success the new
+/// values, on failure the previous ones plus what the attempt learned.
+fn merged(
+    account: &Account,
+    previous: &Snapshot,
+    http: &dyn HttpClient,
+    now: Timestamp,
+) -> Snapshot {
+    match attempt(account, http, now) {
+        Ok(observation) => Snapshot::observed(account, now, observation),
+        Err(failure) => Snapshot::failed(previous, failure),
+    }
 }
 
 struct Run {
@@ -33,7 +75,7 @@ fn run(scenario_name: &str) -> Run {
     let account = scenario.account();
     let previous = Snapshot::unrefreshed(&account);
     let replay = scenario.replay();
-    let snapshot = fetch(&account, &previous, &replay, now());
+    let snapshot = merged(&account, &previous, &replay, now());
 
     Run {
         snapshot,
@@ -47,7 +89,7 @@ fn run_with_base(scenario_name: &str, base: &str) -> Run {
     let account = scenario.account_with_base(base);
     let previous = Snapshot::unrefreshed(&account);
     let replay = scenario.replay();
-    let snapshot = fetch(&account, &previous, &replay, now());
+    let snapshot = merged(&account, &previous, &replay, now());
 
     Run {
         snapshot,
@@ -61,7 +103,7 @@ fn run_after(scenario_name: &str, previous: Snapshot) -> Run {
     let scenario = Scenario::load(scenario_name);
     let account = scenario.account();
     let replay = scenario.replay();
-    let snapshot = fetch(&account, &previous, &replay, now());
+    let snapshot = merged(&account, &previous, &replay, now());
 
     Run {
         snapshot,
@@ -380,7 +422,7 @@ fn a_detail_timeout_or_malformed_body_degrades_to_the_count_only() {
             Ok(HttpResponse::new(200, scenario.body.clone())),
             failure,
         ]);
-        let snapshot = fetch(&account, &previous, &replay, now());
+        let snapshot = merged(&account, &previous, &replay, now());
 
         assert_eq!(snapshot.status, Status::Ok);
         assert!(snapshot.error.is_none());
@@ -389,6 +431,93 @@ fn a_detail_timeout_or_malformed_body_degrades_to_the_count_only() {
         assert!(cards.cards.is_none());
         assert_eq!(replay.requests().len(), 2);
     }
+}
+
+// ADP-30
+#[test]
+fn provider_counts_are_kept_with_an_unknown_unit() {
+    let run = run("ok-amounts");
+    let windows = &run.snapshot.windows;
+
+    let primary = &windows[0];
+    assert_eq!(
+        primary.used,
+        Some(Amount {
+            value: 250_000.0,
+            unit: Unit::Unknown
+        }),
+        "the provider's raw count survives without an invented unit"
+    );
+    assert_eq!(
+        primary.limit,
+        Some(Amount {
+            value: 1_000_000.0,
+            unit: Unit::Unknown
+        })
+    );
+    assert_eq!(
+        primary.remaining, None,
+        "remaining is not derived from used and limit"
+    );
+    assert_eq!(primary.used_percent, Some(25.0));
+
+    let secondary = &windows[1];
+    assert_eq!(
+        secondary.used_percent,
+        Some(70.0),
+        "percentages still derive"
+    );
+    assert_eq!(
+        secondary.remaining_percent,
+        Some(30.0),
+        "percentages still derive"
+    );
+    assert_eq!(
+        secondary.limit,
+        Some(Amount {
+            value: 100.0,
+            unit: Unit::Unknown
+        })
+    );
+}
+
+// A count of zero means there is nothing to detail: the refresh stops after the
+// usage request, and the known-empty list is reported as such.
+#[test]
+fn a_zero_card_count_skips_the_detail_request() {
+    let run = run("ok-zero-reset-cards");
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    let cards = run.snapshot.reset_cards.as_ref().expect("reset cards");
+    assert_eq!(cards.count, 0);
+    assert_eq!(
+        cards.cards.as_ref().map(Vec::len),
+        Some(0),
+        "zero is knowledge: there are no cards"
+    );
+    assert_eq!(
+        run.replay.requests().len(),
+        1,
+        "no detail request when nothing is available"
+    );
+}
+
+// One card with an unreadable expiry is dropped on its own; the count is what the
+// provider reported, and the other cards keep their detail.
+#[test]
+fn one_unreadable_expiry_drops_only_that_card() {
+    let run = run("ok-partly-bad-reset-cards");
+
+    let cards = run.snapshot.reset_cards.as_ref().expect("reset cards");
+    assert_eq!(cards.count, 3, "the reported count is kept as sent");
+    let detail = cards.cards.as_ref().expect("the list survives");
+
+    assert_eq!(detail.len(), 2, "only the unreadable card is dropped");
+    assert_eq!(detail[0].expires_at, Some(at("2026-12-01T00:00:00Z")));
+    assert_eq!(
+        detail[1].expires_at, None,
+        "a null expiry still means it never expires"
+    );
 }
 
 // ADP-26
@@ -500,7 +629,7 @@ fn an_unreadable_credential_path_is_misconfigured() {
     let previous = Snapshot::unrefreshed(&account);
     let replay = scenario.replay();
 
-    let snapshot = fetch(&account, &previous, &replay, now());
+    let snapshot = merged(&account, &previous, &replay, now());
 
     assert_eq!(snapshot.status, Status::Misconfigured);
     assert!(replay.requests().is_empty());
@@ -523,22 +652,17 @@ fn a_non_2xx_response_is_unavailable_with_a_short_message() {
     );
 }
 
+/// A 500 on the usage call: the adapter reports the failure and never asks for detail.
+/// Keeping the previous numbers on top of that is the coordinator's job, covered in
+/// `crates/core/tests/coordination.rs`.
 #[test]
-fn a_failed_refresh_keeps_the_previous_values_and_observation_time() {
+fn a_failed_usage_call_classifies_the_failure_without_erasing_anything() {
     let good = run("ok-full");
-    let observed = good.snapshot.observed_at;
-    let last_window = good.snapshot.windows[0].id.clone();
-    let card_count = good
-        .snapshot
-        .reset_cards
-        .as_ref()
-        .and_then(|cards| cards.cards.as_ref())
-        .map(Vec::len);
 
     let scenario = Scenario::load("http-500");
     let account = scenario.account();
     let replay = scenario.replay();
-    let failed_snapshot = fetch(
+    let failed_snapshot = merged(
         &account,
         &good.snapshot,
         &replay,
@@ -546,18 +670,7 @@ fn a_failed_refresh_keeps_the_previous_values_and_observation_time() {
     );
 
     assert_eq!(failed_snapshot.status, Status::Unavailable);
-    assert_eq!(failed_snapshot.observed_at, observed);
-    assert_eq!(failed_snapshot.windows[0].id, last_window);
     assert!(failed_snapshot.error.is_some());
-    assert_eq!(
-        failed_snapshot
-            .reset_cards
-            .as_ref()
-            .and_then(|cards| cards.cards.as_ref())
-            .map(Vec::len),
-        card_count,
-        "a failed refresh keeps the previous card detail"
-    );
 }
 
 #[test]
@@ -567,7 +680,7 @@ fn a_timeout_is_unavailable_and_does_not_leak_the_token() {
     let previous = Snapshot::unrefreshed(&account);
     let replay = Replay::failing(HttpError::Timeout);
 
-    let snapshot = fetch(&account, &previous, &replay, now());
+    let snapshot = merged(&account, &previous, &replay, now());
 
     assert_eq!(snapshot.status, Status::Unavailable);
     let message = &snapshot.error.as_ref().expect("error").message;
@@ -587,7 +700,7 @@ fn an_error_body_is_redacted_and_truncated() {
     );
     let replay = Replay::new(vec![Ok(HttpResponse::new(401, body))]);
 
-    let snapshot = fetch(&account, &previous, &replay, now());
+    let snapshot = merged(&account, &previous, &replay, now());
     let message = &snapshot.error.as_ref().expect("error").message;
 
     assert_eq!(snapshot.status, Status::Unauthenticated);
@@ -597,14 +710,13 @@ fn an_error_body_is_redacted_and_truncated() {
     assert!(!message.contains("eyJhbGci"), "{message}");
 }
 
-/// A refresh on top of an earlier one, one hour later. A failure must keep the
-/// earlier values and the earlier observation time, so every mapping is checked
-/// against a previous good snapshot.
+/// A refresh on top of an earlier one, one hour later: the account and its replay,
+/// with the earlier snapshot as the merge base.
 fn run_later(scenario_name: &str, earlier: &Run) -> Run {
     let scenario = Scenario::load(scenario_name);
     let account = earlier.account.clone();
     let replay = scenario.replay();
-    let snapshot = fetch(
+    let snapshot = merged(
         &account,
         &earlier.snapshot,
         &replay,
@@ -670,20 +782,10 @@ fn adp_17_a_401_naming_token_expired_is_unauthenticated() {
     let snapshot = &later.snapshot;
 
     assert_eq!(snapshot.status, Status::Unauthenticated);
-    assert!(snapshot.error.is_some());
-    assert_eq!(snapshot.windows.len(), 2, "the last numbers are kept");
-    assert_eq!(snapshot.windows[0].used_percent, Some(42.0));
-    assert_eq!(
-        snapshot.balance.as_ref().map(|balance| balance.value),
-        Some(12.5)
-    );
-    assert_eq!(
-        snapshot.reset_cards.as_ref().map(|cards| cards.count),
-        Some(2)
-    );
-    assert_eq!(
-        snapshot.observed_at, earlier.snapshot.observed_at,
-        "a failure does not move observed_at"
+    let message = &snapshot.error.as_ref().expect("error").message;
+    assert!(
+        message.contains("token_expired") || message.contains("401"),
+        "{message}"
     );
     assert_eq!(
         later.replay.requests().len(),
@@ -699,8 +801,7 @@ fn adp_18_a_401_without_a_code_is_still_unauthenticated() {
     let later = run_later("auth-401-generic", &earlier);
 
     assert_eq!(later.snapshot.status, Status::Unauthenticated);
-    assert_eq!(later.snapshot.windows.len(), 2);
-    assert_eq!(later.snapshot.observed_at, earlier.snapshot.observed_at);
+    assert!(later.snapshot.error.is_some());
     assert_eq!(later.replay.requests().len(), 1);
 }
 
@@ -712,8 +813,6 @@ fn adp_19_a_429_is_rate_limited_and_retry_after_is_not_data() {
     let snapshot = &later.snapshot;
 
     assert_eq!(snapshot.status, Status::RateLimited);
-    assert_eq!(snapshot.windows.len(), 2);
-    assert_eq!(snapshot.observed_at, earlier.snapshot.observed_at);
     assert_eq!(later.replay.requests().len(), 1);
 
     let message = &snapshot.error.as_ref().expect("error").message;
@@ -738,7 +837,7 @@ fn adp_20_an_expired_jwt_is_unauthenticated_with_zero_requests() {
     let previous = Snapshot::unrefreshed(&account);
     let replay = Scenario::load("ok-full").replay();
 
-    let snapshot = fetch(&account, &previous, &replay, now());
+    let snapshot = merged(&account, &previous, &replay, now());
 
     assert_eq!(snapshot.status, Status::Unauthenticated);
     assert!(snapshot.error.is_some());
@@ -759,7 +858,7 @@ fn adp_21_a_credential_that_cannot_be_read_names_the_path_and_nothing_else() {
         let previous = Snapshot::unrefreshed(&account);
         let replay = scenario.replay();
 
-        let snapshot = fetch(&account, &previous, &replay, now());
+        let snapshot = merged(&account, &previous, &replay, now());
 
         assert_eq!(snapshot.status, Status::Misconfigured);
         assert!(replay.requests().is_empty(), "a bad credential is not sent");
@@ -783,7 +882,7 @@ fn adp_22_a_missing_account_id_only_drops_that_header() {
     let previous = Snapshot::unrefreshed(&account);
     let replay = Scenario::load("ok-full").replay();
 
-    let snapshot = fetch(&account, &previous, &replay, now());
+    let snapshot = merged(&account, &previous, &replay, now());
 
     assert_eq!(snapshot.status, Status::Ok);
     assert_eq!(snapshot.windows.len(), 2);
@@ -807,7 +906,6 @@ fn adp_23_an_html_proxy_page_is_unavailable_and_truncated() {
     let snapshot = &later.snapshot;
 
     assert_eq!(snapshot.status, Status::Unavailable);
-    assert_eq!(snapshot.observed_at, earlier.snapshot.observed_at);
     assert_eq!(later.replay.requests().len(), 1);
 
     let message = &snapshot.error.as_ref().expect("error").message;
@@ -836,21 +934,16 @@ fn adp_24_a_500_and_a_timeout_are_both_unavailable_but_distinguishable() {
     let earlier = run("ok-full");
     let server_error = run_later("http-500", &earlier);
     assert_eq!(server_error.snapshot.status, Status::Unavailable);
-    assert_eq!(
-        server_error.snapshot.observed_at,
-        earlier.snapshot.observed_at
-    );
     assert_eq!(server_error.replay.requests().len(), 1);
 
     let replay = Replay::failing(HttpError::Timeout);
-    let timeout = fetch(
+    let timeout = merged(
         &earlier.account,
         &earlier.snapshot,
         &replay,
         at("2026-11-13T01:00:00Z"),
     );
     assert_eq!(timeout.status, Status::Unavailable);
-    assert_eq!(timeout.observed_at, earlier.snapshot.observed_at);
 
     let server_message = &server_error.snapshot.error.as_ref().expect("error").message;
     let timeout_message = &timeout.error.as_ref().expect("error").message;
@@ -911,7 +1004,7 @@ fn every_identifier_class_is_rewritten_in_a_provider_error() {
     );
     let replay = Replay::new(vec![Ok(HttpResponse::new(401, body))]);
 
-    let snapshot = fetch(&account, &previous, &replay, now());
+    let snapshot = merged(&account, &previous, &replay, now());
     let message = &snapshot.error.as_ref().expect("error").message;
 
     assert!(message.chars().count() <= 200, "{message}");
@@ -932,11 +1025,11 @@ fn every_identifier_class_is_rewritten_in_a_provider_error() {
 }
 
 #[test]
-fn a_malformed_success_body_is_unavailable_and_keeps_the_numbers() {
+fn a_malformed_success_body_is_unavailable() {
     let earlier = run("ok-full");
     let replay = Replay::new(vec![Ok(HttpResponse::new(200, "<html>maintenance</html>"))]);
 
-    let snapshot = fetch(
+    let snapshot = merged(
         &earlier.account,
         &earlier.snapshot,
         &replay,
@@ -944,8 +1037,6 @@ fn a_malformed_success_body_is_unavailable_and_keeps_the_numbers() {
     );
 
     assert_eq!(snapshot.status, Status::Unavailable);
-    assert_eq!(snapshot.observed_at, earlier.snapshot.observed_at);
-    assert_eq!(snapshot.windows.len(), 2);
     assert_eq!(replay.requests().len(), 1);
     let message = &snapshot.error.as_ref().expect("error").message;
     assert!(!message.contains("maintenance"), "{message}");

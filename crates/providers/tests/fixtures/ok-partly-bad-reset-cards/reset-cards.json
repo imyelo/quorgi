@@ -1,0 +1,20 @@
+{
+  "available_count": 3,
+  "credits": [
+    {
+      "id": "reset-card-0001",
+      "status": "available",
+      "expires_at": "2026-12-01T00:00:00Z"
+    },
+    {
+      "id": "reset-card-0002",
+      "status": "available",
+      "expires_at": "sometime next week"
+    },
+    {
+      "id": "reset-card-0003",
+      "status": "available",
+      "expires_at": null
+    }
+  ]
+}

@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use toml_edit::Table;
 
 /// Stable identity of an account, a slug such as `codex-work`.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct AccountId(String);
 
@@ -250,6 +250,46 @@ impl ErrorInfo {
     }
 }
 
+/// What one successful fetch learned, before anyone stamps it into a snapshot.
+///
+/// An adapter produces this and nothing else: it has no account identity, no
+/// observation time and no memory of the previous snapshot. Merging a failure with
+/// what was already observed is the coordinator's job.
+#[derive(Debug, Clone, Default)]
+pub struct Observation {
+    pub plan: Option<String>,
+    pub windows: Vec<Window>,
+    pub balance: Option<Balance>,
+    pub reset_cards: Option<ResetCards>,
+    /// The provider's own observation time, when it sends one.
+    pub source_time: Option<Timestamp>,
+}
+
+/// Why an attempt did not produce an [`Observation`], and what it says about the account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub status: Status,
+    pub message: String,
+}
+
+impl Failure {
+    /// A problem with the configuration or a credential file: nothing was requested.
+    pub fn misconfigured(message: impl Into<String>) -> Self {
+        Self {
+            status: Status::Misconfigured,
+            message: message.into(),
+        }
+    }
+
+    /// A credential the provider will not accept, such as an expired token.
+    pub fn unauthenticated(message: impl Into<String>) -> Self {
+        Self {
+            status: Status::Unauthenticated,
+            message: message.into(),
+        }
+    }
+}
+
 /// The stored answer for one account at one moment.
 ///
 /// `observed_at` is when the data was actually read. A failed refresh leaves it
@@ -285,21 +325,29 @@ impl Snapshot {
         }
     }
 
-    /// An account whose credential cannot be read. The account is still listed.
-    pub fn misconfigured(account: &Account, error: ErrorInfo) -> Self {
+    /// A successful attempt: replace every observed value, stamp the moment it was
+    /// read, and clear the error of the previous attempt.
+    pub fn observed(account: &Account, at: Timestamp, observation: Observation) -> Self {
         Self {
-            status: Status::Misconfigured,
-            error: Some(error),
-            ..Self::unrefreshed(account)
+            account: account.id.clone(),
+            provider: account.provider.clone(),
+            status: Status::Ok,
+            plan: observation.plan,
+            windows: observation.windows,
+            balance: observation.balance,
+            reset_cards: observation.reset_cards,
+            observed_at: Some(at),
+            source_time: observation.source_time,
+            error: None,
         }
     }
 
-    /// A failed refresh: keep every observed value and the old observation time,
+    /// A failed attempt: keep every observed value and the old observation time,
     /// change only what the attempt learned. A failure never erases numbers.
-    pub fn failed(previous: &Snapshot, status: Status, error: ErrorInfo) -> Self {
+    pub fn failed(previous: &Snapshot, failure: Failure) -> Self {
         Self {
-            status,
-            error: Some(error),
+            status: failure.status,
+            error: Some(ErrorInfo::new(failure.message)),
             ..previous.clone()
         }
     }

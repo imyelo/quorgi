@@ -9,7 +9,7 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output as ProcessOutput};
+use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,47 +18,10 @@ use quorgi_core::clock::SystemClock;
 use quorgi_core::domain::{AccountId, ProviderId, Snapshot, Status, Window, WindowKind};
 use quorgi_core::lock::AccountLock;
 use quorgi_core::store::SnapshotStore;
-use support::{Server, fixture, fixture_text};
-use tempfile::TempDir;
+use support::{Server, capture, envelope, fixture, fixture_text, run, spawn, temp_home};
 
 const USAGE_PATH: &str = "/api/codex/usage";
 const RESET_CARDS_PATH: &str = "/api/codex/rate-limit-reset-credits";
-
-struct Captured {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn spawn(home: &Path, arguments: &[&str]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_quorgi"))
-        .args(arguments)
-        .env("QUORGI_HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("XDG_STATE_HOME")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("starting the quorgi binary")
-}
-
-fn capture(output: ProcessOutput) -> Captured {
-    Captured {
-        code: output.status.code().expect("the binary exits with a code"),
-        stdout: String::from_utf8(output.stdout).expect("utf8 on stdout"),
-        stderr: String::from_utf8(output.stderr).expect("utf8 on stderr"),
-    }
-}
-
-fn run(home: &Path, arguments: &[&str]) -> Captured {
-    let child = spawn(home, arguments);
-    capture(child.wait_with_output().expect("running the quorgi binary"))
-}
-
-fn temp_home() -> TempDir {
-    TempDir::new().expect("temp dir")
-}
 
 /// A config with Codex limits written out explicitly, as the coordination cases
 /// require: the tests never lean on the adapter defaults by accident.
@@ -139,10 +102,6 @@ fn snapshot_file(home: &Path) -> PathBuf {
 fn read_snapshot(home: &Path) -> serde_json::Value {
     serde_json::from_str(&fs::read_to_string(snapshot_file(home)).expect("snapshot on disk"))
         .expect("parseable snapshot")
-}
-
-fn envelope(captured: &Captured) -> serde_json::Value {
-    serde_json::from_str(&captured.stdout).expect("json on stdout")
 }
 
 fn directory_names(dir: &Path) -> Vec<String> {
@@ -328,11 +287,16 @@ fn crd_11_a_get_that_cannot_take_the_lock_returns_the_old_snapshot_as_unavailabl
     .expect("nothing else holds it");
 
     let started = Instant::now();
-    let output = run(home.path(), &["get", "--json"]);
+    let output = run(home.path(), &["get", "--json", "--verbose"]);
     let elapsed = started.elapsed();
     drop(guard);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert!(
+        output.stderr.contains("refreshing since "),
+        "the lock holder's start time is diagnostic: {}",
+        output.stderr
+    );
     assert!(
         elapsed >= Duration::from_secs(7),
         "get waits out the refresh timeout (waited {elapsed:?})"
@@ -439,12 +403,16 @@ fn a_failure_backs_off_across_processes() {
         .expect("last attempt")
         .parse()
         .expect("timestamp");
-    let next: Timestamp = record["next_attempt_at"]
+    let failed_at: Timestamp = record["last_failure_at"]
         .as_str()
-        .expect("next attempt")
+        .expect("last failure")
         .parse()
         .expect("timestamp");
-    assert_eq!(next.as_second() - last.as_second(), 60);
+    assert_eq!(failed_at, last);
+    assert!(
+        record.get("next_attempt_at").is_none(),
+        "the next attempt is derived from the level and the failure time"
+    );
 }
 
 #[test]

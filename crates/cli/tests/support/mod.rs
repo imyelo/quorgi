@@ -13,10 +13,91 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output as ProcessOutput};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+use tempfile::TempDir;
+
+/// What one process run produced.
+pub struct Output {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Starts the binary against `home`, with every XDG location out of the way.
+pub fn spawn(home: &Path, arguments: &[&str]) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_quorgi"))
+        .args(arguments)
+        .env("QUORGI_HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("starting the quorgi binary")
+}
+
+pub fn capture(output: ProcessOutput) -> Output {
+    Output {
+        code: output.status.code().expect("the binary exits with a code"),
+        stdout: String::from_utf8(output.stdout).expect("utf8 on stdout"),
+        stderr: String::from_utf8(output.stderr).expect("utf8 on stderr"),
+    }
+}
+
+pub fn run(home: &Path, arguments: &[&str]) -> Output {
+    capture(
+        spawn(home, arguments)
+            .wait_with_output()
+            .expect("running the quorgi binary"),
+    )
+}
+
+pub fn run_with(home: &Path, arguments: &[&str], environment: &[(&str, &Path)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_quorgi"));
+    command
+        .args(arguments)
+        .env("QUORGI_HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME");
+
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+
+    capture(command.output().expect("running the quorgi binary"))
+}
+
+/// A run with plain string environment variables, such as `COLUMNS`.
+pub fn run_env(home: &Path, arguments: &[&str], environment: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_quorgi"));
+    command
+        .args(arguments)
+        .env("QUORGI_HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("XDG_STATE_HOME");
+
+    for (name, value) in environment {
+        command.env(name, value);
+    }
+
+    capture(command.output().expect("running the quorgi binary"))
+}
+
+pub fn temp_home() -> TempDir {
+    TempDir::new().expect("temp dir")
+}
+
+pub fn envelope(output: &Output) -> serde_json::Value {
+    serde_json::from_str(&output.stdout).expect("json on stdout")
+}
 
 pub struct Server {
     port: u16,

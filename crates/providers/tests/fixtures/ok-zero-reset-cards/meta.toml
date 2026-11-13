@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic; the usage endpoint reports zero reset cards, so the detail endpoint is never called"
+http_status = 200
+referenced_by = ["ADP-31"]

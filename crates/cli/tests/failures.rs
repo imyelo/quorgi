@@ -8,44 +8,11 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::thread;
 use std::time::Duration;
 
 use jiff::Timestamp;
-use support::{Server, fixture, fixture_text};
-use tempfile::TempDir;
-
-struct Output {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn run(home: &Path, arguments: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_quorgi"))
-        .args(arguments)
-        .env("QUORGI_HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("XDG_STATE_HOME")
-        .output()
-        .expect("running the quorgi binary");
-
-    Output {
-        code: output.status.code().expect("the binary exits with a code"),
-        stdout: String::from_utf8(output.stdout).expect("utf8 on stdout"),
-        stderr: String::from_utf8(output.stderr).expect("utf8 on stderr"),
-    }
-}
-
-fn temp_home() -> TempDir {
-    TempDir::new().expect("temp dir")
-}
-
-fn envelope(output: &Output) -> serde_json::Value {
-    serde_json::from_str(&output.stdout).expect("json on stdout")
-}
+use support::{Server, envelope, fixture, fixture_text, run, temp_home};
 
 /// Two accounts, each pointed at its own loopback endpoint.
 fn write_two_accounts_config(home: &Path, first_base: &str, second_base: &str) -> PathBuf {
@@ -231,7 +198,7 @@ fn cli_05_one_failing_account_does_not_hide_the_other() {
         &lines[2..]
     );
     assert!(
-        lines[2].contains("  42%  ") && lines[3].contains("  71%  "),
+        lines[2].contains("  58%  ") && lines[3].contains("  29%  "),
         "{:?}",
         &lines[2..]
     );

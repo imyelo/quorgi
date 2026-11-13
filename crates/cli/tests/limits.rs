@@ -8,38 +8,9 @@ mod support;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use jiff::Timestamp;
-use support::{Server, fixture, fixture_text};
-use tempfile::TempDir;
-
-struct Output {
-    code: i32,
-    stdout: String,
-    stderr: String,
-}
-
-fn run(home: &Path, arguments: &[&str]) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_quorgi"))
-        .args(arguments)
-        .env("QUORGI_HOME", home)
-        .env_remove("XDG_CONFIG_HOME")
-        .env_remove("XDG_CACHE_HOME")
-        .env_remove("XDG_STATE_HOME")
-        .output()
-        .expect("running the quorgi binary");
-
-    Output {
-        code: output.status.code().expect("the binary exits with a code"),
-        stdout: String::from_utf8(output.stdout).expect("utf8 on stdout"),
-        stderr: String::from_utf8(output.stderr).expect("utf8 on stderr"),
-    }
-}
-
-fn temp_home() -> TempDir {
-    TempDir::new().expect("temp dir")
-}
+use support::{Server, envelope, fixture, fixture_text, run, temp_home};
 
 fn write_config(home: &Path, base_url: &str, min_interval_secs: u64, ttl_secs: u64) {
     fs::write(
@@ -85,10 +56,6 @@ fn seed_old_snapshot(home: &Path, server: &Server, age_secs: i64) -> PathBuf {
     fs::write(&path, serde_json::to_string(&snapshot).expect("json")).expect("rewrite snapshot");
 
     path
-}
-
-fn envelope(output: &Output) -> serde_json::Value {
-    serde_json::from_str(&output.stdout).expect("json on stdout")
 }
 
 #[test]
