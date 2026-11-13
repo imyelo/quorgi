@@ -24,6 +24,8 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use toml_edit::Item;
 
+use quorgi_core::config::ProviderConfig;
+use quorgi_core::coordinator::Limits;
 use quorgi_core::domain::{
     Account, Balance, CredentialKind, ErrorInfo, ResetCard, ResetCards, Snapshot, Status, Unit,
     Window,
@@ -37,6 +39,11 @@ use crate::http::{HttpClient, HttpError, HttpRequest};
 
 /// Where Codex's own API lives when an account does not override it.
 pub const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
+
+/// One refresh per minute at most: Codex's numbers do not move faster than that.
+pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 60;
+/// Observed data older than five minutes is reported as stale.
+pub const DEFAULT_TTL_SECS: u64 = 300;
 
 const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
 const MAX_ERROR_CHARS: usize = 200;
@@ -134,6 +141,19 @@ pub fn fetch(
         source_time: normalised.source_time,
         error: None,
     }
+}
+
+/// The coordination limits for a Codex account: adapter defaults, minus any
+/// `[providers.codex]` override.
+pub fn limits(overrides: Option<&ProviderConfig>) -> Limits {
+    Limits::new(
+        overrides
+            .and_then(|config| config.min_interval_secs)
+            .unwrap_or(DEFAULT_MIN_INTERVAL_SECS),
+        overrides
+            .and_then(|config| config.ttl_secs)
+            .unwrap_or(DEFAULT_TTL_SECS),
+    )
 }
 
 /// A GET carrying the credential of the same account, for either endpoint.
@@ -640,8 +660,34 @@ fn truncate(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64url_decode, jwt_expired, reset_cards_url, usage_url};
+    use super::{base64url_decode, jwt_expired, limits, reset_cards_url, usage_url};
     use jiff::Timestamp;
+    use quorgi_core::config::ProviderConfig;
+
+    #[test]
+    fn the_adapter_defaults_apply_when_nothing_is_configured() {
+        let defaults = limits(None);
+
+        assert_eq!(defaults.min_interval_secs, 60);
+        assert_eq!(defaults.ttl_secs, 300);
+    }
+
+    #[test]
+    fn either_limit_can_be_overridden_on_its_own() {
+        let only_ttl = ProviderConfig {
+            min_interval_secs: None,
+            ttl_secs: Some(900),
+        };
+        let both = ProviderConfig {
+            min_interval_secs: Some(30),
+            ttl_secs: Some(120),
+        };
+
+        assert_eq!(limits(Some(&only_ttl)).min_interval_secs, 60);
+        assert_eq!(limits(Some(&only_ttl)).ttl_secs, 900);
+        assert_eq!(limits(Some(&both)).min_interval_secs, 30);
+        assert_eq!(limits(Some(&both)).ttl_secs, 120);
+    }
 
     #[test]
     fn official_hosts_keep_the_backend_api_segment() {

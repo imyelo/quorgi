@@ -3,17 +3,26 @@
 //! `refresh` fetches one account (or all enabled accounts), normalises the answer
 //! and writes a snapshot. `get` refreshes by default and reads the same snapshots,
 //! while `get --cached-only` never opens a socket.
+//!
+//! Both commands go through the coordinator, which owns the per-account lock, the
+//! minimum interval and the failure backoff. One command invocation is a sequence of
+//! independent per-account decisions: one account's lock or backoff never delays
+//! another's output.
 
+use std::collections::HashMap;
 use std::process::ExitCode;
 
 use jiff::Timestamp;
 
+use quorgi_core::clock::SystemClock;
 use quorgi_core::config::{self, Config};
-use quorgi_core::domain::{Account, Snapshot, Status};
+use quorgi_core::coordinator::{Coordinator, Limits, Outcome, Trigger};
+use quorgi_core::domain::{Account, ErrorInfo, Snapshot, Status};
 use quorgi_core::envelope;
 use quorgi_core::paths::Paths;
+use quorgi_core::state::StateStore;
 use quorgi_core::store::SnapshotStore;
-use quorgi_providers::http::{HttpClient, ReqwestClient};
+use quorgi_providers::http::ReqwestClient;
 use quorgi_providers::{PROVIDER_IDS, codex};
 
 const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--json]\n       quorgi refresh [<account>] [--json]";
@@ -66,22 +75,32 @@ fn parse(
     Ok(parsed)
 }
 
+/// Everything the coordination layer needs, resolved from one config read.
+struct Environment {
+    config: Config,
+    store: SnapshotStore,
+    state: StateStore,
+    locks: std::path::PathBuf,
+}
+
 fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
     let parsed = match parse(arguments, true) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
 
-    let (config, store) = match environment() {
+    let environment = match environment() {
         Ok(environment) => environment,
         Err(code) => return code,
     };
+    let (config, store) = (&environment.config, &environment.store);
 
-    let accounts = match selected(&config, parsed.account.as_deref()) {
+    let accounts = match selected(config, parsed.account.as_deref()) {
         Ok(accounts) => accounts,
         Err(code) => return code,
     };
 
+    // A cached read never takes a lock, never requests, and never writes state.
     let client = if parsed.cached_only {
         None
     } else {
@@ -91,25 +110,46 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
         }
     };
 
-    let now = Timestamp::now();
+    let clock = SystemClock;
+    let coordinator = Coordinator::new(
+        &environment.store,
+        &environment.state,
+        &environment.locks,
+        &clock,
+    );
+    let mut ttls: HashMap<String, u64> = HashMap::new();
     let mut snapshots = Vec::with_capacity(accounts.len());
+
     for account in accounts {
-        let previous = store
-            .load(&account.id)
-            .unwrap_or_else(|| Snapshot::unrefreshed(account));
+        let Some(limits) = limits(config, account) else {
+            return fail(&no_adapter(account));
+        };
+        ttls.insert(account.id.as_str().to_string(), limits.ttl_secs);
 
         let snapshot = match client.as_ref() {
-            Some(client) => match refresh_one(account, &previous, &store, client, now) {
-                Ok(snapshot) => snapshot,
-                Err(message) => return fail(&message),
-            },
-            None => previous,
+            None => store
+                .load(&account.id)
+                .unwrap_or_else(|| Snapshot::unrefreshed(account)),
+            Some(client) => {
+                let outcome =
+                    coordinator.run(account, Trigger::Implicit, limits, |previous, now| {
+                        codex::fetch(account, previous, client, now)
+                    });
+
+                match outcome {
+                    Ok(Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot)) => snapshot,
+                    Ok(Outcome::TimedOut(previous)) => busy(account, previous),
+                    Err(error) => {
+                        return fail(&format!("cannot refresh {}: {error}", account.id));
+                    }
+                }
+            }
         };
 
         snapshots.push(snapshot);
     }
 
-    print(&snapshots, parsed.json);
+    print(&snapshots, parsed.json, &ttls);
     ExitCode::SUCCESS
 }
 
@@ -119,12 +159,13 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(code) => return code,
     };
 
-    let (config, store) = match environment() {
+    let environment = match environment() {
         Ok(environment) => environment,
         Err(code) => return code,
     };
+    let config = &environment.config;
 
-    let accounts = match selected(&config, parsed.account.as_deref()) {
+    let accounts = match selected(config, parsed.account.as_deref()) {
         Ok(accounts) => accounts,
         Err(code) => return code,
     };
@@ -134,17 +175,40 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(error) => return fail(&format!("cannot prepare the HTTP client: {error}")),
     };
 
-    let now = Timestamp::now();
+    let clock = SystemClock;
+    let coordinator = Coordinator::new(
+        &environment.store,
+        &environment.state,
+        &environment.locks,
+        &clock,
+    );
+    let mut ttls: HashMap<String, u64> = HashMap::new();
     let mut snapshots = Vec::with_capacity(accounts.len());
     let mut failed = false;
-    for account in accounts {
-        let previous = store
-            .load(&account.id)
-            .unwrap_or_else(|| Snapshot::unrefreshed(account));
 
-        let snapshot = match refresh_one(account, &previous, &store, &client, now) {
-            Ok(snapshot) => snapshot,
-            Err(message) => return fail(&message),
+    for account in accounts {
+        let Some(limits) = limits(config, account) else {
+            return fail(&no_adapter(account));
+        };
+        ttls.insert(account.id.as_str().to_string(), limits.ttl_secs);
+
+        let outcome = coordinator.run(account, Trigger::Explicit, limits, |previous, now| {
+            codex::fetch(account, previous, &client, now)
+        });
+
+        let snapshot = match outcome {
+            // Reused is a legitimate outcome: the minimum interval has not elapsed,
+            // or another process just refreshed the same account.
+            Ok(Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot)) => snapshot,
+            Ok(Outcome::TimedOut(previous)) => {
+                eprintln!(
+                    "error: timed out waiting for another quorgi refresh of {}; nothing written",
+                    account.id
+                );
+                failed = true;
+                previous.unwrap_or_else(|| Snapshot::unrefreshed(account))
+            }
+            Err(error) => return fail(&format!("cannot refresh {}: {error}", account.id)),
         };
 
         if snapshot.status != Status::Ok {
@@ -153,7 +217,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         snapshots.push(snapshot);
     }
 
-    print(&snapshots, parsed.json);
+    print(&snapshots, parsed.json, &ttls);
 
     if failed {
         ExitCode::from(1)
@@ -162,8 +226,8 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
-/// Reads config and prepares the snapshot store. Only hard errors reach the caller.
-fn environment() -> Result<(Config, SnapshotStore), ExitCode> {
+/// Reads config and prepares the stores. Only hard errors reach the caller.
+fn environment() -> Result<Environment, ExitCode> {
     let paths = Paths::from_env();
     if let Err(error) = paths.ensure_layout() {
         return Err(fail(&format!("cannot prepare the data directory: {error}")));
@@ -181,7 +245,12 @@ fn environment() -> Result<(Config, SnapshotStore), ExitCode> {
         Err(error) => return Err(fail(&error.to_string())),
     };
 
-    Ok((config, SnapshotStore::new(paths.snapshots_dir())))
+    Ok(Environment {
+        config,
+        store: SnapshotStore::new(paths.snapshots_dir()),
+        state: StateStore::new(paths.state_file()),
+        locks: paths.locks_dir(),
+    })
 }
 
 fn selected<'a>(config: &'a Config, requested: Option<&str>) -> Result<Vec<&'a Account>, ExitCode> {
@@ -202,32 +271,43 @@ fn selected<'a>(config: &'a Config, requested: Option<&str>) -> Result<Vec<&'a A
     }
 }
 
-/// Fetches one account, merges the outcome with what was already known, and stores it.
-///
-/// One call is one refresh: the adapter may issue one or two requests inside it, and
-/// intervals and locks belong around this call, not around individual requests.
-///
-/// A failed fetch keeps the previous values and the previous `observed_at`; only
-/// the status and the error change. A snapshot is never rewritten with nulls.
-fn refresh_one(
-    account: &Account,
-    previous: &Snapshot,
-    store: &SnapshotStore,
-    http: &dyn HttpClient,
-    now: Timestamp,
-) -> Result<Snapshot, String> {
-    let snapshot = codex::fetch(account, previous, http, now);
-
-    store
-        .save(&snapshot)
-        .map_err(|error| format!("cannot write snapshot for {}: {error}", account.id))?;
-
-    Ok(snapshot)
+/// The TTL and interval in force for one account.
+fn limits(config: &Config, account: &Account) -> Option<Limits> {
+    quorgi_providers::limits(
+        account.provider.as_str(),
+        config.providers.get(account.provider.as_str()),
+    )
 }
 
-fn print(snapshots: &[Snapshot], json: bool) {
+fn no_adapter(account: &Account) -> String {
+    format!(
+        "no adapter for provider \"{}\" (account {})",
+        account.provider, account.id
+    )
+}
+
+/// The snapshot to show when the refresh lock could not be taken in time.
+///
+/// This is an output-only status: the stored snapshot keeps its own values, so the
+/// next command still sees the last real observation.
+fn busy(account: &Account, previous: Option<Snapshot>) -> Snapshot {
+    let mut snapshot = previous.unwrap_or_else(|| Snapshot::unrefreshed(account));
+    snapshot.status = Status::Unavailable;
+    snapshot.error = Some(ErrorInfo::new(
+        "another quorgi refresh is still running; showing the last snapshot",
+    ));
+    snapshot
+}
+
+fn print(snapshots: &[Snapshot], json: bool, ttls: &HashMap<String, u64>) {
     if json {
-        println!("{}", envelope::render_json_at(snapshots, Timestamp::now()));
+        let now = Timestamp::now();
+        println!(
+            "{}",
+            envelope::render_json_at_with(snapshots, now, |snapshot| {
+                ttls.get(snapshot.account.as_str()).copied()
+            })
+        );
     } else {
         print!("{}", envelope::render_text(snapshots));
     }

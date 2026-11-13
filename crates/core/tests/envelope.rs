@@ -1,8 +1,8 @@
-//! The envelope's derived fields: age is real, staleness still belongs to ticket 05.
+//! The envelope's derived fields: age and staleness are computed at print time.
 
 use jiff::Timestamp;
 use quorgi_core::domain::{AccountId, ProviderId, Snapshot, Status};
-use quorgi_core::envelope::render_json_at;
+use quorgi_core::envelope::{render_json_at, render_json_at_with};
 
 fn snapshot(observed_at: Option<Timestamp>) -> Snapshot {
     Snapshot {
@@ -19,10 +19,14 @@ fn snapshot(observed_at: Option<Timestamp>) -> Snapshot {
     }
 }
 
+fn at(text: &str) -> Timestamp {
+    text.parse().expect("timestamp")
+}
+
 #[test]
 fn age_secs_is_measured_from_observed_at() {
-    let now: Timestamp = "2026-11-13T00:10:00Z".parse().expect("now");
-    let observed: Timestamp = "2026-11-13T00:08:00Z".parse().expect("observed");
+    let now = at("2026-11-13T00:10:00Z");
+    let observed = at("2026-11-13T00:08:00Z");
 
     let value: serde_json::Value =
         serde_json::from_str(&render_json_at(&[snapshot(Some(observed))], now)).expect("json");
@@ -32,11 +36,49 @@ fn age_secs_is_measured_from_observed_at() {
 
 #[test]
 fn a_never_observed_snapshot_has_no_age_and_is_not_stale() {
-    let now: Timestamp = "2026-11-13T00:10:00Z".parse().expect("now");
+    let now = at("2026-11-13T00:10:00Z");
 
     let value: serde_json::Value =
         serde_json::from_str(&render_json_at(&[snapshot(None)], now)).expect("json");
 
     assert_eq!(value["accounts"][0]["age_secs"], serde_json::Value::Null);
     assert_eq!(value["accounts"][0]["stale"], false);
+}
+
+#[test]
+fn a_ttl_turns_old_data_into_stale_data() {
+    let observed = at("2026-11-13T00:00:00Z");
+    let render = |now: &str| -> serde_json::Value {
+        serde_json::from_str(&render_json_at_with(
+            &[snapshot(Some(observed))],
+            at(now),
+            |_| Some(300),
+        ))
+        .expect("json")
+    };
+
+    assert_eq!(
+        render("2026-11-13T00:05:00Z")["accounts"][0]["stale"],
+        false
+    );
+    assert_eq!(render("2026-11-13T00:05:01Z")["accounts"][0]["stale"], true);
+    assert_eq!(
+        render("2026-11-13T00:05:01Z")["accounts"][0]["age_secs"],
+        301
+    );
+}
+
+#[test]
+fn without_a_known_ttl_a_snapshot_is_not_called_stale() {
+    let observed = at("2026-11-13T00:00:00Z");
+
+    let value: serde_json::Value = serde_json::from_str(&render_json_at_with(
+        &[snapshot(Some(observed))],
+        at("2027-01-01T00:00:00Z"),
+        |_| None,
+    ))
+    .expect("json");
+
+    assert_eq!(value["accounts"][0]["stale"], false);
+    assert!(value["accounts"][0]["age_secs"].as_u64().unwrap() > 0);
 }

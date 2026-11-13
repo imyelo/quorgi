@@ -79,6 +79,11 @@ impl Paths {
         &self.state_dir
     }
 
+    /// The cross-process coordination state: attempt times and backoff levels.
+    pub fn state_file(&self) -> PathBuf {
+        self.state_dir.join("state.json")
+    }
+
     /// One lock file per account.
     pub fn locks_dir(&self) -> PathBuf {
         self.state_dir.join("locks")

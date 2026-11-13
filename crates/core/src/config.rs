@@ -4,6 +4,7 @@
 //! the file, the line and the field, and never echoes the document: a config can
 //! mention credential paths, and those must not reach a terminal or a log.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{Document, Item, Table, Value};
@@ -23,6 +24,17 @@ fn span_of_table(table: &Table) -> Span {
 #[derive(Debug, Clone, Default)]
 pub struct Config {
     pub accounts: Vec<Account>,
+    /// Settings that apply to every account of one provider, keyed by provider id.
+    pub providers: BTreeMap<String, ProviderConfig>,
+}
+
+/// Overrides for the coordination defaults a provider's adapter ships with.
+///
+/// A field left out keeps the adapter's default, so an empty section changes nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderConfig {
+    pub min_interval_secs: Option<u64>,
+    pub ttl_secs: Option<u64>,
 }
 
 /// Failure to obtain a usable config.
@@ -112,7 +124,10 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
         })?;
 
     let Some(item) = document.as_table().get("accounts") else {
-        return Ok(Config::default());
+        return Ok(Config {
+            accounts: Vec::new(),
+            providers: parse_providers(text, path, &document)?,
+        });
     };
 
     let Some(tables) = item.as_array_of_tables() else {
@@ -130,7 +145,88 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
         accounts.push(parse_account(text, path, table, index, known_providers)?);
     }
 
-    Ok(Config { accounts })
+    Ok(Config {
+        accounts,
+        providers: parse_providers(text, path, &document)?,
+    })
+}
+
+/// Parses `[providers.<id>]` sections. Absent sections, and absent fields inside
+/// them, mean "use the adapter's defaults".
+fn parse_providers(
+    text: &str,
+    path: &Path,
+    document: &Document<String>,
+) -> Result<BTreeMap<String, ProviderConfig>, ConfigError> {
+    let mut providers = BTreeMap::new();
+
+    let Some(item) = document.as_table().get("providers") else {
+        return Ok(providers);
+    };
+    let Some(tables) = to_table(item) else {
+        return Err(invalid(
+            text,
+            path,
+            "providers",
+            item_span(item),
+            "expected a table of provider settings (`[providers.<id>]`)",
+        ));
+    };
+
+    for (provider, value) in tables.iter() {
+        let field = format!("providers.{provider}");
+        let Some(settings) = to_table(value) else {
+            return Err(invalid(
+                text,
+                path,
+                &field,
+                item_span(value),
+                "expected a table with `min_interval_secs` and `ttl_secs`",
+            ));
+        };
+
+        let mut parsed = ProviderConfig::default();
+        for (key, setting) in settings.iter() {
+            let name = format!("{field}.{key}");
+            match key {
+                "min_interval_secs" => {
+                    parsed.min_interval_secs = Some(seconds(text, path, &name, setting)?);
+                }
+                "ttl_secs" => parsed.ttl_secs = Some(seconds(text, path, &name, setting)?),
+                other => {
+                    return Err(invalid(
+                        text,
+                        path,
+                        &name,
+                        item_span(setting),
+                        format!(
+                            "unknown setting \"{other}\"; expected min_interval_secs or ttl_secs"
+                        ),
+                    ));
+                }
+            }
+        }
+
+        providers.insert(provider.to_string(), parsed);
+    }
+
+    Ok(providers)
+}
+
+/// Reads a whole, non-negative number of seconds.
+fn seconds(text: &str, path: &Path, field: &str, item: &Item) -> Result<u64, ConfigError> {
+    let span = item_span(item);
+    let Some(value) = item.as_integer() else {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            span,
+            "expected a whole number of seconds",
+        ));
+    };
+
+    u64::try_from(value).map_err(|_| invalid(text, path, field, span, "must not be negative"))
 }
 
 fn parse_account(
@@ -368,6 +464,7 @@ mod tests {
     use std::path::Path;
 
     use super::{load, parse};
+    use crate::config::ProviderConfig;
     use crate::domain::CredentialKind;
 
     const PATH: &str = "/tmp/quorgi-test/config.toml";
@@ -565,5 +662,87 @@ options = { base_url = "https://relay.example.com" }
                 .and_then(|item| item.as_str()),
             Some("https://relay.example.com")
         );
+    }
+
+    #[test]
+    fn provider_settings_are_read_per_provider() {
+        let text = r#"
+[[accounts]]
+id = "codex-work"
+provider = "codex"
+
+[providers.codex]
+min_interval_secs = 900
+ttl_secs = 60
+"#;
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(
+            config.providers.get("codex"),
+            Some(&ProviderConfig {
+                min_interval_secs: Some(900),
+                ttl_secs: Some(60),
+            })
+        );
+    }
+
+    #[test]
+    fn a_provider_section_may_override_one_setting_only() {
+        let text = "[providers.codex]\nttl_secs = 900\n";
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(
+            config.providers.get("codex"),
+            Some(&ProviderConfig {
+                min_interval_secs: None,
+                ttl_secs: Some(900),
+            })
+        );
+    }
+
+    #[test]
+    fn no_provider_sections_means_no_overrides() {
+        let text = "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\n";
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert!(config.providers.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_provider_setting_names_the_field_and_the_line() {
+        let text = "[providers.codex]\nmin_interval_secs = 60\ninterval_secs = 60\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("unknown setting");
+
+        assert_eq!(error.field, "providers.codex.interval_secs");
+        assert_eq!(error.line, 3);
+        assert!(
+            error.detail.contains("min_interval_secs") && error.detail.contains("ttl_secs"),
+            "{}",
+            error.detail
+        );
+    }
+
+    #[test]
+    fn a_non_integer_provider_setting_is_rejected() {
+        let text = "[providers.codex]\nttl_secs = \"five minutes\"\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("wrong type");
+
+        assert_eq!(error.field, "providers.codex.ttl_secs");
+        assert_eq!(error.line, 2);
+    }
+
+    #[test]
+    fn a_negative_provider_setting_is_rejected() {
+        let text = "[providers.codex]\nmin_interval_secs = -1\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("negative seconds");
+
+        assert_eq!(error.field, "providers.codex.min_interval_secs");
+        assert!(error.detail.contains("negative"), "{}", error.detail);
     }
 }

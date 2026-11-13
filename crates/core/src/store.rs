@@ -5,13 +5,11 @@
 //! is treated as absent: a corrupt cache must not stop quorgi from running.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::atomic;
 use crate::domain::{AccountId, Snapshot};
-
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct SnapshotStore {
@@ -42,30 +40,11 @@ impl SnapshotStore {
     /// Writes a snapshot atomically. The file either keeps its old content or holds
     /// the complete new document; there is no moment at which it is truncated.
     pub fn save(&self, snapshot: &Snapshot) -> io::Result<()> {
-        fs::create_dir_all(&self.dir)?;
-
-        let target = self.path(&snapshot.account);
-        let temp = self.dir.join(format!(
-            ".{}.json.tmp.{}.{}",
-            snapshot.account.as_str(),
-            std::process::id(),
-            NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-        ));
-
         let bytes = serde_json::to_vec(snapshot).map_err(io::Error::other)?;
-
-        // Close the file before renaming: the rename must not race the flush.
-        {
-            let mut file = fs::File::create(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-
-        if let Err(error) = fs::rename(&temp, &target) {
-            let _ = fs::remove_file(&temp);
-            return Err(error);
-        }
-
-        Ok(())
+        atomic::write(
+            &self.dir,
+            &format!("{}.json", snapshot.account.as_str()),
+            &bytes,
+        )
     }
 }

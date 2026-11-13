@@ -7,7 +7,10 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use jiff::Timestamp;
 use tempfile::TempDir;
+
+mod support;
 
 struct Output {
     code: i32,
@@ -450,6 +453,61 @@ fn a_readable_credential_without_a_token_is_misconfigured() {
         "stdout: {}",
         output.stdout
     );
+}
+
+#[test]
+fn cached_only_reports_old_data_as_stale_without_requesting() {
+    let home = temp_home();
+    let server = support::Server::start(support::fixture_text("ok-full", "usage.json"));
+    write_config(
+        home.path(),
+        &format!(
+            concat!(
+                "[providers.codex]\n",
+                "min_interval_secs = 60\n",
+                "ttl_secs = 300\n",
+                "\n",
+                "[[accounts]]\n",
+                "id = \"codex-work\"\n",
+                "provider = \"codex\"\n",
+                "credential = {{ kind = \"file\", name = \"{}\" }}\n",
+                "options = {{ base_url = \"{}\" }}\n",
+            ),
+            support::fixture("ok-full", "auth.json").display(),
+            server.base_url()
+        ),
+    );
+
+    let refreshed = run(home.path(), &["refresh", "--json"]);
+    assert_eq!(refreshed.code, 0, "stderr: {}", refreshed.stderr);
+    assert_eq!(server.hits(), 2);
+
+    // Age the observation by hand: staleness is a function of the stored time and the
+    // configured TTL, not of anything the refresh itself recorded.
+    let path = home.path().join("cache/snapshots/codex-work.json");
+    let mut stored: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("snapshot on disk"))
+            .expect("parseable snapshot");
+    let twelve_minutes_ago =
+        Timestamp::from_second(Timestamp::now().as_second() - 720).expect("timestamp");
+    stored["observed_at"] = serde_json::json!(twelve_minutes_ago.to_string());
+    fs::write(&path, serde_json::to_string(&stored).expect("serialise")).expect("rewrite snapshot");
+
+    let cached = run(home.path(), &["get", "--cached-only", "--json"]);
+
+    assert_eq!(cached.code, 0, "stderr: {}", cached.stderr);
+    assert_eq!(server.hits(), 2, "cached-only never requests");
+
+    let value: serde_json::Value = serde_json::from_str(&cached.stdout).expect("json on stdout");
+    let age = value["accounts"][0]["age_secs"]
+        .as_u64()
+        .expect("an age for an observed snapshot");
+    assert!(
+        (718..=725).contains(&age),
+        "age should be about 720 seconds, got {age}"
+    );
+    assert_eq!(value["accounts"][0]["stale"], true);
+    assert_eq!(value["accounts"][0]["windows"][0]["used_percent"], 42.0);
 }
 
 #[test]

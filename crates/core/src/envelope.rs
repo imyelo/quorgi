@@ -3,6 +3,11 @@
 //! The envelope has exactly two keys and each account object exactly twelve, in a
 //! fixed order. A value quorgi does not have is `null`; the key is never dropped,
 //! so a parser never has to guess whether a field is missing or empty.
+//!
+//! `age_secs` and `stale` are derived at print time, never stored: changing a TTL
+//! reclassifies an old snapshot immediately, without touching the cache. Freshness
+//! is the caller's business because only it knows which provider an account speaks to
+//! and what TTL that provider is configured with.
 
 use jiff::Timestamp;
 use serde::Serialize;
@@ -19,13 +24,26 @@ pub fn render_json(snapshots: &[Snapshot]) -> String {
     render_json_at(snapshots, Timestamp::now())
 }
 
-/// `{"schema_version":1,"accounts":[...]}`, with age measured against `now`.
+/// `{"schema_version":1,"accounts":[...]}`, with age measured against `now` and no
+/// TTL known, so nothing is reported as stale.
 pub fn render_json_at(snapshots: &[Snapshot], now: Timestamp) -> String {
+    render_json_at_with(snapshots, now, |_| None)
+}
+
+/// The envelope with each account judged against its own current TTL.
+///
+/// `ttl_secs` is asked once per snapshot; `None` means this build does not know how
+/// long the data stays fresh, and the account is reported as not stale.
+pub fn render_json_at_with(
+    snapshots: &[Snapshot],
+    now: Timestamp,
+    ttl_secs: impl Fn(&Snapshot) -> Option<u64>,
+) -> String {
     let envelope = Envelope {
         schema_version: SCHEMA_VERSION,
         accounts: snapshots
             .iter()
-            .map(|snapshot| AccountWire::new(snapshot, now))
+            .map(|snapshot| AccountWire::new(snapshot, now, ttl_secs(snapshot)))
             .collect(),
     };
 
@@ -69,7 +87,11 @@ struct AccountWire<'a> {
 }
 
 impl<'a> AccountWire<'a> {
-    fn new(snapshot: &'a Snapshot, now: Timestamp) -> Self {
+    fn new(snapshot: &'a Snapshot, now: Timestamp, ttl_secs: Option<u64>) -> Self {
+        let age_secs = snapshot
+            .observed_at
+            .map(|observed| now.as_second().saturating_sub(observed.as_second()).max(0) as u64);
+
         Self {
             account: &snapshot.account,
             provider: &snapshot.provider,
@@ -80,11 +102,12 @@ impl<'a> AccountWire<'a> {
             reset_cards: snapshot.reset_cards.as_ref(),
             observed_at: snapshot.observed_at,
             source_time: snapshot.source_time,
-            age_secs: snapshot
-                .observed_at
-                .map(|observed| now.as_second().saturating_sub(observed.as_second()).max(0) as u64),
-            // TTL ownership belongs to ticket 05; until then every snapshot is fresh.
-            stale: false,
+            age_secs,
+            // A snapshot that was never observed has no age, so it is not stale.
+            stale: match (age_secs, ttl_secs) {
+                (Some(age), Some(ttl)) => age > ttl,
+                _ => false,
+            },
             error: snapshot.error.as_ref(),
         }
     }
