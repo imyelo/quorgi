@@ -59,6 +59,7 @@ fn snapshot(observed: Timestamp) -> Snapshot {
         plan: Some("plus".to_string()),
         windows: vec![window("5-hour", 57.0), window("weekly", 95.0)],
         balances: Vec::new(),
+        unlimited: false,
         reset_cards: None,
         observed_at: Some(observed),
         source_time: None,

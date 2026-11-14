@@ -52,6 +52,7 @@ fn snapshot(account: &Account, plan: &str, observed_epoch: i64) -> Snapshot {
             value: 12.5,
             unit: Unit::Credits,
         }],
+        unlimited: false,
         reset_cards: Some(ResetCards {
             count: 1,
             cards: Some(vec![ResetCard {
@@ -121,6 +122,38 @@ fn a_snapshot_written_before_balances_became_an_array_still_loads() {
         original.windows[0].remaining_percent
     );
     assert_eq!(loaded.reset_cards.map(|cards| cards.count), Some(1));
+}
+
+#[test]
+fn a_snapshot_written_before_unlimited_existed_loads_as_not_unlimited() {
+    let home = tempfile::TempDir::new().expect("temp dir");
+    let store = SnapshotStore::new(home.path().join("snapshots"));
+    let account = account();
+    let original = snapshot(&account, "pro", ten_oclock());
+
+    // The key arrived with schema 3. A file from before it must still load: a stale
+    // account is better than a lost one (C32).
+    let mut value = serde_json::to_value(&original).expect("snapshot json");
+    value
+        .as_object_mut()
+        .expect("a snapshot object")
+        .remove("unlimited");
+    assert!(value.get("unlimited").is_none());
+
+    fs::create_dir_all(store.dir()).expect("snapshots dir");
+    fs::write(
+        store.path(&account.id),
+        serde_json::to_vec(&value).expect("old bytes"),
+    )
+    .expect("write the older snapshot");
+
+    let loaded = store.load(&account.id).expect("the file still loads");
+    assert!(
+        !loaded.unlimited,
+        "an absent fact is not an uncapped account"
+    );
+    assert_eq!(loaded.status, original.status);
+    assert_eq!(loaded.balances, original.balances);
 }
 
 #[test]

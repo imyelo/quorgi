@@ -1103,6 +1103,10 @@ fn an_unlimited_token_reports_no_balance_and_costs_one_request() {
 
     assert_eq!(snapshot.status, Status::Ok, "{:?}", snapshot.error);
     assert!(
+        snapshot.unlimited,
+        "the provider said the key is uncapped, so the snapshot carries that fact"
+    );
+    assert!(
         snapshot.balances.is_empty(),
         "unlimited is not a number, so no balance is invented"
     );
@@ -1113,6 +1117,34 @@ fn an_unlimited_token_reports_no_balance_and_costs_one_request() {
     assert_eq!(
         wire.urls(),
         vec![token_url(SITE_A)],
+        "there is no number to convert, so the divisor is not fetched"
+    );
+}
+
+// NEW-30
+#[test]
+fn an_account_quota_of_minus_one_is_unlimited_and_has_no_balance() {
+    // Account mode's second spelling of the same statement: -1 is "no cap", not a
+    // debt, so no negative amount reaches the snapshot and no divisor is fetched.
+    let wire = Wire::new()
+        .route(
+            self_url(SITE_A),
+            200,
+            r#"{"success":true,"data":{"id":42,"quota":-1}}"#,
+        )
+        .route(status_url(SITE_A), 200, "{}");
+
+    let snapshot = merged(&account("newapi-work", SITE_A), &credential(), &wire);
+
+    assert_eq!(snapshot.status, Status::Ok, "{:?}", snapshot.error);
+    assert!(snapshot.unlimited, "-1 means no upper bound");
+    assert!(
+        snapshot.balances.is_empty(),
+        "a cap of none is not an amount, and -1 is not a debt"
+    );
+    assert_eq!(
+        wire.urls(),
+        vec![self_url(SITE_A)],
         "there is no number to convert, so the divisor is not fetched"
     );
 }
@@ -1267,6 +1299,10 @@ fn the_recorded_token_capture_is_an_unlimited_key_and_reports_no_balance() {
     let observation = refresh_with(&token_account("newapi-work", SITE_A), &credential(), &wire)
         .expect("the real unlimited body is not a failure");
 
+    assert!(
+        observation.unlimited,
+        "the live key is uncapped, and that is the answer the snapshot stores"
+    );
     assert!(
         observation.balances.is_empty(),
         "the live key is unlimited, so it reports no amount"

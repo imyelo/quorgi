@@ -14,6 +14,7 @@ fn snapshot(observed_at: Option<Timestamp>) -> Snapshot {
         plan: None,
         windows: Vec::new(),
         balances: Vec::new(),
+        unlimited: false,
         reset_cards: None,
         observed_at,
         source_time: None,
@@ -305,6 +306,21 @@ fn a_stale_account_trails_its_age_and_still_shows_the_last_numbers() {
         render(&account, now, Some(300)),
         "codex-work  5h  58%  1h0m  auth!  ~12m\n"
     );
+}
+
+#[test]
+fn an_unlimited_account_with_no_windows_says_so_instead_of_a_bare_name() {
+    let now = at("2026-11-13T00:00:00Z");
+    let mut account = snapshot(Some(now));
+    account.status = Status::Ok;
+    account.unlimited = true;
+
+    assert_eq!(render(&account, now, None), "codex-work  unlimited\n");
+
+    // Without the fact the line stays as it was: no windows is not the same claim as
+    // no upper bound.
+    account.unlimited = false;
+    assert_eq!(render(&account, now, None), "codex-work\n");
 }
 
 #[test]

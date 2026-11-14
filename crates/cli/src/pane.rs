@@ -343,6 +343,8 @@ fn empty_row(entry: &Entry<'_>, snapshot: &Snapshot, now: Timestamp, width: u16)
 
 /// Balances in the currency the provider stated, or converted when `[display]` says
 /// how. A conversion that is configured but has no rate is left alone and says why.
+/// An uncapped account has no amount, but the statement is still a row: without one,
+/// the account would show only "no windows reported" and read as a failed refresh.
 fn balance_row(snapshot: &Snapshot, display: &DisplayConfig) -> Option<Line<'static>> {
     let balances: Vec<&Balance> = snapshot
         .balances
@@ -350,7 +352,14 @@ fn balance_row(snapshot: &Snapshot, display: &DisplayConfig) -> Option<Line<'sta
         .filter(|balance| balance.value.is_finite())
         .collect();
     if balances.is_empty() {
-        return None;
+        if !snapshot.unlimited {
+            return None;
+        }
+
+        return Some(Line::from(vec![
+            Span::raw("  balance  "),
+            Span::styled("unlimited", Style::default().fg(Color::DarkGray)),
+        ]));
     }
 
     let text = balances
@@ -829,6 +838,7 @@ mod tests {
             plan: Some("plus".to_string()),
             windows: vec![window("5-hour", 43.0), window("weekly", 12.0)],
             balances: Vec::new(),
+            unlimited: false,
             reset_cards: None,
             observed_at: Some(now()),
             source_time: None,
@@ -1189,6 +1199,23 @@ mod tests {
         let text = frame(&view(&entries, &display), 80, 4);
 
         assert!(text.contains("$12.40 (no USD→CNY rate"), "{text}");
+    }
+
+    #[test]
+    fn an_unlimited_account_with_no_balance_still_gets_a_balance_row() {
+        let mut snapshot = snapshot("anyrouter", "newapi", Status::Ok);
+        snapshot.windows.clear();
+        snapshot.unlimited = true;
+        let entries = [entry("AnyRouter", "newapi", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let text = frame(&view(&entries, &display), 72, 4);
+
+        assert!(text.contains("balance  unlimited"), "{text}");
+        assert!(
+            text.contains("no windows reported"),
+            "the window row still states that the provider sent none: {text}"
+        );
     }
 
     #[test]

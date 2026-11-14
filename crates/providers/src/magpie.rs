@@ -339,6 +339,8 @@ fn normalise(upstream: &Upstream) -> Observation {
             .as_deref()
             .map(balances)
             .unwrap_or_default(),
+        // magpie answers with an amount or with nothing; it never states a cap.
+        unlimited: false,
         // This endpoint reports quota and money, not reset cards.
         reset_cards: None,
         // `readAt` is when magpie read the upstream, which is when these numbers were

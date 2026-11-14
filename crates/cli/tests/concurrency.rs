@@ -84,6 +84,7 @@ fn seed_ok_snapshot(home: &Path, observed_at: Timestamp) {
             remaining_percent: Some(58.0),
         }],
         balances: Vec::new(),
+        unlimited: false,
         reset_cards: None,
         observed_at: Some(observed_at),
         source_time: None,

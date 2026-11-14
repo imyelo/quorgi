@@ -48,6 +48,7 @@ fn snapshot(account: &str, status: Status, left: f64, observed: Timestamp) -> Sn
         plan: None,
         windows: vec![window(100.0 - left, left)],
         balances: Vec::new(),
+        unlimited: false,
         reset_cards: None,
         observed_at: Some(observed),
         source_time: None,

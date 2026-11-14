@@ -369,8 +369,9 @@ fn normalise(body: &QuotaResponse, now: Timestamp) -> Observation {
         plan: body.plan(),
         windows,
         // The quota endpoint reports usage, not money or credits. Nothing here is a
-        // balance, so nothing is produced.
+        // balance, so nothing is produced, and an absent amount is not a cap either.
         balances: Vec::new(),
+        unlimited: false,
         reset_cards: None,
         // The provider sends no observation time of its own; `observed_at` is the
         // moment quorgi read the answer.

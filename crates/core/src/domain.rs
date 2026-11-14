@@ -277,6 +277,9 @@ pub struct Observation {
     pub windows: Vec<Window>,
     pub balances: Vec<Balance>,
     pub reset_cards: Option<ResetCards>,
+    /// The provider saying spending is uncapped. It carries no number and it is not a
+    /// balance: the account either is unlimited or is not.
+    pub unlimited: bool,
     /// The provider's own observation time, when it sends one.
     pub source_time: Option<Timestamp>,
 }
@@ -322,6 +325,12 @@ pub struct Snapshot {
     /// instead of being thrown away as corrupt (C32).
     #[serde(default)]
     pub balances: Vec<Balance>,
+    /// The provider saying spending is uncapped. It is a fact about the account, so it
+    /// sits beside the balances rather than inside one: there is no number to hold, and
+    /// an account either is unlimited or is not. Files written before this key existed
+    /// load as `false` (C32).
+    #[serde(default)]
+    pub unlimited: bool,
     pub reset_cards: Option<ResetCards>,
     pub observed_at: Option<Timestamp>,
     pub source_time: Option<Timestamp>,
@@ -338,6 +347,7 @@ impl Snapshot {
             plan: None,
             windows: Vec::new(),
             balances: Vec::new(),
+            unlimited: false,
             reset_cards: None,
             observed_at: None,
             source_time: None,
@@ -355,6 +365,7 @@ impl Snapshot {
             plan: observation.plan,
             windows: observation.windows,
             balances: observation.balances,
+            unlimited: observation.unlimited,
             reset_cards: observation.reset_cards,
             observed_at: Some(at),
             source_time: observation.source_time,

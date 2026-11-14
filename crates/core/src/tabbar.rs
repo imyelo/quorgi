@@ -17,7 +17,7 @@ use jiff::Timestamp;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::TabbarConfig;
-use crate::domain::{Balance, Snapshot, Window};
+use crate::domain::{Snapshot, Window};
 use crate::freshness::Freshness;
 use crate::normalise::{self, format_countdown, format_percent, status_marker};
 use crate::redact::redact;
@@ -154,7 +154,7 @@ impl<'a> Account<'a> {
             short: short_name(entry.label),
             provider: entry.provider,
             plan: snapshot.plan.as_deref().map(redact).unwrap_or_default(),
-            balances: balances(&snapshot.balances),
+            balances: balances(snapshot),
             reset: reset(snapshot, now),
             stale,
             suffix,
@@ -351,14 +351,22 @@ fn reset(snapshot: &Snapshot, now: Timestamp) -> String {
 
 /// The balances in the units the provider stated, one per currency, joined in the
 /// order the provider gave them. A currency is a unit, so it prints with its own sign;
-/// an unknown unit keeps the number and nothing else.
-fn balances(balances: &[Balance]) -> String {
-    balances
+/// an unknown unit keeps the number and nothing else. An uncapped account with no
+/// finite balance prints that fact instead of an empty token: "no upper bound" is the
+/// answer, and a blank would read as missing data.
+fn balances(snapshot: &Snapshot) -> String {
+    let balances: Vec<String> = snapshot
+        .balances
         .iter()
         .filter(|balance| balance.value.is_finite())
         .map(|balance| normalise::format_amount(balance.value, &balance.unit))
-        .collect::<Vec<_>>()
-        .join(" · ")
+        .collect();
+
+    if balances.is_empty() && snapshot.unlimited {
+        return "unlimited".to_string();
+    }
+
+    balances.join(" · ")
 }
 
 /// A compact name for a label: the initials of a multi-word label, the word itself

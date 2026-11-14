@@ -95,6 +95,7 @@ fn seed(home: &Path, id: &str, left: f64, observed_at: Timestamp) {
             remaining_percent: Some(left),
         }],
         balances: Vec::new(),
+        unlimited: false,
         reset_cards: None,
         observed_at: Some(observed_at),
         source_time: None,

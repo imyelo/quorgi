@@ -37,10 +37,17 @@
 //!
 //! Account mode's balance is `quota / quota_per_unit`. Token mode's is
 //! `total_available / quota_per_unit`, clamped at zero — a negative remainder is an
-//! artefact of an unlimited key, not a debt — and omitted entirely when
-//! `unlimited_quota` is true: "unlimited" is not a number, and no quotient of it would
-//! mean anything. A token that reports itself unlimited therefore answers in one GET,
-//! because there is no number to convert.
+//! artefact of an unlimited key, not a debt — and omitted entirely when the account
+//! says it is uncapped: "unlimited" is not a number, and no quotient of it would mean
+//! anything. A key that reports itself unlimited therefore answers in one GET, because
+//! there is no number to convert.
+//!
+//! Unlimited is a fact of its own, so it travels as one (`Observation::unlimited`)
+//! rather than as an empty balance: "the amount is unknown" and "there is no upper
+//! bound" are different answers, and a surface that shows neither is indistinguishable
+//! from a refresh that fetched nothing. Token mode reads `unlimited_quota`; account
+//! mode reads that flag and also NewAPI's `quota: -1`, the two spellings tokenmonitor's
+//! `newapiAccountQuota` accepts.
 //!
 //! NewAPI reports usage as a balance and nothing else, so `windows` is always empty.
 //! A window derived from a quota would be quorgi's arithmetic, not the provider's
@@ -80,10 +87,11 @@
 //! Inferred from public documentation and other clients rather than from a capture:
 //! whether the payload sits under `data` or at the root (both are read), which field
 //! names the currency (`currency` / `currency_code`; USD when the site sends none,
-//! which is the denomination `quota_per_unit` is defined in), and the exact error
-//! wording the classifier matches beyond the two captured bodies. Every fixture outside
-//! `recorded/` is synthetic and says so; the ticket lists what else a real site should
-//! confirm.
+//! which is the denomination `quota_per_unit` is defined in), how an uncapped account
+//! says so (`quota: -1`, `unlimited_quota: true`, or both; all are accepted), and the
+//! exact error wording the classifier matches beyond the two captured bodies. Every
+//! fixture outside `recorded/` is synthetic and says so; the ticket lists what else a
+//! real site should confirm.
 //!
 //! Numeric fields are read leniently (PRD C26): a JSON string holding a number is a
 //! number, and one unreadable value becomes unknown rather than failing the body.
@@ -223,8 +231,8 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
 /// This is the refresh unit: it issues two requests when it succeeds, one when the
-/// account record already refused or when a token reports itself unlimited. The adapter
-/// knows nothing about a previous snapshot; the caller merges.
+/// account record already refused or when the account reports itself unlimited. The
+/// adapter knows nothing about a previous snapshot; the caller merges.
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
     let base = base_url(account)?;
     let key = api_key(ctx)?;
@@ -253,9 +261,10 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         return Ok(Observation {
             plan: None,
             windows: Vec::new(),
-            // Unlimited is not a currency amount; an empty list says "not reported"
-            // rather than inventing a zero the site never claimed.
+            // No amount exists, and a zero would be one quorgi invented. The account's
+            // one fact is carried beside the balance list instead.
             balances: Vec::new(),
+            unlimited: true,
             reset_cards: None,
             source_time: None,
         });
@@ -311,6 +320,9 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
             value,
             unit: Unit::Usd { currency },
         }],
+        // A finite balance was converted above; a site never reports both an amount
+        // and "no upper bound" for the same record.
+        unlimited: false,
         reset_cards: None,
         // The body carries no observation time of its own; `observed_at` is the moment
         // quorgi read the answer.
@@ -322,7 +334,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
 enum Reading {
     /// A number of quota units, under the provider's own field name.
     Balance { value: f64, field: &'static str },
-    /// An unlimited key: no number exists to report.
+    /// An account that says it is uncapped: no number exists to report.
     Unlimited,
 }
 
@@ -330,35 +342,46 @@ enum Reading {
 ///
 /// The failure names the field that was missing, so a person can tell a shape change
 /// from a refusal. An unreadable field is unknown, never zero (PRD C26).
+///
+/// "Unlimited" is checked first, in both modes: it is not a number to read, and an
+/// account that says it is uncapped has no balance however the other fields look.
 fn reading(record: &Envelope, mode: Mode) -> Result<Reading, Failure> {
+    if record.boolean(&["unlimited_quota"]) == Some(true) {
+        return Ok(Reading::Unlimited);
+    }
+
     match mode {
-        Mode::Account => record
-            .number(&["quota"])
-            .map(|value| Reading::Balance {
-                value,
-                field: "quota",
-            })
-            .ok_or_else(|| {
-                unavailable(
-                    "the provider's account endpoint reported no quota, so there is no balance",
-                )
-            }),
-        Mode::Token => {
-            if record.boolean(&["unlimited_quota"]) == Some(true) {
+        Mode::Account => {
+            // NewAPI's second spelling of the same statement: a quota of -1 is not a
+            // debt, it is "no cap". Reading it keeps a site that omits the flag from
+            // producing a negative balance.
+            if record.number(&["quota"]) == Some(-1.0) {
                 return Ok(Reading::Unlimited);
             }
+
             record
-                .number(&["total_available"])
+                .number(&["quota"])
                 .map(|value| Reading::Balance {
                     value,
-                    field: "total_available",
+                    field: "quota",
                 })
                 .ok_or_else(|| {
                     unavailable(
-                        "the provider's token endpoint reported no total_available, so there is no balance",
+                        "the provider's account endpoint reported no quota, so there is no balance",
                     )
                 })
         }
+        Mode::Token => record
+            .number(&["total_available"])
+            .map(|value| Reading::Balance {
+                value,
+                field: "total_available",
+            })
+            .ok_or_else(|| {
+                unavailable(
+                    "the provider's token endpoint reported no total_available, so there is no balance",
+                )
+            }),
     }
 }
 

@@ -266,6 +266,7 @@ fn normalise(response: UsageResponse) -> Observation {
         plan: None,
         windows,
         balances: Vec::new(),
+        unlimited: false,
         reset_cards: None,
         source_time: None,
     }

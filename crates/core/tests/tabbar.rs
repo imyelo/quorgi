@@ -43,6 +43,7 @@ fn snapshot(account: &str, status: Status, windows: Vec<Window>) -> Snapshot {
         plan: None,
         windows,
         balances: Vec::new(),
+        unlimited: false,
         reset_cards: None,
         observed_at: Some(at("2026-11-13T00:10:00Z")),
         source_time: None,
@@ -249,6 +250,36 @@ fn the_balance_token_keeps_the_original_unit() {
     );
     assert_eq!(
         line(&[entry("Relay", &money, Some(300))], &format("{balance}")),
+        "$12.40"
+    );
+}
+
+#[test]
+fn the_balance_token_says_unlimited_when_the_provider_caps_nothing() {
+    let mut unlimited = snapshot("anyrouter", Status::Ok, Vec::new());
+    unlimited.unlimited = true;
+
+    assert_eq!(
+        line(
+            &[entry("AnyRouter", &unlimited, Some(300))],
+            &format("{balance}")
+        ),
+        "unlimited"
+    );
+
+    // A finite amount is still the number a person acts on, so the fact does not
+    // replace it.
+    unlimited.balances = vec![Balance {
+        value: 12.4,
+        unit: Unit::Usd {
+            currency: "USD".to_string(),
+        },
+    }];
+    assert_eq!(
+        line(
+            &[entry("AnyRouter", &unlimited, Some(300))],
+            &format("{balance}")
+        ),
         "$12.40"
     );
 }

@@ -89,6 +89,7 @@ fn snapshot(account: &str, left: f64) -> Snapshot {
             remaining_percent: Some(left),
         }],
         balances: Vec::new(),
+        unlimited: false,
         reset_cards: None,
         observed_at: Some(Timestamp::now()),
         source_time: None,

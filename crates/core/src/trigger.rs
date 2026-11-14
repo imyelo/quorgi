@@ -145,6 +145,7 @@ mod tests {
             plan: None,
             windows: Vec::new(),
             balances: Vec::new(),
+            unlimited: false,
             reset_cards: None,
             observed_at,
             source_time: None,

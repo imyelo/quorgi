@@ -368,6 +368,9 @@ fn normalise(usage: UsageResponse, now: Timestamp) -> Observation {
         plan: usage.plan_type,
         windows,
         balances: balances(usage.credits.as_ref()),
+        // `credits.unlimited` describes one balance the account also sends windows
+        // beside, so it is not the account-level statement this field carries.
+        unlimited: false,
         reset_cards: reset_cards(usage.rate_limit_reset_credits.as_ref()),
         source_time: usage.as_of.as_deref().and_then(parse_timestamp),
     }

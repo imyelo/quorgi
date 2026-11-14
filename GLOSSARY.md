@@ -44,6 +44,10 @@ _Avoid_: burst, promo, one-off quota
 Money or credits an account holds in advance, stated as an amount plus the unit it is measured in. A currency is one such unit, never a separate field.
 _Avoid_: funds, credit, quota
 
+**Unlimited**:
+The provider saying an account's spending has no upper bound. It is a fact about the account, not a balance: it carries no number, and an account either is unlimited or is not.
+_Avoid_: infinite, no limit, unmetered
+
 **Plan**:
 The provider's own name for the subscription tier an account is on. Display only; nothing branches on it.
 _Avoid_: tier, subscription, quota level

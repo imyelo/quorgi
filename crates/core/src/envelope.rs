@@ -1,6 +1,6 @@
 //! What a surface reads: the versioned JSON envelope and the human text shape.
 //!
-//! The envelope has exactly two keys and each account object exactly twelve, in a
+//! The envelope has exactly two keys and each account object exactly thirteen, in a
 //! fixed order. A value quorgi does not have is `null`; the key is never dropped,
 //! so a parser never has to guess whether a field is missing or empty.
 //!
@@ -30,9 +30,11 @@ use crate::redact::redact;
 ///
 /// 2: `balances` became an array (`[Balance]`, C31). The version moves with that
 /// shape change even though the key set did not (C32).
-pub const SCHEMA_VERSION: u32 = 2;
+/// 3: every account object carries `unlimited`, the provider saying spending is
+/// uncapped. The key set grew, so the version moves with it (C32).
+pub const SCHEMA_VERSION: u32 = 3;
 
-/// `{"schema_version":2,"accounts":[...]}`, with age measured against `now` and no
+/// `{"schema_version":3,"accounts":[...]}`, with age measured against `now` and no
 /// TTL known, so nothing is reported as stale.
 pub fn render_json_at<S: Borrow<Snapshot>>(snapshots: &[S], now: Timestamp) -> String {
     render_json_at_with(snapshots, now, |_| None)
@@ -99,8 +101,13 @@ pub fn render_text_at_with<S: Borrow<Snapshot>>(
 
         // An account with nothing to show still gets one line: a status marker is
         // the only thing left to say, and silence would hide the failure entirely.
+        // An uncapped account is the exception: "unlimited" is a fact, not missing
+        // data, so it is printed where a window would have been.
         if snapshot.windows.is_empty() {
             out.push_str(&name);
+            if snapshot.unlimited {
+                out.push_str("  unlimited");
+            }
             for marker in &markers {
                 push_marker(&mut out, marker);
             }
@@ -177,6 +184,7 @@ struct AccountWire<'a> {
     provider: &'a ProviderId,
     status: Status,
     plan: Option<String>,
+    unlimited: bool,
     windows: Vec<WindowWire<'a>>,
     balances: Vec<&'a Balance>,
     reset_cards: Option<ResetCardsWire>,
@@ -234,6 +242,7 @@ impl<'a> AccountWire<'a> {
             provider: &snapshot.provider,
             status: snapshot.status,
             plan: snapshot.plan.as_deref().map(redact),
+            unlimited: snapshot.unlimited,
             windows: snapshot.windows.iter().map(WindowWire::new).collect(),
             balances: snapshot.balances.iter().collect(),
             reset_cards: snapshot.reset_cards.as_ref().map(ResetCardsWire::new),
