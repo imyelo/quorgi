@@ -43,8 +43,9 @@ use quorgi_core::domain::{
     Snapshot, Status, Unit,
 };
 use quorgi_core::store::SnapshotStore;
+use quorgi_providers::FetchContext;
 use quorgi_providers::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
-use quorgi_providers::newapi::{self, FetchContext};
+use quorgi_providers::newapi;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const API_KEY: &str = "synthetic-newapi-key";
@@ -931,7 +932,7 @@ fn a_balance_that_would_not_serialise_is_refused() {
 // The adapter's own defaults, observed through the registry-facing helper.
 #[test]
 fn the_registered_limits_are_the_adapter_defaults() {
-    let defaults = newapi::limits(None);
+    let defaults = quorgi_providers::limits(newapi::ID, None).expect("registered");
 
     assert_eq!(defaults.min_interval_secs, 600);
     assert_eq!(defaults.ttl_secs, 1_800);

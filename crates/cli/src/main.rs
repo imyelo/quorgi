@@ -222,21 +222,8 @@ fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
 
     // One read per account, and nothing else: a snapshot that is not there stays
     // absent, so the renderer can skip the account instead of inventing a value.
-    let snapshots: Vec<Option<Snapshot>> = accounts
-        .iter()
-        .map(|account| environment.store.load(&account.id))
-        .collect();
-
-    let entries: Vec<tabbar::Entry<'_>> = accounts
-        .iter()
-        .zip(&snapshots)
-        .map(|(account, snapshot)| tabbar::Entry {
-            label: &account.label,
-            provider: account.provider.as_str(),
-            snapshot: snapshot.as_ref(),
-            ttl_secs: policy(config, account).map(|policy| policy.ttl_secs),
-        })
-        .collect();
+    let snapshots = snapshots_for(&environment.store, &accounts);
+    let entries = entries(config, &accounts, &snapshots);
 
     // One clock reading for the line and for the refresh decision, so the mark and
     // the spawn cannot disagree about whether the data is stale.
@@ -286,6 +273,32 @@ fn tabbar_accounts(config: &Config) -> Vec<&Account> {
             .filter(|account| account.enabled)
             .collect(),
     }
+}
+
+/// One stored snapshot per account, in the accounts' order, absent included.
+fn snapshots_for(store: &SnapshotStore, accounts: &[&Account]) -> Vec<Option<Snapshot>> {
+    accounts
+        .iter()
+        .map(|account| store.load(&account.id))
+        .collect()
+}
+
+/// The tab-bar entries for one account list, with the TTL each account is judged by.
+fn entries<'a>(
+    config: &Config,
+    accounts: &[&'a Account],
+    snapshots: &'a [Option<Snapshot>],
+) -> Vec<tabbar::Entry<'a>> {
+    accounts
+        .iter()
+        .zip(snapshots)
+        .map(|(account, snapshot)| tabbar::Entry {
+            label: &account.label,
+            provider: account.provider.as_str(),
+            snapshot: snapshot.as_ref(),
+            ttl_secs: policy(config, account).map(|policy| policy.ttl_secs),
+        })
+        .collect()
 }
 
 /// Installs the tab bar command into Herdr's `config.toml`.
@@ -490,20 +503,8 @@ fn preview() -> Preview {
 
     let store = SnapshotStore::new(paths.snapshots_dir());
     let accounts = tabbar_accounts(&config);
-    let snapshots: Vec<Option<Snapshot>> = accounts
-        .iter()
-        .map(|account| store.load(&account.id))
-        .collect();
-    let entries: Vec<tabbar::Entry<'_>> = accounts
-        .iter()
-        .zip(&snapshots)
-        .map(|(account, snapshot)| tabbar::Entry {
-            label: &account.label,
-            provider: account.provider.as_str(),
-            snapshot: snapshot.as_ref(),
-            ttl_secs: policy(&config, account).map(|policy| policy.ttl_secs),
-        })
-        .collect();
+    let snapshots = snapshots_for(&store, &accounts);
+    let entries = entries(&config, &accounts, &snapshots);
 
     Preview {
         line: tabbar::render(&entries, &config.tabbar, Timestamp::now()),

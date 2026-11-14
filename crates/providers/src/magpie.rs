@@ -85,8 +85,6 @@ use jiff::Timestamp;
 use serde::Deserialize;
 use toml_edit::Item;
 
-use quorgi_core::config::ProviderConfig;
-use quorgi_core::coordinator::RefreshPolicy;
 use quorgi_core::domain::{
     Account, Balance, Failure, Observation, Status, Unit, Window, WindowKind,
 };
@@ -95,10 +93,10 @@ use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
 use crate::common::{
-    classify_status, failure_with_snippet, lenient_number, lenient_text, parse_timestamp, truncate,
-    unknown_unit,
+    MAX_ERROR_CHARS, base_url_or, classify_status, failure_with_snippet, lenient_number,
+    lenient_text, number_text, parse_timestamp, truncate, unavailable, unknown_unit,
 };
-use crate::http::{HttpError, HttpRequest};
+use crate::http::{HttpError, HttpRequest, USER_AGENT};
 
 /// The id the registry, config and the CLI agree on.
 pub const ID: &str = "magpie";
@@ -128,9 +126,6 @@ pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 120;
 /// implicit query does not re-read data magpie itself has not refreshed.
 pub const DEFAULT_TTL_SECS: u64 = 300;
 
-const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
-const MAX_ERROR_CHARS: usize = 200;
-
 /// The separator magpie joins several currencies with: `¥99.99 · $9.99`.
 const BALANCE_SEPARATOR: char = '·';
 
@@ -140,7 +135,7 @@ const BALANCE_SEPARATOR: char = '·';
 /// One call is one refresh and one request, whatever the selection turns out to be. The
 /// adapter knows nothing about a previous snapshot; the caller merges.
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
-    let url = quotas_url(&base_url(account));
+    let url = quotas_url(&base_url_or(account, DEFAULT_BASE_URL));
     let redactor = Redactor::new();
 
     let response = match ctx.http.execute(&quotas_get(&url)) {
@@ -170,12 +165,6 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     Ok(normalise(upstream))
 }
 
-/// The coordination limits for a magpie account: adapter defaults, minus any
-/// `[providers.magpie]` override.
-pub fn limits(overrides: Option<&ProviderConfig>) -> RefreshPolicy {
-    crate::policy(DEFAULT_MIN_INTERVAL_SECS, DEFAULT_TTL_SECS, overrides)
-}
-
 /// The one GET a refresh makes: JSON, and quorgi's own user agent.
 ///
 /// No `Authorization` header travels with it: the loopback service does not check one,
@@ -184,19 +173,6 @@ fn quotas_get(url: &str) -> HttpRequest {
     HttpRequest::get(url)
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT)
-}
-
-/// The base URL an account asks for, or the local service.
-fn base_url(account: &Account) -> String {
-    account
-        .options
-        .get("base_url")
-        .and_then(Item::as_str)
-        .map(str::trim)
-        .filter(|base| !base.is_empty())
-        .unwrap_or(DEFAULT_BASE_URL)
-        .trim_end_matches('/')
-        .to_string()
 }
 
 /// The quota endpoint for one base URL. A base that already names the endpoint is used
@@ -453,20 +429,20 @@ fn balance_component(text: &str) -> Option<Balance> {
     let mut characters = text.chars();
     if let Some(symbol) = characters.next().and_then(currency_symbol) {
         return Some(Balance {
-            value: number(characters.as_str())?,
+            value: number_text(characters.as_str())?,
             unit: currency(symbol),
         });
     }
 
     if let Some((code, rest)) = split_currency_code(text) {
         return Some(Balance {
-            value: number(rest)?,
+            value: number_text(rest)?,
             unit: currency(code),
         });
     }
 
     Some(Balance {
-        value: number(text)?,
+        value: number_text(text)?,
         unit: Unit::Unknown,
     })
 }
@@ -513,13 +489,6 @@ fn currency(code: &str) -> Unit {
     Unit::Usd {
         currency: code.to_ascii_uppercase(),
     }
-}
-
-/// A finite number, or nothing. Rust's parser accepts `inf` and `NaN`; a balance is
-/// neither, so both are dropped with the unparseable text.
-fn number(text: &str) -> Option<f64> {
-    let value = text.trim().parse::<f64>().ok()?;
-    value.is_finite().then_some(value)
 }
 
 /// An RFC 3339 instant, converted to UTC by its own offset. An unreadable value is
@@ -573,51 +542,14 @@ fn describe_http_error(error: &HttpError, url: &str, redactor: &Redactor) -> Fai
     unavailable(truncate(&message, MAX_ERROR_CHARS))
 }
 
-fn unavailable(message: impl Into<String>) -> Failure {
-    Failure {
-        status: Status::Unavailable,
-        message: message.into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_MIN_INTERVAL_SECS, DEFAULT_TTL_SECS, quotas_url};
-    use quorgi_core::config::ProviderConfig;
-
-    #[test]
-    fn the_adapter_defaults_apply_when_nothing_is_configured() {
-        let defaults = super::limits(None);
-
-        assert_eq!(defaults.min_interval_secs, DEFAULT_MIN_INTERVAL_SECS);
-        assert_eq!(defaults.ttl_secs, DEFAULT_TTL_SECS);
-        assert!(
-            defaults.ttl_secs >= defaults.min_interval_secs,
-            "data would be stale before it may be refreshed"
-        );
-    }
-
-    #[test]
-    fn either_limit_can_be_overridden_on_its_own() {
-        let only_ttl = ProviderConfig {
-            min_interval_secs: None,
-            ttl_secs: Some(900),
-        };
-        let both = ProviderConfig {
-            min_interval_secs: Some(30),
-            ttl_secs: Some(120),
-        };
-
-        assert_eq!(super::limits(Some(&only_ttl)).min_interval_secs, 120);
-        assert_eq!(super::limits(Some(&only_ttl)).ttl_secs, 900);
-        assert_eq!(super::limits(Some(&both)).min_interval_secs, 30);
-        assert_eq!(super::limits(Some(&both)).ttl_secs, 120);
-    }
+    use super::{DEFAULT_BASE_URL, quotas_url};
 
     #[test]
     fn the_loopback_endpoint_is_the_default() {
         assert_eq!(
-            quotas_url(super::DEFAULT_BASE_URL),
+            quotas_url(DEFAULT_BASE_URL),
             "http://127.0.0.1:3425/v1/magpie/quotas"
         );
     }

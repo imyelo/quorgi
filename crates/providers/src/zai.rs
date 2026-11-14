@@ -50,24 +50,18 @@ use std::collections::HashSet;
 
 use jiff::Timestamp;
 use serde::Deserialize;
-use toml_edit::Item;
 
-use quorgi_core::config::ProviderConfig;
-use quorgi_core::coordinator::RefreshPolicy;
 use quorgi_core::domain::{Account, Failure, Observation, Status, Window, WindowKind};
 use quorgi_core::normalise::{dedupe_id, percentages, slug, window_id, window_name};
 use quorgi_core::redact::Redactor;
 
+use crate::FetchContext;
 use crate::common::{
-    classify_status, describe_http_error, failure_with_snippet, lenient_bool, lenient_integer,
-    lenient_number, lenient_seconds, lenient_text, timestamp_from_milliseconds,
-    timestamp_from_seconds, unknown_unit,
+    MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, failure_with_snippet,
+    lenient_bool, lenient_integer, lenient_number, lenient_seconds, lenient_text, refusal_message,
+    status_location, timestamp_from_milliseconds, timestamp_from_seconds, unknown_unit,
 };
-use crate::http::HttpRequest;
-
-/// The refresh context lives in [`crate`]; this re-export keeps `zai::FetchContext`
-/// working for callers that name it.
-pub use crate::FetchContext;
+use crate::http::{HttpRequest, USER_AGENT};
 
 /// The id the registry, config and the CLI agree on.
 pub const ID: &str = "zai";
@@ -97,9 +91,6 @@ pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 60;
 /// re-fetching data that has not moved.
 pub const DEFAULT_TTL_SECS: u64 = 300;
 
-const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
-const MAX_ERROR_CHARS: usize = 200;
-
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
 /// One call is one refresh and one request. The adapter knows nothing about a
@@ -121,7 +112,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     };
 
     let redactor = Redactor::new().with_secret(key.to_owned());
-    let url = quota_url(&base_url(account));
+    let url = quota_url(&base_url_or(account, DEFAULT_BASE_URL));
 
     let response = match ctx.http.execute(&signed_get(&url, key)) {
         Ok(response) => response,
@@ -161,12 +152,6 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     Ok(normalise(&body, ctx.now))
 }
 
-/// The coordination limits for a Z.ai account: adapter defaults, minus any
-/// `[providers.zai]` override.
-pub fn limits(overrides: Option<&ProviderConfig>) -> RefreshPolicy {
-    crate::policy(DEFAULT_MIN_INTERVAL_SECS, DEFAULT_TTL_SECS, overrides)
-}
-
 /// The one GET a refresh makes: the bare key, an explicit JSON accept, and quorgi's
 /// own user agent.
 fn signed_get(url: &str, key: &str) -> HttpRequest {
@@ -174,19 +159,6 @@ fn signed_get(url: &str, key: &str) -> HttpRequest {
         .header("Authorization", key)
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT)
-}
-
-/// The base URL an account asks for, or the international host.
-fn base_url(account: &Account) -> String {
-    account
-        .options
-        .get("base_url")
-        .and_then(Item::as_str)
-        .map(str::trim)
-        .filter(|base| !base.is_empty())
-        .unwrap_or(DEFAULT_BASE_URL)
-        .trim_end_matches('/')
-        .to_string()
 }
 
 /// The quota endpoint for one base URL. A base that already names the endpoint is
@@ -344,14 +316,12 @@ impl LimitPayload {
 
 fn normalise(body: &QuotaResponse, now: Timestamp) -> Observation {
     let mut used_ids = HashSet::new();
-    let mut windows: Vec<Window> = body
+    let windows: Vec<Window> = body
         .limit_entries()
         .iter()
         .filter_map(|entry| serde_json::from_value::<LimitPayload>(entry.clone()).ok())
         .map(|payload| build_window(&payload, now, &mut used_ids))
         .collect();
-
-    mark_primary(&mut windows);
 
     Observation {
         plan: body.plan(),
@@ -395,6 +365,7 @@ fn build_window(payload: &LimitPayload, now: Timestamp, used_ids: &mut HashSet<S
     Window {
         id,
         name,
+        // Z.ai marks no window: the coordinator's fallback picks the shortest (C30).
         primary: false,
         kind: WindowKind::Recurring,
         duration_secs: payload.window_seconds,
@@ -410,21 +381,6 @@ fn build_window(payload: &LimitPayload, now: Timestamp, used_ids: &mut HashSet<S
         remaining: None,
         used_percent,
         remaining_percent,
-    }
-}
-
-/// Designates the account's representative window: the shortest one, since Z.ai's
-/// 5-hour window is the number a person watches (PRD, `Window::primary`). When no
-/// window states a duration, the first one is primary; an empty list stays empty.
-fn mark_primary(windows: &mut [Window]) {
-    let chosen = windows
-        .iter()
-        .enumerate()
-        .min_by_key(|(index, window)| (window.duration_secs.unwrap_or(u64::MAX), *index))
-        .map(|(index, _)| index);
-
-    if let Some(index) = chosen {
-        windows[index].primary = true;
     }
 }
 
@@ -463,15 +419,8 @@ fn envelope_failure(
         },
     };
 
-    let location = match code.filter(|code| *code != i64::from(http_status)) {
-        Some(code) => format!("HTTP {http_status}, body code {code}"),
-        None => format!("HTTP {http_status}"),
-    };
-    let message = match status {
-        Status::Unauthenticated => format!("provider rejected the API key ({location})"),
-        Status::RateLimited => format!("provider rate limited the request ({location})"),
-        _ => format!("provider returned {location}"),
-    };
+    let location = status_location(http_status, code);
+    let message = refusal_message(status, "the API key", &location);
 
     Some(failure_with_snippet(
         status,
@@ -488,12 +437,7 @@ fn envelope_failure(
 fn raw_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
     let text = String::from_utf8_lossy(body);
     let kind = classify_status(status, false);
-
-    let message = match kind {
-        Status::Unauthenticated => format!("provider rejected the API key (HTTP {status})"),
-        Status::RateLimited => format!("provider rate limited the request (HTTP {status})"),
-        _ => format!("provider returned HTTP {status}"),
-    };
+    let message = refusal_message(kind, "the API key", &status_location(status, None));
 
     failure_with_snippet(
         kind,
@@ -507,37 +451,7 @@ fn raw_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{DOMESTIC_BASE_URL, limits, quota_url};
-    use quorgi_core::config::ProviderConfig;
-
-    #[test]
-    fn the_adapter_defaults_apply_when_nothing_is_configured() {
-        let defaults = limits(None);
-
-        assert_eq!(defaults.min_interval_secs, 60);
-        assert_eq!(defaults.ttl_secs, 300);
-        assert!(
-            defaults.ttl_secs >= defaults.min_interval_secs,
-            "data would be stale before it may be refreshed"
-        );
-    }
-
-    #[test]
-    fn either_limit_can_be_overridden_on_its_own() {
-        let only_ttl = ProviderConfig {
-            min_interval_secs: None,
-            ttl_secs: Some(900),
-        };
-        let both = ProviderConfig {
-            min_interval_secs: Some(30),
-            ttl_secs: Some(120),
-        };
-
-        assert_eq!(limits(Some(&only_ttl)).min_interval_secs, 60);
-        assert_eq!(limits(Some(&only_ttl)).ttl_secs, 900);
-        assert_eq!(limits(Some(&both)).min_interval_secs, 30);
-        assert_eq!(limits(Some(&both)).ttl_secs, 120);
-    }
+    use super::{DOMESTIC_BASE_URL, quota_url};
 
     #[test]
     fn both_hosts_carry_the_quota_path() {

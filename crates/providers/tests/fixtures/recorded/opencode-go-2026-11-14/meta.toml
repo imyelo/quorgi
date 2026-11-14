@@ -1,0 +1,10 @@
+synthetic = false
+recorded = true
+recorded_on = "2026-11-14"
+source = "one live GET https://opencode.ai/zen/go/v1/usage on 2026-11-14, answered 200"
+http_status = 200
+request_headers = ["Authorization: Bearer <the access token from the opencode credential row in ~/.local/share/opencode/opencode.db>", "User-Agent: quorgi/<version>"]
+windows_at_capture = 3
+redaction = "none required: the body carries three window names, the status string ok, integer percentages and RFC 3339 timestamps, and no email, account id, UUID or token. Every value is as the service sent it; only whitespace was normalised to two-space JSON"
+note = "A real capture, not a design example. The credential is the access token inside the opencode credential row, sent as a Bearer token; the same request with x-opencode-session answered 401. The body is usage.{rolling,weekly,monthly}, each {status,percent,resetsAt}; percent is the used percentage, so remaining is 100 minus it. Nothing is marked primary and the payload states no duration. Read ticket 13 before re-recording"
+referenced_by = ["OGO-23", "OGO-24", "OGO-25"]

@@ -1,9 +1,9 @@
-# Synthetic fixture: the response shape is inferred from public documentation, not
-# captured from the live service. The provider answers HTTP 200 and puts its own
-# error code in the envelope, which is the case an adapter only reading the HTTP
-# status would misreport as success.
+# Synthetic fixture: the envelope is the measured one (flat `base_resp`), but code
+# 1004 is from MiniMax's published error list, not from the capture. The provider
+# answers HTTP 200 and puts its own error code in the body, which is the case an
+# adapter only reading the HTTP status would misreport as success.
 synthetic = true
-shape = "shapes inferred from public documentation, not a live capture"
+shape = "synthetic scenario on the measured 2026-11-14 shape; not a live capture"
 note = "HTTP 200 carrying provider error code 1004 (key rejected)"
 
 [[attempt]]

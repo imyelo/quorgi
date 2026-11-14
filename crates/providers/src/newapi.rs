@@ -57,17 +57,16 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use toml_edit::Value as TomlValue;
 
-use quorgi_core::config::ProviderConfig;
-use quorgi_core::coordinator::RefreshPolicy;
 use quorgi_core::domain::{Account, Balance, Failure, Observation, Status, Unit};
 use quorgi_core::redact::Redactor;
 
-pub use crate::FetchContext;
+use crate::FetchContext;
 use crate::common::{
-    describe_http_error, failure_with_snippet, known_status, lenient_bool, lenient_number,
-    lenient_text, number_value,
+    MAX_ERROR_CHARS, base_url_override, describe_http_error, failure_with_snippet, known_status,
+    lenient_bool, lenient_number, lenient_text, number_value, refusal_message, status_location,
+    unavailable,
 };
-use crate::http::{HttpClient, HttpRequest};
+use crate::http::{HttpClient, HttpRequest, USER_AGENT};
 
 /// The id the registry, config and the CLI agree on.
 pub const ID: &str = "newapi";
@@ -94,8 +93,6 @@ const STATUS_PATH: &str = "/api/status";
 const USER_ID_HEADER: &str = "New-Api-User";
 /// The currency `quota_per_unit` is denominated in by NewAPI's own definition.
 const DEFAULT_CURRENCY: &str = "USD";
-const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
-const MAX_ERROR_CHARS: usize = 200;
 
 /// The wording that means the credential or the user id was not accepted.
 const UNAUTHENTICATED_MARKERS: &[&str] = &[
@@ -198,23 +195,15 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     })
 }
 
-/// The coordination limits for a NewAPI account: adapter defaults, minus any
-/// `[providers.newapi]` override.
-pub fn limits(overrides: Option<&ProviderConfig>) -> RefreshPolicy {
-    crate::policy(DEFAULT_MIN_INTERVAL_SECS, DEFAULT_TTL_SECS, overrides)
-}
-
 /// The base URL an account names. Unlike other providers there is no default: a
 /// self-hosted site has no canonical address, so a missing one is `misconfigured`.
 fn base_url(account: &Account) -> Result<String, Failure> {
-    let base = option_text(account, "base_url").unwrap_or_default();
-    let base = base.trim_end_matches('/');
-    if base.is_empty() {
+    let Some(base) = base_url_override(account) else {
         return Err(Failure::misconfigured(
             "the newapi provider needs a base_url naming its site, and this account declares none",
         ));
-    }
-    Ok(base.to_string())
+    };
+    Ok(base.trim_end_matches('/').to_string())
 }
 
 /// The key core resolved, or the failure that says the account declared none.
@@ -430,17 +419,11 @@ fn refusal(
         })
         .unwrap_or(Status::Unavailable);
 
-    let location = match body_code.filter(|code| *code != i64::from(status)) {
-        Some(code) => format!("HTTP {status}, body code {code}"),
-        None => format!("HTTP {status}"),
-    };
-    let message = match kind {
-        Status::Unauthenticated => {
-            format!("provider rejected the credential or the user id ({location})")
-        }
-        Status::RateLimited => format!("provider rate limited the request ({location})"),
-        _ => format!("provider returned {location}"),
-    };
+    let message = refusal_message(
+        kind,
+        "the credential or the user id",
+        &status_location(status, body_code),
+    );
 
     Some(failure_with_snippet(
         kind,
@@ -470,21 +453,13 @@ fn classify_text(text: &str) -> Option<Status> {
     None
 }
 
-fn unavailable(message: impl Into<String>) -> Failure {
-    Failure {
-        status: Status::Unavailable,
-        message: message.into(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{endpoint_url, limits};
-    use quorgi_core::config::ProviderConfig;
+    use super::{ID, endpoint_url};
 
     #[test]
     fn the_adapter_defaults_apply_when_nothing_is_configured() {
-        let defaults = limits(None);
+        let defaults = crate::limits(ID, None).expect("newapi is registered");
 
         assert_eq!(defaults.min_interval_secs, 600);
         assert_eq!(defaults.ttl_secs, 1_800);
@@ -492,23 +467,6 @@ mod tests {
             defaults.ttl_secs >= defaults.min_interval_secs,
             "data would be stale before it may be refreshed"
         );
-    }
-
-    #[test]
-    fn either_limit_can_be_overridden_on_its_own() {
-        let only_ttl = ProviderConfig {
-            min_interval_secs: None,
-            ttl_secs: Some(900),
-        };
-        let both = ProviderConfig {
-            min_interval_secs: Some(30),
-            ttl_secs: Some(120),
-        };
-
-        assert_eq!(limits(Some(&only_ttl)).min_interval_secs, 600);
-        assert_eq!(limits(Some(&only_ttl)).ttl_secs, 900);
-        assert_eq!(limits(Some(&both)).min_interval_secs, 30);
-        assert_eq!(limits(Some(&both)).ttl_secs, 120);
     }
 
     #[test]

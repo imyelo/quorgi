@@ -15,7 +15,8 @@ use std::path::Path;
 use jiff::Timestamp;
 use quorgi_core::credential;
 use quorgi_core::domain::{Account, Amount, Failure, Observation, Snapshot, Status, Unit};
-use quorgi_providers::codex::{self, FetchContext};
+use quorgi_providers::FetchContext;
+use quorgi_providers::codex;
 use quorgi_providers::http::{HttpClient, HttpError, HttpResponse};
 use tempfile::TempDir;
 

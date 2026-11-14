@@ -1,8 +1,8 @@
-# Synthetic fixture: the response shape is inferred from public documentation, not
-# captured from the live service.
+# Synthetic fixture: the shape is the one the 2026-11-14 live capture measured, but
+# the values are made up.
 synthetic = true
-shape = "shapes inferred from public documentation, not a live capture"
-note = "the international host fails, so the domestic host answers instead"
+shape = "synthetic scenario on the measured 2026-11-14 shape; not a live capture"
+note = "the international host fails, so the domestic host answers instead; its percentages differ from the international body so a test can tell which one answered"
 
 [[attempt]]
 status = 503

@@ -896,7 +896,7 @@ fn a_window_without_a_name_or_a_count_stays_honest() {
 // MAG-26
 #[test]
 fn the_registered_limits_are_the_adapter_defaults() {
-    let defaults = magpie::limits(None);
+    let defaults = quorgi_providers::limits(magpie::ID, None).expect("registered");
 
     assert_eq!(defaults.min_interval_secs, 120);
     assert_eq!(defaults.ttl_secs, 300);

@@ -14,7 +14,8 @@ use std::fs;
 use jiff::Timestamp;
 use quorgi_core::credential;
 use quorgi_core::domain::{Snapshot, Status};
-use quorgi_providers::codex::{self, FetchContext};
+use quorgi_providers::FetchContext;
+use quorgi_providers::codex;
 
 use support::Scenario;
 

@@ -35,10 +35,7 @@ use std::collections::HashSet;
 
 use jiff::Timestamp;
 use serde::Deserialize;
-use toml_edit::Item;
 
-use quorgi_core::config::ProviderConfig;
-use quorgi_core::coordinator::RefreshPolicy;
 use quorgi_core::domain::{
     Account, Balance, Failure, Observation, ResetCard, ResetCards, Status, Unit, Window,
 };
@@ -47,15 +44,13 @@ use quorgi_core::normalise::{
 };
 use quorgi_core::redact::Redactor;
 
+use crate::FetchContext;
 use crate::common::{
-    classify_status, describe_http_error, failure_with_snippet, lenient_count, lenient_integer,
-    lenient_number, lenient_seconds, parse_timestamp, timestamp_from_seconds, unknown_unit,
+    MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, failure_with_snippet,
+    lenient_count, lenient_integer, lenient_number, lenient_seconds, parse_timestamp,
+    refusal_message, status_location, timestamp_from_seconds, unknown_unit,
 };
-use crate::http::{HttpClient, HttpRequest};
-
-/// The refresh context lives in [`crate`] now that every adapter shares it; this
-/// re-export keeps `codex::FetchContext` working for callers that still name it.
-pub use crate::FetchContext;
+use crate::http::{HttpClient, HttpRequest, USER_AGENT};
 
 /// The id the registry, config and the CLI agree on.
 pub const ID: &str = "codex";
@@ -67,9 +62,6 @@ pub const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
 pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 60;
 /// Observed data older than five minutes is reported as stale.
 pub const DEFAULT_TTL_SECS: u64 = 300;
-
-const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
-const MAX_ERROR_CHARS: usize = 200;
 
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
@@ -88,7 +80,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
 
     let redactor = Redactor::new().with_secret(token.to_owned());
 
-    let base = base_url(account);
+    let base = base_url_or(account, DEFAULT_BASE_URL);
     let response = match ctx.http.execute(&signed_get(
         &usage_url(&base),
         token,
@@ -135,12 +127,6 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     Ok(observation)
 }
 
-/// The coordination limits for a Codex account: adapter defaults, minus any
-/// `[providers.codex]` override.
-pub fn limits(overrides: Option<&ProviderConfig>) -> RefreshPolicy {
-    crate::policy(DEFAULT_MIN_INTERVAL_SECS, DEFAULT_TTL_SECS, overrides)
-}
-
 /// A GET carrying the credential core resolved, for either endpoint.
 fn signed_get(url: &str, token: &str, account_id: Option<&str>) -> HttpRequest {
     let mut request = HttpRequest::get(url)
@@ -178,19 +164,6 @@ fn detail_cards(
             .filter_map(ResetCardPayload::into_card)
             .collect(),
     )
-}
-
-/// The base URL an account asks for, or Codex's own host.
-fn base_url(account: &Account) -> String {
-    account
-        .options
-        .get("base_url")
-        .and_then(Item::as_str)
-        .map(str::trim)
-        .filter(|base| !base.is_empty())
-        .unwrap_or(DEFAULT_BASE_URL)
-        .trim_end_matches('/')
-        .to_string()
 }
 
 /// The usage path for one base URL: official hosts keep `backend-api`, relays use
@@ -475,11 +448,7 @@ fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
         classify_status(status, false)
     };
 
-    let message = match kind {
-        Status::Unauthenticated => format!("provider rejected the access token (HTTP {status})"),
-        Status::RateLimited => format!("provider rate limited the request (HTTP {status})"),
-        _ => format!("provider returned HTTP {status}"),
-    };
+    let message = refusal_message(kind, "the access token", &status_location(status, None));
 
     failure_with_snippet(
         kind,
@@ -493,32 +462,15 @@ fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{limits, reset_cards_url, usage_url};
-    use quorgi_core::config::ProviderConfig;
+    use super::{ID, reset_cards_url, usage_url};
+    use crate::limits;
 
     #[test]
     fn the_adapter_defaults_apply_when_nothing_is_configured() {
-        let defaults = limits(None);
+        let defaults = limits(ID, None).expect("codex is registered");
 
         assert_eq!(defaults.min_interval_secs, 60);
         assert_eq!(defaults.ttl_secs, 300);
-    }
-
-    #[test]
-    fn either_limit_can_be_overridden_on_its_own() {
-        let only_ttl = ProviderConfig {
-            min_interval_secs: None,
-            ttl_secs: Some(900),
-        };
-        let both = ProviderConfig {
-            min_interval_secs: Some(30),
-            ttl_secs: Some(120),
-        };
-
-        assert_eq!(limits(Some(&only_ttl)).min_interval_secs, 60);
-        assert_eq!(limits(Some(&only_ttl)).ttl_secs, 900);
-        assert_eq!(limits(Some(&both)).min_interval_secs, 30);
-        assert_eq!(limits(Some(&both)).ttl_secs, 120);
     }
 
     #[test]

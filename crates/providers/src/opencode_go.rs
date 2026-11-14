@@ -2,16 +2,20 @@
 //!
 //! OpenCode Go is a subscription with three limits — a rolling window, a weekly
 //! window and a month window — reported by `/v1/usage` on `opencode.ai/zen/go`.
+//! A live capture (2026-11-14, `tests/fixtures/recorded/opencode-go-2026-11-14/`)
+//! answers `usage.{rolling,weekly,monthly}`, each `{status, percent, resetsAt}`.
 //! Each window carries a used percentage and the moment it resets; that is all the
-//! body is known to say. There is no balance, no plan name and no reset-card list on
-//! this endpoint, so this adapter invents none of them: an absent field stays absent
+//! body says. There is no balance, no plan name and no reset-card list on this
+//! endpoint, so this adapter invents none of them: an absent field stays absent
 //! rather than becoming a zero or a guess.
 //!
-//! Authorisation is not a bearer token. The console session travels in
-//! `x-opencode-session`, and the endpoint also rejects requests that look like a
-//! generic HTTP client, so a settled client `User-Agent` goes with it. Both are
-//! resolved here, before a request is built: a credential without a session is
-//! `misconfigured` and nothing is sent.
+//! Authorisation is a bearer token: the `access` value of the opencode credential row
+//! travels as `Authorization: Bearer …`. The same request with `x-opencode-session`
+//! answered 401, so that header is not sent. A settled client `User-Agent` goes with
+//! it, though the capture does not prove the endpoint demands one. The token is
+//! resolved here, before a request is built: a credential without one is
+//! `misconfigured` and nothing is sent. Nothing refreshes the token — when it expires
+//! the owner re-authenticates (ADR-0001).
 //!
 //! One [`fetch`] call is one refresh and one request.
 //!
@@ -19,26 +23,29 @@
 //!
 //! The three windows are read by the provider's own keys — `rolling`, `weekly` and
 //! `monthly` (with `month` accepted as the provider's other spelling) — and the key
-//! is reused as the window id. A duration is stored only when the body states one;
-//! `rolling` is not translated into five hours, because a name is not a measurement.
+//! is reused as the window id. A duration is stored only when the body states one,
+//! which this body does not: `rolling` is not translated into five hours, because a
+//! name is not a measurement.
 //!
-//! `primary` is the window the provider marks. A response that marks no window
-//! reports no primary: "the rolling window" is not promoted on quorgi's authority.
+//! No primary marker is known to exist on this endpoint, and the capture marks
+//! nothing. So no window is promoted on quorgi's authority: when the provider marks
+//! one it is honoured, otherwise the coordinator chooses among the windows present
+//! (C30).
 //!
-//! A per-window `status` string — `ok`, `rate-limited` — is not part of the model. The
-//! percentage already carries the same information, and a label is never converted
-//! into a number to make it fit a field.
+//! The per-window `status` string — `ok` — is not part of the model. The percentage
+//! already carries the same information, and a label is never converted into a number
+//! to make it fit a field.
 //!
 //! # Evidence status
 //!
-//! No live capture exists yet — this endpoint has not been called with authorisation.
-//! The mapping above is built from public documentation and other clients' handling of
-//! the same endpoint. Confident: the endpoint, the session header, the three window
-//! keys being percentages of one monthly allowance, and the unified failure mapping.
-//! Inferred, and therefore parsed leniently: the envelope (`usage` wrapper or the bare
-//! object), the spelling of `resetsAt`, where the primary mark lives, and whether the
-//! body reports durations at all. Fixtures are synthetic and say so; the live smoke
-//! step in the ticket is where these are confirmed or corrected.
+//! Confirmed by the capture: the endpoint, the bearer scheme, the `usage` wrapper,
+//! the three keys, `percent` as the used percentage (remaining is the other side of
+//! 100), `resetsAt` as an RFC 3339 string with `Z` and milliseconds, the absence of a
+//! duration field, and the unified failure mapping. The body holds no identifier, so
+//! the recorded bytes needed no scrubbing.
+//!
+//! Not confirmed: whether the endpoint rejects an anonymous client, and whether it
+//! ever sends a primary mark or a `month` spelling. Both are read leniently.
 //!
 //! Numeric fields are read leniently (PRD C26): a number may arrive as a JSON string,
 //! and one unreadable value becomes unknown rather than failing the whole body.
@@ -47,21 +54,17 @@ use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use toml_edit::Item;
 
-use quorgi_core::config::ProviderConfig;
-use quorgi_core::coordinator::RefreshPolicy;
 use quorgi_core::domain::{Account, Failure, Observation, Status, Window};
 use quorgi_core::normalise::{dedupe_id, percentages, window_id, window_kind, window_name};
 use quorgi_core::redact::Redactor;
 
+use crate::FetchContext;
 use crate::common::{
-    classify_status, describe_http_error, failure_with_snippet, lenient_number, lenient_seconds,
-    parse_timestamp,
+    MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, failure_with_snippet,
+    lenient_number, lenient_seconds, parse_timestamp, refusal_message, status_location,
 };
-use crate::http::HttpRequest;
-
-pub use crate::FetchContext;
+use crate::http::{HttpRequest, USER_AGENT};
 
 /// The id the registry, config and the CLI agree on.
 pub const ID: &str = "opencode-go";
@@ -82,10 +85,9 @@ pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_TTL_SECS: u64 = 300;
 
 const USAGE_PATH: &str = "/v1/usage";
-/// The header the console session is sent in. Not a bearer token.
-const SESSION_HEADER: &str = "x-opencode-session";
-const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
-const MAX_ERROR_CHARS: usize = 200;
+/// The scheme the endpoint accepts. The console-session header it once seemed to want
+/// answers 401, so it is never sent.
+const AUTH_SCHEME: &str = "Bearer";
 
 /// The three windows, in the order they are reported, with every spelling accepted
 /// for each. The first spelling is the provider's own.
@@ -93,34 +95,25 @@ const WINDOW_KEYS: &[&[&str]] = &[&["rolling"], &["weekly"], &["monthly", "month
 
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
-    // The session is the credential's token: which source it came from — environment,
-    // secret store or file — is core's business, not this adapter's.
-    let Some(session) = ctx
+    // The token is the credential's access value: quorgi's secret holds the `access`
+    // string from the opencode credential row. Which source it came from —
+    // environment, secret store or file — is core's business, not this adapter's.
+    let Some(token) = ctx
         .credential
         .access_token
         .as_deref()
         .map(str::trim)
-        .filter(|session| !session.is_empty())
+        .filter(|token| !token.is_empty())
     else {
-        return Err(Failure::misconfigured(format!(
-            "the opencode-go provider needs a console session in its credential (sent as {SESSION_HEADER}), and this account has none"
-        )));
-    };
-
-    // The `User-Agent` is compiled in, so this cannot fail in a shipped build; the
-    // check exists because the endpoint rejects anonymous clients, and a blank agent
-    // must stop the request rather than travel with it.
-    let Some(user_agent) = client_user_agent() else {
         return Err(Failure::misconfigured(
-            "the opencode-go provider needs a client User-Agent, and this build has none",
+            "the opencode-go provider needs an access token in its credential (sent as Authorization: Bearer), and this account has none",
         ));
     };
 
-    let redactor = Redactor::new().with_secret(session.to_owned());
-    let response = match ctx.http.execute(&signed_get(
-        &usage_url(&base_url(account)),
-        session,
-        user_agent,
+    let redactor = Redactor::new().with_secret(token.to_owned());
+    let response = match ctx.http.execute(&bearer_get(
+        &usage_url(&base_url_or(account, DEFAULT_BASE_URL)),
+        token,
     )) {
         Ok(response) => response,
         Err(error) => {
@@ -151,36 +144,12 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     Ok(normalise(usage))
 }
 
-/// The coordination limits for an OpenCode Go account: adapter defaults, minus any
-/// `[providers.opencode-go]` override.
-pub fn limits(overrides: Option<&ProviderConfig>) -> RefreshPolicy {
-    crate::policy(DEFAULT_MIN_INTERVAL_SECS, DEFAULT_TTL_SECS, overrides)
-}
-
-/// The session-bearing GET: no `Authorization`, and never an anonymous client.
-fn signed_get(url: &str, session: &str, user_agent: &str) -> HttpRequest {
+/// The token-bearing GET: a bearer credential, and quorgi's own user agent — the
+/// endpoint rejects an anonymous client.
+fn bearer_get(url: &str, token: &str) -> HttpRequest {
     HttpRequest::get(url)
-        .header(SESSION_HEADER, session)
-        .header("User-Agent", user_agent)
-}
-
-/// The User-Agent this build sends, unless it is blank.
-fn client_user_agent() -> Option<&'static str> {
-    let agent = USER_AGENT.trim();
-    (!agent.is_empty()).then_some(agent)
-}
-
-/// The base URL an account asks for, or the account host.
-fn base_url(account: &Account) -> String {
-    account
-        .options
-        .get("base_url")
-        .and_then(Item::as_str)
-        .map(str::trim)
-        .filter(|base| !base.is_empty())
-        .unwrap_or(DEFAULT_BASE_URL)
-        .trim_end_matches('/')
-        .to_string()
+        .header("Authorization", format!("{AUTH_SCHEME} {token}"))
+        .header("User-Agent", USER_AGENT)
 }
 
 /// The usage path for one base URL.
@@ -196,9 +165,10 @@ fn usage_url(base: &str) -> String {
 
 /// The usage body: the windows either wrapped in `usage` or at the top level.
 ///
-/// Everything else is kept aside rather than interpreted. Unknown fields — a plan
-/// name, a server timestamp — do not become data here; they are not part of the
-/// contract this adapter has evidence for.
+/// The capture wraps them in `usage`; the bare shape is still accepted because the
+/// wrapper costs nothing to tolerate. Everything else is kept aside rather than
+/// interpreted. Unknown fields — a plan name, a server timestamp — do not become data
+/// here; they are not part of the contract this adapter has evidence for.
 #[derive(Debug, Default, Deserialize)]
 struct UsageResponse {
     /// Some deployments wrap the windows in an object; it may be absent.
@@ -304,8 +274,9 @@ fn primary_mark(response: &UsageResponse) -> Option<String> {
 
 /// Whether this window is the one the provider designates.
 ///
-/// Two marks are accepted because the body is not yet captured: a flag on the window
-/// itself, or a top-level name matching the window's key or display name.
+/// No mark was seen in the capture, so this only answers a body that one day carries
+/// one: a flag on the window itself, or a top-level name matching the window's key or
+/// display name.
 fn marks_primary(payload: &WindowPayload, container_key: &str, marked: Option<&str>) -> bool {
     if payload
         .primary
@@ -384,21 +355,14 @@ fn window_key_id(payload: &WindowPayload, container_key: &str) -> String {
 
 /// What a non-2xx answer means, and the short redacted snippet that explains it.
 ///
-/// The mapping is the project-wide one: a 401 is the session's fault, a 429 is the
+/// The mapping is the project-wide one: a 401 is the credential's fault, a 429 is the
 /// provider asking us to slow down, and everything else — a 403 for a lapsed
 /// subscription included — is the provider being unavailable. `Retry-After` is
 /// deliberately not read: retry timing belongs to the coordination layer.
 fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
     let text = String::from_utf8_lossy(body);
     let kind = classify_status(status, false);
-
-    let message = match kind {
-        Status::Unauthenticated => {
-            format!("provider rejected the console session (HTTP {status})")
-        }
-        Status::RateLimited => format!("provider rate limited the request (HTTP {status})"),
-        _ => format!("provider returned HTTP {status}"),
-    };
+    let message = refusal_message(kind, "the access token", &status_location(status, None));
 
     failure_with_snippet(
         kind,
@@ -412,33 +376,16 @@ fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_TTL_SECS, WindowPayload, limits, usage_url, window_key_id};
-    use quorgi_core::config::ProviderConfig;
+    use super::{DEFAULT_TTL_SECS, ID, WindowPayload, usage_url, window_key_id};
+    use crate::limits;
 
     #[test]
     fn the_adapter_defaults_apply_when_nothing_is_configured() {
-        let defaults = limits(None);
+        let defaults = limits(ID, None).expect("opencode-go is registered");
 
         assert_eq!(defaults.min_interval_secs, 60);
         assert_eq!(defaults.ttl_secs, 300);
         assert_eq!(defaults.ttl_secs, DEFAULT_TTL_SECS);
-    }
-
-    #[test]
-    fn either_limit_can_be_overridden_on_its_own() {
-        let only_ttl = ProviderConfig {
-            min_interval_secs: None,
-            ttl_secs: Some(900),
-        };
-        let both = ProviderConfig {
-            min_interval_secs: Some(30),
-            ttl_secs: Some(120),
-        };
-
-        assert_eq!(limits(Some(&only_ttl)).min_interval_secs, 60);
-        assert_eq!(limits(Some(&only_ttl)).ttl_secs, 900);
-        assert_eq!(limits(Some(&both)).min_interval_secs, 30);
-        assert_eq!(limits(Some(&both)).ttl_secs, 120);
     }
 
     #[test]

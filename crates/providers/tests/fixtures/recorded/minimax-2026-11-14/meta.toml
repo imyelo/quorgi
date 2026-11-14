@@ -1,0 +1,12 @@
+# A real capture, not a design example. Recorded with the account owner's key.
+synthetic = false
+recorded = true
+recorded_on = "2026-11-14"
+source = "one live GET https://api.minimaxi.com/v1/token_plan/remains on 2026-11-14 at 11:07Z from this machine; the body is byte-for-byte what the service sent"
+request_header = "Authorization: Bearer <key>"
+http_status = 200
+models_at_capture = 2
+applicable_windows_at_capture = 2
+redaction = "none required: the body carries model names, statuses, percentages and millisecond epochs, and no key, account id, email or token"
+note = "The body is flat: base_resp plus model_remains, one object per model, no data wrapper and no plan name. general has an applicable interval (status 2, remaining 0%) and week (status 1, remaining 46%); video has both statuses at 3, meaning not applicable, so it yields no windows. The reset moments are end_time and weekly_end_time in milliseconds. All current_*_count fields are 0 and carry no meaning. Read ticket 14 before re-recording"
+referenced_by = ["MMX-01", "MMX-02"]

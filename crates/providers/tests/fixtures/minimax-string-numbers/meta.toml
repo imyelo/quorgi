@@ -1,9 +1,9 @@
-# Synthetic fixture: the response shape is inferred from public documentation, not
-# captured from the live service. Every value is a string, which is how providers
-# send numbers often enough for the PRD to require one lenient reading (C26).
+# Synthetic fixture: the shape is the one the 2026-11-14 live capture measured, but
+# the values are made up. Every value is a string, which is how providers send
+# numbers often enough for the PRD to require one lenient reading (C26).
 synthetic = true
-shape = "shapes inferred from public documentation, not a live capture"
-note = "counts, percentages and the reset moment all arrive as strings"
+shape = "synthetic scenario on the measured 2026-11-14 shape; not a live capture"
+note = "statuses, percentages and the reset moments all arrive as strings"
 
 [[attempt]]
 status = 200

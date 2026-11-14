@@ -1,7 +1,7 @@
-# Synthetic fixture: the response shape is inferred from public documentation, not
-# captured from the live service.
+# Synthetic fixture: the shape is the one the 2026-11-14 live capture measured, but
+# the values are made up. The capture itself has a row with both statuses at 3.
 synthetic = true
-shape = "shapes inferred from public documentation, not a live capture"
+shape = "synthetic scenario on the measured 2026-11-14 shape; not a live capture"
 note = "the interval window is not applicable to this plan (status 3) and must vanish"
 
 [[attempt]]

@@ -1,7 +1,7 @@
-# Synthetic fixture: the response shape is inferred from public documentation, not
-# captured from the live service.
+# Synthetic fixture: code 1013 is from MiniMax's published error list, not from the
+# capture, which carried only code 0.
 synthetic = true
-shape = "shapes inferred from public documentation, not a live capture"
+shape = "synthetic scenario on the measured 2026-11-14 shape; not a live capture"
 note = "both hosts ask the client to slow down"
 
 [[attempt]]

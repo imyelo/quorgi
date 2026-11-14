@@ -9,46 +9,53 @@
 //! sets `options.base_url` names its own host: that host is asked once and the
 //! fallback is off, because a caller who names a host is not asking for a guess.
 //!
-//! A coding plan reports two windows, the five-hour interval and the week. The
-//! provider may mark one of them primary; when it does not, the shortest window is
-//! primary, because that is the one whose exhaustion the user feels first. A window
-//! whose `status` is `3` means "this window does not apply to this plan": it is
-//! dropped — not an error, not a zero, no window at all.
+//! `base_url` is an **origin**, such as `https://api.minimaxi.com`, not the full
+//! endpoint: this adapter appends the path. A value that already carries the path
+//! doubles it and the provider answers 404, which is what the field produced before
+//! the capture made the difference plain.
 //!
-//! # What is known and what is inferred
+//! # The measured shape
 //!
-//! Confident, from the PRD and established facts: the two hosts, the path, Bearer
-//! key auth, the five-hour and weekly windows, `status == 3` meaning not applicable,
-//! the single fallback, and `base_url` overriding it.
+//! `tests/fixtures/recorded/minimax-2026-11-14/remains.json` is a real answer,
+//! recorded from the domestic host on 2026-11-14. It contradicts the shape this
+//! adapter was first written against, and the capture wins:
 //!
-//! Inferred, from public documentation rather than a live capture: the envelope
-//! (`data` wrapping the window list, `base_resp` carrying a provider status code),
-//! the per-window field names, `reset_at` in epoch seconds, and the error codes
-//! `1004` / `1013`. Both the fixtures and this parser are written against that
-//! inferred shape and stay tolerant where they can: unknown envelope keys are
-//! ignored, numeric fields are read from numbers or numeric strings (C26), and usual
-//! alternative field names are accepted as aliases.
+//! - the body is flat: `base_resp` and a `model_remains` array at the root. There is no
+//!   `data` wrapper and no plan name;
+//! - `model_remains` holds one object per model — `general`, `video` on the captured
+//!   account — and each object carries its own interval and weekly numbers. It is not
+//!   one list of windows for the whole plan;
+//! - the percentages arrive directly as `current_interval_remaining_percent` and
+//!   `current_weekly_remaining_percent`, so the used share is `100 − remaining`. The
+//!   `*_total_count` and `*_usage_count` fields were all zero on the capture and are
+//!   deliberately not read: a share derived from them would have said 0% used for a
+//!   5-hour window whose remaining share was 0%;
+//! - the reset moments are `end_time` and `weekly_end_time`, in **milliseconds** since
+//!   the epoch. Reading them as seconds would place each reset some 55,000 years away;
+//! - `status` arrives as a small integer. `3` means "this window does not apply to
+//!   this plan"; the captured `general` row used `1` and `2` for windows that do apply.
 //!
-//! # The live smoke, once the owner authorises a real call
+//! # The windows
 //!
-//! Not run yet, and nothing here should be trusted as a capture until it is. One
-//! request with a real key against `https://api.minimax.io/v1/token_plan/remains`
-//! settles, in order of how much would change:
+//! Each model produces its own windows, and two models are never merged: `general` and
+//! `video` are separate allowances, so one model running out says nothing about the
+//! other. A window is identified by its model and its span — `general-interval`,
+//! `general-weekly` — and named for a person reading a table — `general · 5h`,
+//! `general · 7d`. The five-hour and weekly lengths are the plan's; no window is marked
+//! primary here, and the coordinator promotes the shortest one (C30).
 //!
-//! - the envelope: is the window list under `data`, at the root, or under another
-//!   key, and does `base_resp.status_code` exist at all;
-//! - the window keys and their spelling — `interval` and `weekly` are the words the
-//!   PRD uses, not necessarily the ones the response uses;
-//! - the unit of `reset_at`: seconds, milliseconds, or a formatted string;
-//! - whether `status` arrives as a number and whether `3` is the only value that
-//!   means "not applicable";
-//! - whether a domestic key really is refused with 401 on the international host,
-//!   which is the whole reason the fallback exists;
-//! - whether the counts are tokens, requests, or something the provider never names.
+//! A window whose status is `3` is dropped — not an error, not a zero, no window at
+//! all. An absent status is unknown rather than not applicable, and unknown is
+//! rendered.
 //!
-//! Numeric fields are read leniently (PRD C26): a value the provider sends as a
-//! string is still a value, and one unreadable value becomes unknown instead of
-//! costing the whole body.
+//! # Provider errors
+//!
+//! A non-zero `base_resp.status_code` is the provider's own verdict and outranks
+//! whatever else the body carries. The wording names the code first, because the code
+//! is the part that can be looked up: `1004` is read as an authentication failure and
+//! `1013` as throttling, from the provider's published error list. The capture itself
+//! carried only `0`, so any other code stays `unavailable` until a capture says
+//! otherwise.
 //!
 //! The adapter only fetches and normalises. It is handed a credential core already
 //! resolved ([`quorgi_core::credential`]) and keeps no memory of an earlier
@@ -56,22 +63,20 @@
 
 use std::collections::HashSet;
 
+use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
-use toml_edit::Item;
 
-use quorgi_core::config::ProviderConfig;
-use quorgi_core::coordinator::RefreshPolicy;
-use quorgi_core::domain::{Account, Failure, Observation, Status, Window};
-use quorgi_core::normalise::{dedupe_id, percentages, slug, window_id, window_kind, window_name};
+use quorgi_core::domain::{Account, Failure, Observation, Status, Window, WindowKind};
+use quorgi_core::normalise::{dedupe_id, percentages, slug};
 use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
 use crate::common::{
-    classify_status, describe_http_error, failure_with_snippet, integer_value, lenient_integer,
-    lenient_number, lenient_seconds, parse_timestamp, redacted_snippet, timestamp_from_seconds,
-    truncate, unknown_unit,
+    base_url_override, classify_status, describe_http_error, failure_with_snippet, integer_value,
+    lenient_integer, lenient_number, lenient_text, redacted_snippet, refusal_message,
+    status_location, timestamp_from_milliseconds, truncate, unavailable,
 };
-use crate::http::HttpRequest;
+use crate::http::{HttpRequest, USER_AGENT};
 
 /// The id the registry, config and the CLI agree on.
 pub const ID: &str = "minimax";
@@ -91,7 +96,6 @@ pub const DEFAULT_TTL_SECS: u64 = 300;
 /// The path both hosts serve the token plan at.
 const REMAINS_PATH: &str = "/v1/token_plan/remains";
 
-const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
 /// The whole failure message, which must leave room for both attempts.
 const MAX_ERROR_CHARS: usize = 400;
 /// One attempt's quoted body. Short on purpose: the second attempt has to fit too.
@@ -102,6 +106,8 @@ const STATUS_NOT_APPLICABLE: i64 = 3;
 const FIVE_HOUR_SECS: u64 = 5 * 3_600;
 /// The weekly window's length.
 const WEEK_SECS: u64 = 7 * 86_400;
+/// The id stem for a model row that does not name itself, so its windows stay named.
+const DEFAULT_MODEL_ID: &str = "model";
 
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
@@ -130,33 +136,18 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     Err(combined_failure(attempts))
 }
 
-/// The coordination limits for a MiniMax account: adapter defaults, minus any
-/// `[providers.minimax]` override.
-pub fn limits(overrides: Option<&ProviderConfig>) -> RefreshPolicy {
-    crate::policy(DEFAULT_MIN_INTERVAL_SECS, DEFAULT_TTL_SECS, overrides)
-}
-
 /// The hosts to try, in order: the account's own when it named one, else international
 /// then domestic. A named host is tried alone — the fallback is for callers who let
 /// this adapter choose.
 fn base_urls(account: &Account) -> Vec<&str> {
-    match base_override(account) {
+    match base_url_override(account) {
         Some(base) => vec![base],
         None => vec![INTERNATIONAL_BASE_URL, DOMESTIC_BASE_URL],
     }
 }
 
-/// The `options.base_url` an account names, if any.
-fn base_override(account: &Account) -> Option<&str> {
-    account
-        .options
-        .get("base_url")
-        .and_then(Item::as_str)
-        .map(str::trim)
-        .filter(|base| !base.is_empty())
-}
-
-/// The token-plan URL for one base URL. A trailing slash is not doubled.
+/// The token-plan URL for one base URL. A trailing slash is not doubled, and the base
+/// is an origin: the path is always appended, never expected to be part of the base.
 fn remains_url(base: &str) -> String {
     format!("{}{REMAINS_PATH}", base.trim_end_matches('/'))
 }
@@ -197,30 +188,18 @@ fn refresh_from(
         }
     };
 
-    // A provider status code that is not zero is the provider's own verdict, and it
-    // outranks whatever else the body carries. Codes are read from public error-code
-    // documentation, not from a capture: see the module note.
     if let Some(failure) = parsed.base_resp.as_ref().and_then(|r| r.failure(redactor)) {
         return Err(failure);
     }
 
-    let RemainsResponse { data, root, .. } = parsed;
-    let plan = data.unwrap_or(root);
-    let Some(windows) = plan.windows else {
+    let Some(models) = parsed.model_remains else {
         return Err(unavailable(format!(
             "provider returned HTTP {} without a token-plan window list",
             response.status
         )));
     };
 
-    Ok(normalise(plan.plan, windows))
-}
-
-fn unavailable(message: impl Into<String>) -> Failure {
-    Failure {
-        status: Status::Unavailable,
-        message: message.into(),
-    }
+    Ok(normalise(models))
 }
 
 /// The failure of a refresh that outlived every attempt.
@@ -305,39 +284,30 @@ fn host_of(base: &str) -> &str {
         .unwrap_or("")
 }
 
-/// A moment as epoch seconds: a number, a numeric string, or an ISO 8601 string.
+/// A moment as an instant, from milliseconds since the epoch.
 ///
-/// The unit is seconds. A provider that sends milliseconds would put the reset
-/// thousands of years away, which is why the live smoke has to confirm the unit
-/// before this parser is trusted. The ISO 8601 fallback is this adapter's own: the
-/// other adapters' epoch fields are documented as numeric.
-fn lenient_epoch<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+/// The unit is measured, not assumed: the capture's `end_time` is `1794657600000`,
+/// which is 2026-11-14T12:00:00Z. A non-positive or out-of-range value stays absent.
+fn lenient_millisecond_epoch<'de, D>(deserializer: D) -> Result<Option<Timestamp>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let Some(value) = value.as_ref() else {
-        return Ok(None);
-    };
-
-    if let Some(integer) = integer_value(value) {
-        return Ok(Some(integer));
-    }
-
-    Ok(match value {
-        serde_json::Value::String(text) => parse_timestamp(text).map(|time| time.as_second()),
-        _ => None,
-    })
+    Ok(value
+        .as_ref()
+        .and_then(integer_value)
+        .and_then(timestamp_from_milliseconds))
 }
 
-/// The body both hosts answer with: the provider envelope, plus the same window list
-/// flattened out so a body that skips the `data` wrapper is still read.
+/// The body both hosts answer with: the provider envelope and one row per model.
 #[derive(Debug, Default, Deserialize)]
 struct RemainsResponse {
     base_resp: Option<BaseResp>,
-    data: Option<PlanData>,
-    #[serde(flatten)]
-    root: PlanData,
+    /// `None` when the body carries no rows at all, which is not the same as rows whose
+    /// every window was skipped: the first is a body this adapter cannot read, the
+    /// second is an account that reports nothing right now.
+    #[serde(default)]
+    model_remains: Option<Vec<ModelRemains>>,
 }
 
 /// The provider's own status. Code `0` means the body is an answer, not an error.
@@ -354,7 +324,8 @@ impl BaseResp {
     /// `1004` and `1013` are the two codes public error-code documentation describes
     /// as an authentication and a throttling answer; every other code is reported as
     /// the provider being unavailable, because this adapter has no evidence for a
-    /// finer reading.
+    /// finer reading. The wording names the code first, since that is what a user can
+    /// look up.
     fn failure(&self, redactor: &Redactor) -> Option<Failure> {
         let code = self.status_code.filter(|code| *code != 0)?;
         let status = match code {
@@ -385,177 +356,121 @@ impl BaseResp {
     }
 }
 
-/// The plan's own description: its name and its windows.
-#[derive(Debug, Default, Deserialize)]
-struct PlanData {
-    #[serde(default, alias = "plan_name", alias = "current_plan")]
-    plan: Option<String>,
-    /// `None` when the body carries no list at all, which is not the same as a list
-    /// whose every entry was skipped: the first is a body this adapter cannot read,
-    /// the second is a plan that reports nothing right now.
-    #[serde(default, alias = "limits")]
-    windows: Option<Vec<WindowPayload>>,
-}
-
+/// One model's allowance: its name, its two reset moments, and both windows' state.
+///
+/// The counts are not fields here on purpose — see the module note. A field this
+/// adapter does not read is not mapped at all, so a later capture that gives them
+/// meaning has to add them deliberately.
 #[derive(Debug, Default, Clone, Deserialize)]
-struct WindowPayload {
-    /// The provider's own window key, such as `interval` or `weekly`.
-    #[serde(default, alias = "type", alias = "key")]
-    window: Option<String>,
-    #[serde(default, alias = "label", alias = "display_name")]
-    name: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "lenient_seconds",
-        alias = "duration",
-        alias = "window_secs"
-    )]
-    duration_secs: Option<u64>,
-    #[serde(default, deserialize_with = "lenient_number")]
-    used: Option<f64>,
-    #[serde(default, deserialize_with = "lenient_number", alias = "total")]
-    limit: Option<f64>,
-    #[serde(default, deserialize_with = "lenient_number")]
-    remaining: Option<f64>,
-    #[serde(
-        default,
-        deserialize_with = "lenient_number",
-        alias = "usage_percent",
-        alias = "percent"
-    )]
-    used_percent: Option<f64>,
-    #[serde(
-        default,
-        deserialize_with = "lenient_epoch",
-        alias = "resets_at",
-        alias = "reset_time"
-    )]
-    reset_at: Option<i64>,
+struct ModelRemains {
+    #[serde(default, deserialize_with = "lenient_text")]
+    model_name: Option<String>,
+    #[serde(default, deserialize_with = "lenient_millisecond_epoch")]
+    end_time: Option<Timestamp>,
+    #[serde(default, deserialize_with = "lenient_millisecond_epoch")]
+    weekly_end_time: Option<Timestamp>,
     #[serde(default, deserialize_with = "lenient_integer")]
+    current_interval_status: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_integer")]
+    current_weekly_status: Option<i64>,
+    #[serde(default, deserialize_with = "lenient_number")]
+    current_interval_remaining_percent: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_number")]
+    current_weekly_remaining_percent: Option<f64>,
+}
+
+/// One of the two spans a model row reports: the five-hour interval or the week.
+#[derive(Debug, Clone, Copy)]
+struct Span {
+    /// The id suffix and the provider's word for this span.
+    suffix: &'static str,
+    /// The short length label a person reads in the window name.
+    length: &'static str,
+    duration_secs: u64,
+    resets_at: Option<Timestamp>,
     status: Option<i64>,
-    #[serde(default, alias = "is_primary")]
-    primary: Option<bool>,
-    starts_at: Option<String>,
-    expires_at: Option<String>,
+    remaining_percent: Option<f64>,
 }
 
-impl WindowPayload {
-    /// Whether the provider says this window does not apply to the account's plan.
-    ///
-    /// An absent status is *not* this: unknown is rendered, and only an explicit `3`
-    /// removes a window.
-    fn not_applicable(&self) -> bool {
-        self.status == Some(STATUS_NOT_APPLICABLE)
-    }
-}
-
-fn normalise(plan: Option<String>, payloads: Vec<WindowPayload>) -> Observation {
+fn normalise(models: Vec<ModelRemains>) -> Observation {
     let mut used_ids = HashSet::new();
-    let mut windows: Vec<Window> = payloads
-        .into_iter()
-        .filter(|payload| !payload.not_applicable())
-        .map(|payload| build_window(payload, &mut used_ids))
+    let windows: Vec<Window> = models
+        .iter()
+        .flat_map(|model| model_windows(model, &mut used_ids))
         .collect();
 
-    assign_primary(&mut windows);
-
     Observation {
-        plan: plan.filter(|plan| !plan.trim().is_empty()),
+        // The captured body names no plan; the model is the only name it gives, and
+        // that name is already on every window.
+        plan: None,
         windows,
         ..Observation::default()
     }
 }
 
-fn build_window(payload: WindowPayload, used_ids: &mut HashSet<String>) -> Window {
-    // The provider's key is the id (C2), normalised to the same lower-kebab shape as
-    // every other id. Without a key the window's own length names it.
-    let key = payload
-        .window
+/// The windows one model row describes, interval first, minus the ones it marks as not
+/// applicable.
+fn model_windows(model: &ModelRemains, used_ids: &mut HashSet<String>) -> Vec<Window> {
+    let model_name = model
+        .model_name
         .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let model_id = model_name
         .map(slug)
-        .filter(|key| !key.is_empty());
-    let duration_secs = payload
-        .duration_secs
-        .or_else(|| payload.window.as_deref().and_then(known_duration));
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| DEFAULT_MODEL_ID.to_string());
+    let display = model_name.unwrap_or(model_id.as_str());
 
-    let base_id = window_id(key.as_deref(), duration_secs, payload.name.as_deref());
-    let name = window_name(payload.name.as_deref(), &base_id);
-    let id = dedupe_id(base_id, used_ids);
+    [
+        Span {
+            suffix: "interval",
+            length: "5h",
+            duration_secs: FIVE_HOUR_SECS,
+            resets_at: model.end_time,
+            status: model.current_interval_status,
+            remaining_percent: model.current_interval_remaining_percent,
+        },
+        Span {
+            suffix: "weekly",
+            length: "7d",
+            duration_secs: WEEK_SECS,
+            resets_at: model.weekly_end_time,
+            status: model.current_weekly_status,
+            remaining_percent: model.current_weekly_remaining_percent,
+        },
+    ]
+    .into_iter()
+    .filter(|span| span.status != Some(STATUS_NOT_APPLICABLE))
+    .map(|span| {
+        let id = dedupe_id(format!("{model_id}-{}", span.suffix), used_ids);
+        // The provider sends what is left; the used share is its complement. The
+        // shared clamp keeps both sides inside 0–100 and rejects a non-finite reading.
+        let used_percent = span.remaining_percent.map(|remaining| 100.0 - remaining);
+        let (used_percent, remaining_percent) = percentages(used_percent, None, None);
 
-    let starts_at = payload.starts_at.as_deref().and_then(parse_timestamp);
-    let expires_at = payload.expires_at.as_deref().and_then(parse_timestamp);
-    let resets_at = payload.reset_at.and_then(timestamp_from_seconds);
-
-    let (used_percent, remaining_percent) =
-        percentages(payload.used_percent, payload.used, payload.limit);
-
-    Window {
-        id,
-        name,
-        primary: payload.primary.unwrap_or(false),
-        kind: window_kind(starts_at, expires_at),
-        duration_secs,
-        anchor: None,
-        starts_at,
-        resets_at,
-        expires_at,
-        // The plan's counters are counts of something the provider does not name, so
-        // the unit stays unknown rather than being guessed as tokens.
-        used: unknown_unit(payload.used),
-        limit: unknown_unit(payload.limit),
-        // A remaining count the provider did not send is not derived: a subtraction
-        // would be our arithmetic, not their number.
-        remaining: unknown_unit(payload.remaining),
-        used_percent,
-        remaining_percent,
-    }
-}
-
-/// The window's length, from the provider's own key for a window this adapter knows.
-///
-/// Only the two windows a coding plan reports are recognised. Anything else keeps
-/// the duration the response sent, which may be none — deriving a length from a name
-/// would be a guess.
-fn known_duration(key: &str) -> Option<u64> {
-    let normalised: String = key
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .flat_map(char::to_lowercase)
-        .collect();
-
-    match normalised.as_str() {
-        "interval" | "5h" | "5hour" | "5hours" => Some(FIVE_HOUR_SECS),
-        "weekly" | "week" | "7d" | "7day" | "7days" => Some(WEEK_SECS),
-        _ => None,
-    }
-}
-
-/// Marks exactly one window as primary.
-///
-/// The provider's flag wins. Without one, the shortest window is primary: on a plan
-/// that reports both an interval and a week, the interval is what runs out first.
-/// The first window stands in when no length is known.
-fn assign_primary(windows: &mut [Window]) {
-    if let Some(index) = windows.iter().position(|window| window.primary) {
-        for (position, window) in windows.iter_mut().enumerate() {
-            window.primary = position == index;
+        Window {
+            id,
+            name: format!("{display} · {}", span.length),
+            // The provider sends no primary mark: the coordinator promotes the
+            // shortest window (C30).
+            primary: false,
+            kind: WindowKind::Recurring,
+            duration_secs: Some(span.duration_secs),
+            anchor: None,
+            starts_at: None,
+            resets_at: span.resets_at,
+            expires_at: None,
+            // The capture's counts were zero; the amount fields stay empty so a zero
+            // count can never be read as "0 of 0 used".
+            used: None,
+            limit: None,
+            remaining: None,
+            used_percent,
+            remaining_percent,
         }
-        return;
-    }
-
-    let shortest = windows
-        .iter()
-        .enumerate()
-        .filter_map(|(index, window)| window.duration_secs.map(|secs| (secs, index)))
-        .min();
-
-    let index = match shortest {
-        Some((_, index)) => Some(index),
-        None => (!windows.is_empty()).then_some(0),
-    };
-    if let Some(index) = index {
-        windows[index].primary = true;
-    }
+    })
+    .collect()
 }
 
 /// What a non-2xx answer means, and the short redacted snippet that explains it.
@@ -569,11 +484,7 @@ fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
     let kind = classify_status(status, true);
 
     let text = String::from_utf8_lossy(body);
-    let message = match kind {
-        Status::Unauthenticated => format!("provider rejected the API key (HTTP {status})"),
-        Status::RateLimited => format!("provider rate limited the request (HTTP {status})"),
-        _ => format!("provider returned HTTP {status}"),
-    };
+    let message = refusal_message(kind, "the API key", &status_location(status, None));
 
     failure_with_snippet(
         kind,
@@ -587,40 +498,14 @@ fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::{
-        DOMESTIC_BASE_URL, FIVE_HOUR_SECS, INTERNATIONAL_BASE_URL, WEEK_SECS, assign_primary,
-        base_urls, host_of, host_role, known_duration, limits, remains_url,
+        DOMESTIC_BASE_URL, FIVE_HOUR_SECS, INTERNATIONAL_BASE_URL, ModelRemains, WEEK_SECS,
+        base_urls, host_of, host_role, model_windows, remains_url,
     };
-    use quorgi_core::config::ProviderConfig;
-    use quorgi_core::domain::{
-        Account, AccountId, CredentialKind, CredentialRef, ProviderId, Window,
-    };
+    use quorgi_core::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
     use toml_edit::Table;
-
-    #[test]
-    fn the_adapter_defaults_apply_when_nothing_is_configured() {
-        let defaults = limits(None);
-
-        assert_eq!(defaults.min_interval_secs, 60);
-        assert_eq!(defaults.ttl_secs, 300);
-    }
-
-    #[test]
-    fn either_limit_can_be_overridden_on_its_own() {
-        let only_ttl = ProviderConfig {
-            min_interval_secs: None,
-            ttl_secs: Some(900),
-        };
-        let both = ProviderConfig {
-            min_interval_secs: Some(30),
-            ttl_secs: Some(120),
-        };
-
-        assert_eq!(limits(Some(&only_ttl)).min_interval_secs, 60);
-        assert_eq!(limits(Some(&only_ttl)).ttl_secs, 900);
-        assert_eq!(limits(Some(&both)).min_interval_secs, 30);
-        assert_eq!(limits(Some(&both)).ttl_secs, 120);
-    }
 
     fn account(options: Table) -> Account {
         Account {
@@ -664,7 +549,7 @@ mod tests {
     }
 
     #[test]
-    fn the_path_is_appended_once() {
+    fn the_path_is_appended_once_to_an_origin() {
         assert_eq!(
             remains_url("https://api.minimax.io"),
             "https://api.minimax.io/v1/token_plan/remains"
@@ -685,79 +570,31 @@ mod tests {
     }
 
     #[test]
-    fn the_plans_two_windows_have_their_documented_lengths() {
-        assert_eq!(known_duration("interval"), Some(FIVE_HOUR_SECS));
-        assert_eq!(known_duration("5H"), Some(FIVE_HOUR_SECS));
-        assert_eq!(known_duration("weekly"), Some(WEEK_SECS));
-        assert_eq!(known_duration("7d"), Some(WEEK_SECS));
-        assert_eq!(known_duration("monthly"), None);
-    }
+    fn a_model_names_its_windows_after_itself() {
+        let model = ModelRemains {
+            model_name: Some("General".to_string()),
+            ..ModelRemains::default()
+        };
+        let mut used = HashSet::new();
 
-    fn window(duration_secs: Option<u64>) -> Window {
-        Window {
-            id: "w".to_string(),
-            name: "w".to_string(),
-            primary: false,
-            kind: quorgi_core::domain::WindowKind::Recurring,
-            duration_secs,
-            anchor: None,
-            starts_at: None,
-            resets_at: None,
-            expires_at: None,
-            used: None,
-            limit: None,
-            remaining: None,
-            used_percent: None,
-            remaining_percent: None,
-        }
+        let windows = model_windows(&model, &mut used);
+
+        let ids: Vec<&str> = windows.iter().map(|window| window.id.as_str()).collect();
+        assert_eq!(ids, vec!["general-interval", "general-weekly"]);
+        assert_eq!(windows[0].name, "General · 5h");
+        assert_eq!(windows[1].name, "General · 7d");
+        assert_eq!(windows[0].duration_secs, Some(FIVE_HOUR_SECS));
+        assert_eq!(windows[1].duration_secs, Some(WEEK_SECS));
     }
 
     #[test]
-    fn the_shortest_window_is_primary_when_the_provider_names_none() {
-        let mut windows = vec![window(Some(WEEK_SECS)), window(Some(FIVE_HOUR_SECS))];
+    fn a_row_without_a_model_name_still_gets_named_windows() {
+        let model = ModelRemains::default();
+        let mut used = HashSet::new();
 
-        assign_primary(&mut windows);
+        let windows = model_windows(&model, &mut used);
 
-        assert!(!windows[0].primary);
-        assert!(windows[1].primary);
-    }
-
-    #[test]
-    fn a_provider_flag_beats_the_shortest_window() {
-        let mut flagged = window(Some(WEEK_SECS));
-        flagged.primary = true;
-        let mut windows = vec![window(Some(FIVE_HOUR_SECS)), flagged];
-
-        assign_primary(&mut windows);
-
-        assert!(!windows[0].primary);
-        assert!(windows[1].primary);
-    }
-
-    #[test]
-    fn exactly_one_window_stays_primary() {
-        let mut first = window(Some(WEEK_SECS));
-        first.primary = true;
-        let mut second = window(Some(FIVE_HOUR_SECS));
-        second.primary = true;
-        let mut windows = vec![first, second];
-
-        assign_primary(&mut windows);
-
-        assert_eq!(
-            windows.iter().filter(|window| window.primary).count(),
-            1,
-            "one account has one primary window"
-        );
-        assert!(windows[0].primary);
-    }
-
-    #[test]
-    fn a_single_unknown_length_window_is_still_primary() {
-        let mut windows = vec![window(None)];
-
-        assign_primary(&mut windows);
-
-        assert!(windows[0].primary);
+        assert_eq!(windows[0].id, "model-interval");
+        assert_eq!(windows[0].name, "model · 5h");
     }
 }

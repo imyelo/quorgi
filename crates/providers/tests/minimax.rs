@@ -1,9 +1,9 @@
 //! The MiniMax adapter, as a caller can observe it.
 //!
-//! Every fixture under `tests/fixtures/minimax-*` is synthetic: the shape is
-//! inferred from public documentation rather than captured from the live service,
-//! because the live smoke is still waiting for authorisation. Each scenario says so
-//! in its `meta.toml`, and a test checks that the marker is still there.
+//! The shape every synthetic scenario uses is the one the live capture measured on
+//! 2026-11-14; only the values are made up. `recorded/minimax-2026-11-14/` holds the
+//! real answer, and the tests against it check structure rather than numbers, because
+//! quotas move between captures.
 //!
 //! The fallback is the part worth pinning: it must happen only after the first host
 //! failed, only once, and against a different host. A replay client answers in the
@@ -18,7 +18,7 @@ use jiff::Timestamp;
 use quorgi_core::credential::ResolvedCredential;
 use quorgi_core::domain::{
     Account, AccountId, CredentialKind, CredentialRef, Failure, Observation, ProviderId, Status,
-    Unit, Window,
+    Window,
 };
 use quorgi_providers::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
 use quorgi_providers::{FetchContext, fetch};
@@ -26,9 +26,13 @@ use toml_edit::Table;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const API_KEY: &str = "synthetic-minimax-key";
-const NO_WINDOW_LIST: &str = r#"{"data":{"plan":"Coding Plan"}}"#;
-const ALL_NOT_APPLICABLE: &str =
-    r#"{"data":{"windows":[{"window":"interval","status":3},{"window":"weekly","status":3}]}}"#;
+const RECORDED: &str = "recorded/minimax-2026-11-14";
+const NO_WINDOW_LIST: &str = r#"{"base_resp":{"status_code":0,"status_msg":"success"}}"#;
+const ALL_NOT_APPLICABLE: &str = r#"{"base_resp":{"status_code":0,"status_msg":"success"},"model_remains":[{"model_name":"general","current_interval_status":3,"current_weekly_status":3}]}"#;
+
+/// The captured reset moments, so the epoch-unit assertion is readable.
+const INTERVAL_RESET_SECS: i64 = 1_794_657_600;
+const WEEKLY_RESET_SECS: i64 = 1_794_758_400;
 
 fn now() -> Timestamp {
     "2026-11-14T00:00:00Z".parse().expect("timestamp")
@@ -111,6 +115,17 @@ impl Scenario {
                 .collect(),
         )
     }
+}
+
+fn recorded_body() -> Vec<u8> {
+    let path = Path::new(FIXTURES).join(RECORDED).join("remains.json");
+    std::fs::read(&path).unwrap_or_else(|error| panic!("reading {}: {error}", path.display()))
+}
+
+fn recorded_meta() -> String {
+    let path = Path::new(FIXTURES).join(RECORDED).join("meta.toml");
+    std::fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()))
 }
 
 // ---------------------------------------------------------------- replay
@@ -199,7 +214,11 @@ fn refresh_with(
 
 fn refresh(account: &Account, http: &dyn HttpClient) -> Result<Observation, Failure> {
     let credential = with_key(Some(API_KEY));
-    refresh_with(account, &credential, http)
+    let mut observation = refresh_with(account, &credential, http)?;
+    // The coordinator applies C30 on every observation; the helper mirrors it so an
+    // adapter test sees the same windows the product would.
+    quorgi_core::normalise::ensure_primary(&mut observation.windows);
+    Ok(observation)
 }
 
 /// The host of a request URL, which is what the fallback is about.
@@ -232,23 +251,32 @@ fn window<'a>(observation: &'a Observation, id: &str) -> &'a Window {
         })
 }
 
-// ---------------------------------------------------------------- a healthy plan
+fn ids(observation: &Observation) -> Vec<&str> {
+    observation
+        .windows
+        .iter()
+        .map(|window| window.id.as_str())
+        .collect()
+}
+
+// ---------------------------------------------------------------- a healthy model
 
 #[test]
-fn a_healthy_plan_reports_its_interval_and_weekly_windows() {
+fn a_healthy_model_reports_its_interval_and_weekly_windows() {
     let scenario = Scenario::load("minimax-ok");
     let replay = scenario.replay();
 
     let observation = refresh(&account(), &replay).expect("a healthy body is an answer");
 
-    assert_eq!(observation.plan.as_deref(), Some("Coding Plan"));
-
-    let ids: Vec<&str> = observation
-        .windows
-        .iter()
-        .map(|window| window.id.as_str())
-        .collect();
-    assert_eq!(ids, vec!["interval", "weekly"], "provider keys are the ids");
+    assert_eq!(
+        observation.plan, None,
+        "the captured body names no plan, so none is invented"
+    );
+    assert_eq!(
+        ids(&observation),
+        vec!["general-interval", "general-weekly"],
+        "a model's windows are named for the model and the span"
+    );
     assert_eq!(
         replay.requests().len(),
         1,
@@ -257,67 +285,106 @@ fn a_healthy_plan_reports_its_interval_and_weekly_windows() {
 }
 
 #[test]
+fn each_window_is_named_for_its_model_and_its_length() {
+    let scenario = Scenario::load("minimax-ok");
+    let observation = refresh(&account(), &scenario.replay()).expect("healthy body");
+
+    let interval = window(&observation, "general-interval");
+    assert_eq!(interval.name, "general · 5h");
+    assert_eq!(interval.duration_secs, Some(5 * 3_600));
+
+    let weekly = window(&observation, "general-weekly");
+    assert_eq!(weekly.name, "general · 7d");
+    assert_eq!(weekly.duration_secs, Some(7 * 86_400));
+}
+
+#[test]
 fn the_interval_window_is_the_primary_one() {
     let scenario = Scenario::load("minimax-ok");
     let observation = refresh(&account(), &scenario.replay()).expect("healthy body");
 
-    assert!(window(&observation, "interval").primary);
-    assert!(!window(&observation, "weekly").primary);
+    assert!(window(&observation, "general-interval").primary);
+    assert!(!window(&observation, "general-weekly").primary);
 }
 
 #[test]
-fn each_window_keeps_the_providers_name_and_length() {
+fn a_reset_moment_is_read_from_the_millisecond_end_time() {
     let scenario = Scenario::load("minimax-ok");
     let observation = refresh(&account(), &scenario.replay()).expect("healthy body");
 
-    let interval = window(&observation, "interval");
-    assert_eq!(interval.name, "5-hour");
-    assert_eq!(interval.duration_secs, Some(5 * 3_600));
-    assert_eq!(interval.resets_at, Some(epoch(1_763_000_000)));
-
-    let weekly = window(&observation, "weekly");
-    assert_eq!(weekly.name, "Weekly");
-    assert_eq!(weekly.duration_secs, Some(7 * 86_400));
-    assert_eq!(weekly.resets_at, Some(epoch(1_763_500_000)));
+    assert_eq!(
+        window(&observation, "general-interval").resets_at,
+        Some(epoch(INTERVAL_RESET_SECS)),
+        "end_time is milliseconds, not seconds"
+    );
+    assert_eq!(
+        window(&observation, "general-weekly").resets_at,
+        Some(epoch(WEEKLY_RESET_SECS)),
+        "weekly_end_time is the week's reset"
+    );
 }
 
 #[test]
-fn percentages_cover_both_sides_of_the_same_window() {
+fn the_remaining_share_is_authoritative_and_used_is_its_complement() {
     let scenario = Scenario::load("minimax-ok");
     let observation = refresh(&account(), &scenario.replay()).expect("healthy body");
 
-    let interval = window(&observation, "interval");
-    assert_eq!(interval.used_percent, Some(12.0));
-    assert_eq!(interval.remaining_percent, Some(88.0));
+    let interval = window(&observation, "general-interval");
+    assert_eq!(interval.remaining_percent, Some(0.0));
+    assert_eq!(interval.used_percent, Some(100.0));
 
-    let weekly = window(&observation, "weekly");
-    assert_eq!(weekly.used_percent, Some(15.0));
-    assert_eq!(weekly.remaining_percent, Some(85.0));
+    let weekly = window(&observation, "general-weekly");
+    assert_eq!(weekly.remaining_percent, Some(46.0));
+    assert_eq!(weekly.used_percent, Some(54.0));
 }
 
 #[test]
-fn the_counts_the_provider_sent_are_kept_without_inventing_a_unit_or_a_remainder() {
+fn the_zero_counts_are_not_read_as_amounts() {
     let scenario = Scenario::load("minimax-ok");
     let observation = refresh(&account(), &scenario.replay()).expect("healthy body");
 
-    let interval = window(&observation, "interval");
+    for id in ["general-interval", "general-weekly"] {
+        let window = window(&observation, id);
+        assert!(
+            window.used.is_none() && window.limit.is_none() && window.remaining.is_none(),
+            "{id} carries a count the provider did not mean"
+        );
+    }
+}
+
+#[test]
+fn two_models_produce_their_own_windows_and_are_never_merged() {
+    let scenario = Scenario::load("minimax-multi-model");
+    let observation = refresh(&account(), &scenario.replay()).expect("healthy body");
+
     assert_eq!(
-        interval.used.as_ref().map(|used| used.value),
-        Some(120.0),
-        "the used count is the provider's"
+        ids(&observation),
+        vec![
+            "general-interval",
+            "general-weekly",
+            "video-interval",
+            "video-weekly"
+        ],
+        "one row per model, in the provider's order"
+    );
+
+    assert_eq!(
+        window(&observation, "general-weekly").remaining_percent,
+        Some(46.0)
     );
     assert_eq!(
-        interval.used.as_ref().map(|used| &used.unit),
-        Some(&Unit::Unknown),
-        "the provider did not say what the count counts"
+        window(&observation, "video-weekly").remaining_percent,
+        Some(80.0),
+        "the video row keeps its own number"
     );
     assert_eq!(
-        interval.limit.as_ref().map(|limit| limit.value),
-        Some(1000.0)
+        window(&observation, "video-interval").remaining_percent,
+        Some(100.0)
     );
-    assert!(
-        interval.remaining.is_none(),
-        "a remaining count that was not sent is not a subtraction we perform"
+    assert_eq!(
+        window(&observation, "video-interval").resets_at,
+        Some(epoch(1_794_672_000)),
+        "the video interval resets on its own clock"
     );
 }
 
@@ -346,10 +413,15 @@ fn a_window_the_provider_calls_not_applicable_is_absent_rather_than_zero() {
 
     let observation = refresh(&account(), &replay).expect("status 3 is not an error");
 
-    assert_eq!(observation.windows.len(), 1, "the interval window is gone");
-    assert_eq!(observation.windows[0].id, "weekly");
+    assert_eq!(
+        ids(&observation),
+        vec!["general-weekly"],
+        "the interval window is gone"
+    );
     assert!(
-        window(&observation, "weekly").used_percent.is_some(),
+        window(&observation, "general-weekly")
+            .used_percent
+            .is_some(),
         "the window that does apply is untouched"
     );
     assert_eq!(
@@ -371,13 +443,21 @@ fn a_plan_that_reports_nothing_applicable_is_still_a_success() {
 
 #[test]
 fn an_absent_status_is_not_the_same_as_not_applicable() {
-    let body = r#"{"data":{"windows":[{"window":"interval","used":10,"limit":40}]}}"#;
+    let body =
+        r#"{"model_remains":[{"model_name":"general","current_interval_remaining_percent":75}]}"#;
     let replay = Replay::new(vec![response(200, body)]);
 
     let observation = refresh(&account(), &replay).expect("a window without a status counts");
 
-    assert_eq!(observation.windows.len(), 1);
-    assert_eq!(window(&observation, "interval").used_percent, Some(25.0));
+    assert_eq!(
+        ids(&observation),
+        vec!["general-interval", "general-weekly"],
+        "an absent status renders the window; only an explicit 3 removes it"
+    );
+    assert_eq!(
+        window(&observation, "general-interval").used_percent,
+        Some(25.0)
+    );
 }
 
 // ---------------------------------------------------------------- the fallback
@@ -389,10 +469,13 @@ fn a_failing_international_host_falls_back_to_the_domestic_one() {
 
     let observation = refresh(&account(), &replay).expect("the second host answers");
 
-    // The plan name comes from the domestic body, so this answer can only have been
+    // The percentages come from the domestic body, so this answer can only have been
     // produced after the first attempt failed.
-    assert_eq!(observation.plan.as_deref(), Some("Domestic Coding Plan"));
     assert_eq!(observation.windows.len(), 2);
+    assert_eq!(
+        window(&observation, "general-weekly").remaining_percent,
+        Some(90.0)
+    );
 }
 
 #[test]
@@ -441,14 +524,15 @@ fn a_transport_error_also_falls_back() {
 
     let observation = refresh(&account(), &replay).expect("the second host answers");
 
-    assert_eq!(observation.plan.as_deref(), Some("Coding Plan"));
+    assert_eq!(observation.windows.len(), 2);
     assert_eq!(replay.requests().len(), 2);
 }
 
 #[test]
 fn a_key_the_international_host_rejects_is_still_tried_domestically() {
     // A domestic key is the reason the fallback exists: the wrong-region host says
-    // "unauthorized" and the right one answers.
+    // "unauthorized" and the right one answers. This is also how the capture was
+    // recorded: the key belongs to the domestic host.
     let scenario = Scenario::load("minimax-ok");
     let body = scenario.attempts[0].1.clone();
     let replay = Replay::new(vec![
@@ -458,7 +542,7 @@ fn a_key_the_international_host_rejects_is_still_tried_domestically() {
 
     let observation = refresh(&account(), &replay).expect("the domestic host accepts the key");
 
-    assert_eq!(observation.plan.as_deref(), Some("Coding Plan"));
+    assert_eq!(observation.windows.len(), 2);
     assert_eq!(host(&replay.requests()[1]), "api.minimaxi.com");
 }
 
@@ -574,6 +658,32 @@ fn the_providers_own_error_code_is_read_even_under_http_200() {
     );
 }
 
+#[test]
+fn a_throttling_provider_code_is_rate_limited() {
+    let body = r#"{"base_resp":{"status_code":1013,"status_msg":"rate limit exceeded"}}"#;
+    let replay = Replay::new(vec![response(200, body), response(200, body)]);
+
+    let failure = refresh(&account(), &replay).expect_err("code 1013");
+
+    assert_eq!(failure.status, Status::RateLimited);
+    assert!(failure.message.contains("1013"), "{}", failure.message);
+}
+
+#[test]
+fn a_code_with_no_known_meaning_is_unavailable_and_quoted() {
+    let body = r#"{"base_resp":{"status_code":2001,"status_msg":"plan expired"}}"#;
+    let replay = Replay::new(vec![response(200, body), response(200, body)]);
+
+    let failure = refresh(&account(), &replay).expect_err("code 2001");
+
+    assert_eq!(failure.status, Status::Unavailable);
+    assert!(
+        failure.message.contains("2001") && failure.message.contains("plan expired"),
+        "the wording names the code and the provider's own message: {}",
+        failure.message
+    );
+}
+
 // ---------------------------------------------------------------- a named host
 
 #[test]
@@ -597,17 +707,24 @@ fn a_configured_host_is_the_only_one_asked() {
 }
 
 #[test]
-fn a_configured_host_gets_the_path_appended_once() {
-    let scenario = Scenario::load("minimax-ok");
-    let body = scenario.attempts[0].1.clone();
-    let replay = Replay::new(vec![Ok(HttpResponse::new(200, body))]);
+fn a_configured_base_url_is_an_origin_not_the_endpoint() {
+    // `base_url` is `https://api.minimaxi.com`, not the full path. A path-shaped value
+    // doubled the path and the provider answered 404 in the field, so this test pins
+    // the origin reading for both spellings a person writes.
+    for base in ["https://api.minimaxi.com", "https://api.minimaxi.com/"] {
+        let body = Scenario::load("minimax-ok").attempts[0].1.clone();
+        let replay = Replay::new(vec![Ok(HttpResponse::new(200, body))]);
 
-    refresh(&account_on("https://minimax.example.com/"), &replay).expect("healthy body");
+        refresh(&account_on(base), &replay).expect("healthy body");
 
-    assert_eq!(
-        replay.requests()[0].url,
-        "https://minimax.example.com/v1/token_plan/remains"
-    );
+        let url = &replay.requests()[0].url;
+        assert_eq!(url, "https://api.minimaxi.com/v1/token_plan/remains");
+        assert_eq!(
+            url.matches("/v1/token_plan/remains").count(),
+            1,
+            "the path is appended once, from an origin"
+        );
+    }
 }
 
 // ---------------------------------------------------------------- credentials
@@ -634,30 +751,167 @@ fn numbers_sent_as_strings_are_still_numbers() {
 
     let observation = refresh(&account(), &scenario.replay()).expect("strings are values");
 
-    let interval = window(&observation, "interval");
-    assert_eq!(interval.duration_secs, Some(5 * 3_600));
-    assert_eq!(interval.used_percent, Some(12.0));
-    assert_eq!(interval.resets_at, Some(epoch(1_763_000_000)));
     assert_eq!(
-        observation.windows.len(),
-        1,
-        "the weekly window is status 3"
+        ids(&observation),
+        vec!["general-interval"],
+        "the weekly window is status \"3\""
     );
+
+    let interval = window(&observation, "general-interval");
+    assert_eq!(interval.remaining_percent, Some(12.0));
+    assert_eq!(interval.used_percent, Some(88.0));
+    assert_eq!(interval.resets_at, Some(epoch(INTERVAL_RESET_SECS)));
+    assert_eq!(interval.duration_secs, Some(5 * 3_600));
 }
 
 #[test]
 fn an_unreadable_number_is_unknown_rather_than_fatal() {
-    let body = r#"{"data":{"windows":[{"window":"interval","used":"lots","limit":"1000"}]}}"#;
+    let body = r#"{"model_remains":[{"model_name":"general","current_interval_status":1,"current_interval_remaining_percent":"lots"}]}"#;
     let replay = Replay::new(vec![response(200, body)]);
 
     let observation = refresh(&account(), &replay).expect("one odd value is not a failure");
 
-    let interval = window(&observation, "interval");
-    assert!(interval.used_percent.is_none(), "no percentage is invented");
-    assert!(interval.used.is_none());
+    let interval = window(&observation, "general-interval");
+    assert!(
+        interval.remaining_percent.is_none() && interval.used_percent.is_none(),
+        "no percentage is invented"
+    );
+    assert!(interval.resets_at.is_none());
+}
+
+// ---------------------------------------------------------------- the capture
+
+// MMX-01
+#[test]
+fn the_capture_normalises_to_the_measured_windows() {
+    let replay = Replay::new(vec![Ok(HttpResponse::new(200, recorded_body()))]);
+
+    let observation = refresh(&account_on("https://api.minimaxi.com"), &replay)
+        .expect("the captured body is an answer");
+
     assert_eq!(
-        interval.limit.as_ref().map(|limit| limit.value),
-        Some(1000.0)
+        ids(&observation),
+        vec!["general-interval", "general-weekly"],
+        "video has both statuses at 3, so it yields no window"
+    );
+    assert_eq!(
+        window(&observation, "general-interval").name,
+        "general · 5h"
+    );
+    assert_eq!(window(&observation, "general-weekly").name, "general · 7d");
+
+    for id in ["general-interval", "general-weekly"] {
+        let window = window(&observation, id);
+        let remaining = window
+            .remaining_percent
+            .unwrap_or_else(|| panic!("{id} has no remaining share"));
+        assert!(
+            (0.0..=100.0).contains(&remaining),
+            "{id}: {remaining} is outside a percentage"
+        );
+        assert_eq!(
+            window.used_percent,
+            Some(100.0 - remaining),
+            "{id} keeps both sides of the same window consistent"
+        );
+        assert!(
+            window.resets_at.is_some(),
+            "{id} has no reset moment despite the capture's end_time"
+        );
+    }
+
+    assert_eq!(
+        observation
+            .windows
+            .iter()
+            .filter(|window| window.primary)
+            .count(),
+        1,
+        "one account has one primary window"
+    );
+}
+
+#[test]
+fn the_capture_is_fetched_from_the_domestic_host_at_the_full_path() {
+    let replay = Replay::new(vec![Ok(HttpResponse::new(200, recorded_body()))]);
+
+    refresh(&account_on("https://api.minimaxi.com"), &replay).expect("the capture");
+
+    let requests = replay.requests();
+    assert_eq!(requests.len(), 1, "a named host is asked once");
+    assert_eq!(
+        requests[0].url, "https://api.minimaxi.com/v1/token_plan/remains",
+        "the base is an origin and the path is appended once"
+    );
+}
+
+#[test]
+fn the_capture_says_it_is_a_real_capture() {
+    let meta = recorded_meta();
+
+    for expected in [
+        "synthetic = false",
+        "recorded = true",
+        "recorded_on = \"2026-11-14\"",
+        "request_header = \"Authorization: Bearer <key>\"",
+        "https://api.minimaxi.com/v1/token_plan/remains",
+        "redaction = ",
+    ] {
+        assert!(
+            meta.contains(expected),
+            "the meta does not record {expected}: {meta}"
+        );
+    }
+    assert!(
+        !meta.contains(API_KEY),
+        "the recorded meta never carries a key"
+    );
+}
+
+// MMX-02
+#[test]
+fn the_capture_has_the_measured_shape_and_no_identifier() {
+    let body = recorded_body();
+    let doc: serde_json::Value = serde_json::from_slice(&body).expect("the capture is JSON");
+
+    assert!(
+        doc.get("base_resp").is_some(),
+        "the envelope is flat: base_resp at the root"
+    );
+    assert!(
+        doc.get("data").is_none(),
+        "the inferred data wrapper does not exist"
+    );
+
+    let rows = doc["model_remains"]
+        .as_array()
+        .expect("model_remains is an array");
+    assert_eq!(rows.len(), 2, "the account had two model rows");
+
+    for row in rows {
+        let name = row["model_name"].as_str().expect("every row names a model");
+        assert!(!name.is_empty(), "a model row with a blank name");
+        for key in [
+            "end_time",
+            "weekly_end_time",
+            "current_interval_status",
+            "current_weekly_status",
+            "current_interval_remaining_percent",
+            "current_weekly_remaining_percent",
+        ] {
+            assert!(row.get(key).is_some(), "{name} lacks {key}");
+        }
+        assert!(
+            row["end_time"].as_i64().expect("a numeric end_time") > 1_000_000_000_000,
+            "{name}: end_time is milliseconds, and this capture proves it"
+        );
+    }
+
+    let text = String::from_utf8_lossy(&body);
+    assert!(!text.contains("@"), "the capture carries an email");
+    assert!(
+        !text.contains("Bearer") && !text.contains("Authorization"),
+        "the capture carries a header value"
     );
 }
 
@@ -665,14 +919,15 @@ fn an_unreadable_number_is_unknown_rather_than_fatal() {
 
 #[test]
 fn the_calibrated_defaults_are_the_ones_the_registry_publishes() {
-    let defaults = quorgi_providers::minimax::limits(None);
+    let defaults = quorgi_providers::limits(quorgi_providers::minimax::ID, None)
+        .expect("minimax is a registered provider");
 
     assert_eq!(defaults.min_interval_secs, 60);
     assert_eq!(defaults.ttl_secs, 300);
 }
 
 #[test]
-fn every_minimax_fixture_declares_itself_synthetic() {
+fn every_synthetic_minimax_fixture_declares_itself_synthetic() {
     let mut names: Vec<String> = std::fs::read_dir(FIXTURES)
         .expect("fixtures directory")
         .map(|entry| entry.expect("entry").path())
@@ -698,7 +953,7 @@ fn every_minimax_fixture_declares_itself_synthetic() {
         );
         assert!(
             scenario.shape.contains("not a live capture"),
-            "{name} does not say its shape is inferred: {}",
+            "{name} does not say where its shape came from: {}",
             scenario.shape
         );
         assert!(

@@ -1,9 +1,14 @@
-//! Adapter behaviour against synthetic fixture responses.
+//! Adapter behaviour against one recorded capture and synthetic fixture responses.
 //!
-//! The OpenCode Go endpoint has not been captured live: every fixture here is marked
-//! `synthetic = true` and says which shape was inferred. What these tests pin is the
-//! contract around the body — which keys become windows, what a missing or unreadable
-//! value does, and how a failure is classified — not the numbers of a real account.
+//! `tests/fixtures/recorded/opencode-go-2026-11-14/` holds a real 200 from the
+//! endpoint: `usage.{rolling,weekly,monthly}`, each `{status,percent,resetsAt}`, sent
+//! with a bearer token. The synthetic directories cover shapes the capture does not
+//! contain — a provider primary mark, a missing month, unreadable values, failures —
+//! and each says so in its `meta.toml`.
+//!
+//! What these tests pin is the contract around the body — which keys become windows,
+//! what a missing or unreadable value does, how a failure is classified, and which
+//! header a request carries — not the numbers of a real account.
 //!
 //! A refresh is one request. The adapter is handed a credential core already resolved,
 //! so most cases build one directly; the credential path itself is exercised through
@@ -13,6 +18,7 @@
 #[allow(dead_code)]
 mod support;
 
+use std::fs;
 use std::path::Path;
 
 use jiff::Timestamp;
@@ -21,13 +27,17 @@ use quorgi_core::domain::{
     Account, AccountId, CredentialKind, CredentialRef, Failure, Observation, ProviderId, Status,
     Window, WindowKind,
 };
+use quorgi_providers::FetchContext;
 use quorgi_providers::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
-use quorgi_providers::opencode_go::{self, FetchContext};
+use quorgi_providers::opencode_go;
 
 use support::{Replay, Scenario};
 
-/// A session value long enough to be redacted as a known secret.
-const SESSION: &str = "redacted-session";
+/// A token value long enough to be redacted as a known secret.
+const TOKEN: &str = "redacted-access-token";
+
+/// The one live capture: a real answer, not a design example.
+const RECORDED: &str = "recorded/opencode-go-2026-11-14";
 
 fn now() -> Timestamp {
     "2026-11-14T00:00:00Z".parse().expect("timestamp")
@@ -42,7 +52,7 @@ fn account() -> Account {
         id: AccountId::new("opencode-go-work"),
         provider: ProviderId::new("opencode-go"),
         label: "opencode-go-work".to_string(),
-        // The credential source is not this adapter's concern; the resolved session is.
+        // The credential source is not this adapter's concern; the resolved token is.
         credential: CredentialRef {
             kind: CredentialKind::None,
             name: None,
@@ -60,9 +70,9 @@ fn with_base(base: &str) -> Account {
     account
 }
 
-fn session() -> ResolvedCredential {
+fn token() -> ResolvedCredential {
     ResolvedCredential {
-        access_token: Some(SESSION.to_string()),
+        access_token: Some(TOKEN.to_string()),
         account_id: None,
     }
 }
@@ -86,7 +96,7 @@ fn fetch_with(
 fn run(name: &str) -> (Result<Observation, Failure>, Vec<HttpRequest>) {
     let scenario = Scenario::load(name);
     let replay = scenario.replay();
-    let outcome = fetch_with(&account(), &session(), &replay);
+    let outcome = fetch_with(&account(), &token(), &replay);
     (outcome, replay.requests())
 }
 
@@ -149,7 +159,7 @@ fn the_three_windows_keep_their_provider_keys_and_percentages() {
 
 // OGO-02
 #[test]
-fn the_request_carries_the_session_header_and_a_client_user_agent() {
+fn the_request_carries_a_bearer_token_and_a_client_user_agent() {
     let (outcome, requests) = run("opencode-three-windows");
     assert!(outcome.is_ok(), "the canonical body must parse");
 
@@ -159,22 +169,23 @@ fn the_request_carries_the_session_header_and_a_client_user_agent() {
         request.url, "https://opencode.ai/zen/go/v1/usage",
         "the default endpoint"
     );
+    let expected = format!("Bearer {TOKEN}");
     assert_eq!(
-        request.header_value("x-opencode-session"),
-        Some(SESSION),
-        "the session travels in its own header: {:?}",
+        request.header_value("Authorization"),
+        Some(expected.as_str()),
+        "the token travels as a bearer credential: {:?}",
         request.headers
     );
     assert_eq!(
-        request.header_value("Authorization"),
+        request.header_value("x-opencode-session"),
         None,
-        "a bearer token is the wrong scheme here"
+        "the console-session header is the scheme the endpoint refuses"
     );
     assert!(
         request
             .header_value("User-Agent")
             .is_some_and(|agent| agent.starts_with("quorgi/")),
-        "an anonymous client is rejected: {:?}",
+        "the settled client agent goes along: {:?}",
         request.headers
     );
 }
@@ -187,7 +198,7 @@ fn a_configured_base_url_replaces_the_default_without_repeating_v1() {
 
     let observation = fetch_with(
         &with_base("https://gateway.example.com/opencode/v1/"),
-        &session(),
+        &token(),
         &replay,
     )
     .expect("the body is provider-shaped regardless of host");
@@ -347,18 +358,18 @@ fn a_percentage_is_not_multiplied_into_a_count() {
 
 // OGO-13
 #[test]
-fn a_401_is_unauthenticated_and_the_session_stays_out_of_the_message() {
+fn a_401_is_unauthenticated_and_the_token_stays_out_of_the_message() {
     let (failure, requests) = failure("opencode-401");
 
     assert_eq!(failure.status, Status::Unauthenticated);
     assert_eq!(requests.len(), 1);
     assert!(failure.message.contains("HTTP 401"), "{}", failure.message);
     assert!(
-        failure.message.contains("session"),
+        failure.message.contains("access token"),
         "the message names what was refused: {}",
         failure.message
     );
-    assert!(!failure.message.contains(SESSION), "{}", failure.message);
+    assert!(!failure.message.contains(TOKEN), "{}", failure.message);
 }
 
 // OGO-14
@@ -373,7 +384,7 @@ fn a_403_is_unavailable_not_a_bad_credential() {
     assert_eq!(requests.len(), 1);
     assert!(failure.message.contains("HTTP 403"), "{}", failure.message);
     assert!(
-        !failure.message.contains(SESSION),
+        !failure.message.contains(TOKEN),
         "a provider echo is redacted: {}",
         failure.message
     );
@@ -436,10 +447,10 @@ fn a_malformed_success_body_is_unavailable() {
 
 // OGO-18
 #[test]
-fn a_timeout_is_unavailable_and_does_not_leak_the_session() {
+fn a_timeout_is_unavailable_and_does_not_leak_the_token() {
     let replay = Replay::failing(HttpError::Timeout);
 
-    let failure = fetch_with(&account(), &session(), &replay).expect_err("a timeout is an error");
+    let failure = fetch_with(&account(), &token(), &replay).expect_err("a timeout is an error");
 
     assert_eq!(failure.status, Status::Unavailable);
     assert_eq!(failure.message, "request timed out");
@@ -448,7 +459,7 @@ fn a_timeout_is_unavailable_and_does_not_leak_the_session() {
 
 // OGO-19
 #[test]
-fn a_credential_without_a_session_is_misconfigured_and_sends_nothing() {
+fn a_credential_without_a_token_is_misconfigured_and_sends_nothing() {
     let scenario = Scenario::load("opencode-three-windows");
     let replay = scenario.replay();
     let resolved = credential::resolve(
@@ -462,26 +473,31 @@ fn a_credential_without_a_session_is_misconfigured_and_sends_nothing() {
     .expect("a credential that declares no secret still resolves");
 
     let failure =
-        fetch_with(&account(), &resolved, &replay).expect_err("a session is required here");
+        fetch_with(&account(), &resolved, &replay).expect_err("an access token is required here");
 
     assert_eq!(failure.status, Status::Misconfigured);
     assert!(
-        failure.message.contains("x-opencode-session"),
-        "the message names the header that is missing: {}",
+        failure.message.contains("access token"),
+        "the message names what is missing: {}",
+        failure.message
+    );
+    assert!(
+        !failure.message.contains("x-opencode-session"),
+        "the header the endpoint refuses is not asked for: {}",
         failure.message
     );
     assert!(
         replay.requests().is_empty(),
-        "a request without a session is never sent"
+        "a request without a token is never sent"
     );
 }
 
 // OGO-20
 #[test]
-fn the_session_comes_from_whichever_credential_core_resolved() {
+fn the_token_comes_from_whichever_credential_core_resolved() {
     let directory = tempfile::TempDir::new().expect("temp dir");
     let secrets = directory.path().join("secrets.toml");
-    std::fs::write(&secrets, format!("opencode-go = \"{SESSION}\"\n")).expect("write secrets");
+    std::fs::write(&secrets, format!("opencode-go = \"{TOKEN}\"\n")).expect("write secrets");
 
     let resolved = credential::resolve(
         &CredentialRef {
@@ -499,9 +515,10 @@ fn the_session_comes_from_whichever_credential_core_resolved() {
         fetch_with(&account(), &resolved, &replay).expect("the body still normalises");
 
     assert_eq!(observation.windows.len(), 3);
+    let expected = format!("Bearer {TOKEN}");
     assert_eq!(
-        replay.requests()[0].header_value("x-opencode-session"),
-        Some(SESSION)
+        replay.requests()[0].header_value("Authorization"),
+        Some(expected.as_str())
     );
 }
 
@@ -511,12 +528,12 @@ fn an_error_body_is_redacted_and_truncated() {
     let replay = Replay::new(vec![Ok(HttpResponse::new(
         401,
         format!(
-            "{{\"error\":\"session {SESSION} rejected for user@example.com {}\"}}",
+            "{{\"error\":\"session {TOKEN} rejected for user@example.com {}\"}}",
             "x".repeat(2_000)
         ),
     ))]);
 
-    let failure = fetch_with(&account(), &session(), &replay).expect_err("a 401 is an error");
+    let failure = fetch_with(&account(), &token(), &replay).expect_err("a 401 is an error");
     let message = &failure.message;
 
     assert_eq!(failure.status, Status::Unauthenticated);
@@ -525,7 +542,7 @@ fn an_error_body_is_redacted_and_truncated() {
         "{}",
         message.chars().count()
     );
-    assert!(!message.contains(SESSION), "{message}");
+    assert!(!message.contains(TOKEN), "{message}");
     assert!(!message.contains("user@example.com"), "{message}");
     assert!(message.contains("[redacted-email]"), "{message}");
 }
@@ -536,9 +553,98 @@ fn an_empty_object_is_a_successful_empty_answer() {
     let replay = Replay::new(vec![Ok(HttpResponse::new(200, "{}"))]);
 
     let observation =
-        fetch_with(&account(), &session(), &replay).expect("an empty body is not a parse failure");
+        fetch_with(&account(), &token(), &replay).expect("an empty body is not a parse failure");
 
     assert!(observation.windows.is_empty());
     assert!(observation.plan.is_none());
     assert_eq!(replay.requests().len(), 1);
+}
+
+// OGO-23
+#[test]
+fn the_recorded_capture_is_three_windows_of_used_percentages() {
+    let observation = observation(RECORDED);
+
+    assert_eq!(ids(&observation), ["rolling", "weekly", "monthly"]);
+    assert_eq!(
+        observation.windows.len(),
+        3,
+        "the capture reports all three windows"
+    );
+
+    for window in &observation.windows {
+        let used = window
+            .used_percent
+            .unwrap_or_else(|| panic!("{}: percent is read", window.id));
+        assert!(
+            (0.0..=100.0).contains(&used),
+            "{}: a used percentage stays in range: {used}",
+            window.id
+        );
+        assert_eq!(
+            window.remaining_percent,
+            Some(100.0 - used),
+            "{}: remaining is the other side of 100",
+            window.id
+        );
+        assert!(
+            window.resets_at.is_some(),
+            "{}: resetsAt parses as a timestamp",
+            window.id
+        );
+        assert_eq!(
+            window.duration_secs, None,
+            "{}: the body states no duration",
+            window.id
+        );
+        assert_eq!(window.kind, WindowKind::Recurring);
+        assert!(
+            !window.primary,
+            "{}: the capture marks no window primary, so none is promoted",
+            window.id
+        );
+    }
+
+    assert!(observation.plan.is_none(), "the body names no plan");
+    assert!(observation.balances.is_empty());
+    assert!(observation.reset_cards.is_none());
+    assert!(observation.source_time.is_none());
+}
+
+// OGO-24
+#[test]
+fn a_401_with_a_usage_shaped_body_is_still_unauthenticated() {
+    // The status decides, not the body: a refused credential is unauthenticated even
+    // when the provider echoes something that looks like a successful answer.
+    let body = fs::read(support::fixture(RECORDED, "usage.json")).expect("the captured body");
+    let replay = Replay::new(vec![Ok(HttpResponse::new(401, body))]);
+
+    let failure = fetch_with(&account(), &token(), &replay).expect_err("a 401 is an error");
+
+    assert_eq!(failure.status, Status::Unauthenticated);
+    assert!(failure.message.contains("HTTP 401"), "{}", failure.message);
+    assert!(!failure.message.contains(TOKEN), "{}", failure.message);
+    assert_eq!(replay.requests().len(), 1);
+}
+
+// OGO-25
+#[test]
+fn the_recorded_fixture_says_it_is_a_real_capture_and_carries_no_identifier() {
+    let meta = fs::read_to_string(support::fixture(RECORDED, "meta.toml")).expect("meta");
+
+    assert!(meta.contains("synthetic = false"), "{meta}");
+    assert!(meta.contains("recorded = true"), "{meta}");
+    assert!(meta.contains("recorded_on = \"2026-11-14\""), "{meta}");
+    assert!(meta.contains("http_status = 200"), "{meta}");
+    assert!(
+        meta.contains("Authorization: Bearer"),
+        "the header used is recorded: {meta}"
+    );
+
+    let body = fs::read_to_string(support::fixture(RECORDED, "usage.json")).expect("body");
+    assert!(!body.contains('@'), "an email survived: {body}");
+    assert!(
+        !body.contains("Bearer") && !body.contains("x-opencode-session"),
+        "the body carries no credential: {body}"
+    );
 }

@@ -81,6 +81,9 @@ pub trait HttpClient {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError>;
 }
 
+/// The `User-Agent` quorgi sends. One build reports one client, whatever the provider.
+pub(crate) const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
+
 /// The production client: synchronous `reqwest` over rustls, no runtime of ours.
 pub struct ReqwestClient {
     client: reqwest::blocking::Client,

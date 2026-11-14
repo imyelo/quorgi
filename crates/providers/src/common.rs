@@ -5,31 +5,46 @@
 //! and a string holding one are the same value, a non-finite reading is unknown, and
 //! one unreadable field costs that field rather than the body.
 //!
-//! Nothing here is about one provider. Wording, caps and which statuses mean what are
-//! still the adapter's decision; this module only supplies the mechanics that were
+//! Nothing here is about one provider. Wording of a *diagnostic* stays the adapter's
+//! decision, and a cap may differ when a provider has to fit two attempts into one
+//! message; this module supplies the mechanics and the shared sentences that were
 //! copied into all six adapters when they were written in parallel.
 
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
+use toml_edit::Item;
 
-use quorgi_core::domain::{Amount, Failure, Status, Unit};
+use quorgi_core::domain::{Account, Amount, Failure, Status, Unit};
 use quorgi_core::redact::Redactor;
 
 use crate::http::HttpError;
 
+/// The failure message cap nearly every adapter uses.
+///
+/// MiniMax keeps its own larger one: a failed fallback has to name two attempts.
+pub(crate) const MAX_ERROR_CHARS: usize = 200;
+
 // --- Lenient scalars (PRD C26) ------------------------------------------------
+
+/// A text read as a number, or `None` when it is not one.
+///
+/// Rust's parser accepts `inf` and `NaN`; a provider sent neither, so both are unknown
+/// along with text that does not parse at all.
+pub(crate) fn number_text(text: &str) -> Option<f64> {
+    let parsed = text.trim().parse::<f64>().ok()?;
+    parsed.is_finite().then_some(parsed)
+}
 
 /// The parsed numeric value of a JSON scalar, or `None` when it is not a number.
 ///
 /// A string is read as a number because real responses carry values that way; a
 /// non-finite result is unknown, never a value.
 pub(crate) fn number_value(value: &serde_json::Value) -> Option<f64> {
-    let parsed = match value {
-        serde_json::Value::Number(number) => number.as_f64(),
-        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+    match value {
+        serde_json::Value::Number(number) => number.as_f64().filter(|number| number.is_finite()),
+        serde_json::Value::String(text) => number_text(text),
         _ => None,
-    }?;
-    parsed.is_finite().then_some(parsed)
+    }
 }
 
 /// An integral value from the same lenient reading. A fractional or out-of-range
@@ -160,6 +175,32 @@ pub(crate) fn redacted_snippet(text: &str, redactor: &Redactor, max: usize) -> S
     truncate(&redactor.redact(text), max)
 }
 
+// --- Account options ----------------------------------------------------------
+
+/// The `options.base_url` an account names, trimmed, when it names one.
+///
+/// Absence stays the adapter's problem, because the adapters disagree about what it
+/// means: NewAPI makes it `misconfigured` (a self-hosted site has no canonical
+/// address), MiniMax reads it as "ask only this host, no fallback", and every other
+/// adapter substitutes its own default with [`base_url_or`].
+pub(crate) fn base_url_override(account: &Account) -> Option<&str> {
+    account
+        .options
+        .get("base_url")
+        .and_then(Item::as_str)
+        .map(str::trim)
+        .filter(|base| !base.is_empty())
+}
+
+/// The base URL an account asks for, or the provider's default, without a trailing
+/// slash.
+pub(crate) fn base_url_or(account: &Account, default: &str) -> String {
+    base_url_override(account)
+        .unwrap_or(default)
+        .trim_end_matches('/')
+        .to_string()
+}
+
 // --- Failures -----------------------------------------------------------------
 
 /// The statuses that say something beyond "the provider did not answer", with 403
@@ -219,6 +260,41 @@ pub(crate) fn describe_http_error(error: &HttpError, redactor: &Redactor, max: u
     }
 }
 
+/// Where a refusal is recorded, in the form a failure message quotes it.
+///
+/// A body code that merely repeats the HTTP status adds nothing, so it is left out of
+/// the parentheses; one that says something else is named.
+pub(crate) fn status_location(status: u16, body_code: Option<i64>) -> String {
+    match body_code.filter(|code| *code != i64::from(status)) {
+        Some(code) => format!("HTTP {status}, body code {code}"),
+        None => format!("HTTP {status}"),
+    }
+}
+
+/// The sentence a person reads when a provider refuses a request.
+///
+/// Five adapters say the same three things in the same words and differ only in the
+/// noun: what was refused (`subject`), and where the refusal is written (`location`,
+/// as built by [`status_location`]). The noun is a parameter and never inferred — "the
+/// API key", "the console session", "the access token", "the credential or the user
+/// id". Magpie names its own service and explains what a 401 means on loopback, so it
+/// keeps its own sentence.
+pub(crate) fn refusal_message(status: Status, subject: &str, location: &str) -> String {
+    match status {
+        Status::Unauthenticated => format!("provider rejected {subject} ({location})"),
+        Status::RateLimited => format!("provider rate limited the request ({location})"),
+        _ => format!("provider returned {location}"),
+    }
+}
+
+/// A failure that says only "no answer", which is `unavailable` for every adapter.
+pub(crate) fn unavailable(message: impl Into<String>) -> Failure {
+    Failure {
+        status: Status::Unavailable,
+        message: message.into(),
+    }
+}
+
 /// A provider count whose unit the provider did not name.
 pub(crate) fn unknown_unit(value: Option<f64>) -> Option<Amount> {
     value.map(|value| Amount {
@@ -232,8 +308,8 @@ mod tests {
     use super::{
         classify_status, failure_with_snippet, integer_value, known_status, lenient_bool,
         lenient_count, lenient_integer, lenient_number, lenient_seconds, lenient_text,
-        number_value, redacted_snippet, timestamp_from_milliseconds, timestamp_from_seconds,
-        truncate, whole_value,
+        number_value, redacted_snippet, refusal_message, status_location,
+        timestamp_from_milliseconds, timestamp_from_seconds, truncate, whole_value,
     };
     use jiff::Timestamp;
     use quorgi_core::domain::Status;
@@ -408,5 +484,34 @@ mod tests {
         assert_eq!(classify_status(500, true), Status::Unavailable);
         assert_eq!(known_status(500, true), None);
         assert_eq!(known_status(429, true), Some(Status::RateLimited));
+    }
+
+    #[test]
+    fn a_refusal_names_what_was_refused_and_where_it_was_recorded() {
+        assert_eq!(
+            refusal_message(
+                Status::Unauthenticated,
+                "the access token",
+                &status_location(401, None)
+            ),
+            "provider rejected the access token (HTTP 401)"
+        );
+        assert_eq!(
+            refusal_message(
+                Status::RateLimited,
+                "the API key",
+                &status_location(429, Some(429))
+            ),
+            "provider rate limited the request (HTTP 429)",
+            "a body code repeating the status adds nothing"
+        );
+        assert_eq!(
+            refusal_message(
+                Status::Unavailable,
+                "the API key",
+                &status_location(200, Some(1001))
+            ),
+            "provider returned HTTP 200, body code 1001"
+        );
     }
 }

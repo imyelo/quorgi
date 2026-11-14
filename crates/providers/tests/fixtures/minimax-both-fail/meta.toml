@@ -1,7 +1,7 @@
-# Synthetic fixture: the response shape is inferred from public documentation, not
-# captured from the live service.
+# Synthetic fixture: both hosts fail, which is the one failure that names both
+# attempts. The error bodies are illustrative; the captured host answers 200.
 synthetic = true
-shape = "shapes inferred from public documentation, not a live capture"
+shape = "synthetic scenario on the measured 2026-11-14 shape; not a live capture"
 note = "both hosts fail, which is the one failure that names both attempts"
 
 [[attempt]]

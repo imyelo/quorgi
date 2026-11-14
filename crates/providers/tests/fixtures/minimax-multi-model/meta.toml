@@ -1,0 +1,9 @@
+# Synthetic fixture: the shape is the one the 2026-11-14 live capture measured, but
+# the values are made up.
+synthetic = true
+shape = "synthetic scenario on the measured 2026-11-14 shape; not a live capture"
+note = "two model rows, both with applicable windows: neither may absorb the other"
+
+[[attempt]]
+status = 200
+body = "body.json"

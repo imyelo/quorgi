@@ -21,8 +21,9 @@ use quorgi_core::domain::{
     Account, AccountId, Amount, CredentialKind, CredentialRef, Failure, Observation, ProviderId,
     Snapshot, Status, Unit, WindowKind,
 };
+use quorgi_providers::FetchContext;
 use quorgi_providers::http::{HttpClient, HttpError, HttpResponse};
-use quorgi_providers::zai::{self, FetchContext};
+use quorgi_providers::zai;
 use support::{Replay, Scenario};
 
 /// A secret store that never exists: these accounts use a file, so `kind = "secret"`
@@ -72,7 +73,12 @@ fn attempt(
 fn merged(account: &Account, http: &dyn HttpClient, now: Timestamp) -> Snapshot {
     let previous = Snapshot::unrefreshed(account);
     match attempt(account, http, now) {
-        Ok(observation) => Snapshot::observed(account, now, observation),
+        Ok(mut observation) => {
+            // The coordinator applies C30 on every observation; the helper mirrors it so
+            // an adapter test sees the same windows the product would.
+            quorgi_core::normalise::ensure_primary(&mut observation.windows);
+            Snapshot::observed(account, now, observation)
+        }
         Err(failure) => Snapshot::failed(&previous, failure),
     }
 }
@@ -579,7 +585,7 @@ fn an_unreadable_number_is_unknown_not_a_failed_body() {
 // The adapter's own defaults, observed through the registry-facing helper.
 #[test]
 fn the_registered_limits_are_the_adapter_defaults() {
-    let defaults = zai::limits(None);
+    let defaults = quorgi_providers::limits(zai::ID, None).expect("registered");
 
     assert_eq!(defaults.min_interval_secs, 60);
     assert_eq!(defaults.ttl_secs, 300);
