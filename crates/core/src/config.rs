@@ -29,6 +29,37 @@ pub struct Config {
     pub providers: BTreeMap<String, ProviderConfig>,
     /// How the tab bar line is built.
     pub tabbar: TabbarConfig,
+    /// Whether balances are shown in their own currency or in one target currency.
+    pub display: DisplayConfig,
+}
+
+/// `[display]`: an optional target currency and the manual rates to reach it.
+///
+/// Both keys are optional and absent means "show balances in the currency the
+/// provider stated", which is what every surface did before this section existed.
+/// Rates are not fetched: v1 is offline, so the numbers are the user's own.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DisplayConfig {
+    /// The currency every balance is converted to, as an uppercase code.
+    pub currency: Option<String>,
+    /// Units of `currency` one unit of the key currency buys, keyed by source code.
+    pub rate: BTreeMap<String, f64>,
+}
+
+impl DisplayConfig {
+    /// The conversion to use for a balance in `source`, if one is configured.
+    ///
+    /// `None` covers both "no target currency configured" and "the balance already
+    /// is in the target currency"; the caller only needs to know whether to convert.
+    /// A rate is looked up in the source currency, so `rate = { USD = 7.1 }` means
+    /// one dollar is worth 7.1 units of `currency`.
+    pub fn conversion(&self, source: &str) -> Option<(&str, f64)> {
+        let target = self.currency.as_deref()?;
+        if target == source {
+            return None;
+        }
+        self.rate.get(source).map(|rate| (target, *rate))
+    }
 }
 
 /// The format a tab bar line uses when `[tabbar] format` is not written.
@@ -158,7 +189,7 @@ pub fn unknown_fields(
     let table = document.as_table();
 
     for (key, item) in table.iter() {
-        if !matches!(key, "accounts" | "providers" | "tabbar") {
+        if !matches!(key, "accounts" | "providers" | "tabbar" | "display") {
             push(&mut unknown, text, key, item_span(item));
         }
     }
@@ -276,6 +307,7 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
             accounts: Vec::new(),
             providers: parse_providers(text, path, &document)?,
             tabbar: parse_tabbar(text, path, &document, &[])?,
+            display: parse_display(text, path, &document)?,
         });
     };
 
@@ -298,6 +330,7 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
         tabbar: parse_tabbar(text, path, &document, &accounts)?,
         accounts,
         providers: parse_providers(text, path, &document)?,
+        display: parse_display(text, path, &document)?,
     })
 }
 
@@ -578,6 +611,125 @@ fn parse_tabbar(
     }
 
     Ok(tabbar)
+}
+
+/// Reads `[display]`. An absent section, and absent keys inside it, keep balances in
+/// the currency each provider stated.
+///
+/// Neither key is guessed at: a currency code is taken as written (uppercased, the
+/// way ISO spells it), and a rate that is missing stays missing. The pane says so
+/// instead of converting with a number nobody gave it.
+fn parse_display(
+    text: &str,
+    path: &Path,
+    document: &Document<String>,
+) -> Result<DisplayConfig, ConfigError> {
+    let mut display = DisplayConfig::default();
+
+    let Some(item) = document.as_table().get("display") else {
+        return Ok(display);
+    };
+    let Some(table) = to_table(item) else {
+        return Err(invalid(
+            text,
+            path,
+            "display",
+            item_span(item),
+            "expected a table (`[display]`)",
+        ));
+    };
+
+    for (key, setting) in table.iter() {
+        let field = format!("display.{key}");
+        match key {
+            "currency" => display.currency = Some(currency_code(text, path, &field, setting)?),
+            "rate" => display.rate = rates(text, path, &field, setting)?,
+            other => {
+                return Err(invalid(
+                    text,
+                    path,
+                    &field,
+                    item_span(setting),
+                    format!("unknown setting \"{other}\"; expected currency or rate"),
+                ));
+            }
+        }
+    }
+
+    Ok(display)
+}
+
+/// Reads `display.currency`: a non-empty code, uppercased so `cny` and `CNY` agree.
+fn currency_code(text: &str, path: &Path, field: &str, item: &Item) -> Result<String, ConfigError> {
+    let Some(code) = item.as_str().map(str::trim) else {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "expected a currency code such as \"CNY\"",
+        ));
+    };
+    if code.is_empty() {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "must not be empty",
+        ));
+    }
+
+    Ok(code.to_ascii_uppercase())
+}
+
+/// Reads `display.rate`: source currency to a positive number of target units.
+fn rates(
+    text: &str,
+    path: &Path,
+    field: &str,
+    item: &Item,
+) -> Result<BTreeMap<String, f64>, ConfigError> {
+    let Some(table) = to_table(item) else {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "expected a table of rates (`rate = { USD = 7.1 }`)",
+        ));
+    };
+
+    let mut rates = BTreeMap::new();
+    for (code, value) in table.iter() {
+        let name = format!("{field}.{code}");
+        let rate = match (value.as_float(), value.as_integer()) {
+            (Some(rate), _) => rate,
+            (None, Some(rate)) => rate as f64,
+            _ => {
+                return Err(invalid(
+                    text,
+                    path,
+                    &name,
+                    item_span(value),
+                    "expected a number of target units per unit of this currency",
+                ));
+            }
+        };
+
+        if !rate.is_finite() || rate <= 0.0 {
+            return Err(invalid(
+                text,
+                path,
+                &name,
+                item_span(value),
+                "a rate must be a positive number",
+            ));
+        }
+        rates.insert(code.trim().to_ascii_uppercase(), rate);
+    }
+
+    Ok(rates)
 }
 
 /// Reads `tabbar.accounts`: the subset of account ids to show, in this order.
@@ -1469,5 +1621,83 @@ provider = "codex"
         let config = parse(&updated, config_path(), PROVIDERS).expect("valid config");
         assert_eq!(config.tabbar.format, "{short}");
         assert_eq!(config.accounts.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_display_section_keeps_balances_in_their_own_currency() {
+        let text = "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\n";
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(config.display, super::DisplayConfig::default());
+        assert_eq!(config.display.currency, None);
+        assert!(config.display.rate.is_empty());
+        assert_eq!(config.display.conversion("USD"), None);
+    }
+
+    #[test]
+    fn display_reads_one_target_currency_and_the_rates_that_reach_it() {
+        let text = "[display]\ncurrency = \"cny\"\nrate = { USD = 7.1, EUR = 8 }\n";
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(config.display.currency.as_deref(), Some("CNY"));
+        assert_eq!(config.display.conversion("USD"), Some(("CNY", 7.1)));
+        assert_eq!(config.display.conversion("EUR"), Some(("CNY", 8.0)));
+        assert_eq!(
+            config.display.conversion("CNY"),
+            None,
+            "already the target currency; converting would be a no-op with a rate nobody supplied"
+        );
+        assert_eq!(config.display.conversion("JPY"), None, "no rate, no guess");
+    }
+
+    #[test]
+    fn a_currency_without_a_rate_still_parses_and_names_what_is_missing() {
+        let text = "[display]\ncurrency = \"CNY\"\nrate = { EUR = 8.0 }\n";
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(config.display.conversion("USD"), None);
+        assert_eq!(config.display.conversion("EUR"), Some(("CNY", 8.0)));
+    }
+
+    #[test]
+    fn a_rate_must_be_a_positive_number() {
+        for body in ["rate = { USD = 0 }", "rate = { USD = -1.5 }"] {
+            let text = format!("[display]\ncurrency = \"CNY\"\n{body}\n");
+            let error = parse(&text, config_path(), PROVIDERS).expect_err("invalid rate");
+            assert_eq!(error.field, "display.rate.USD");
+            assert!(error.detail.contains("positive"), "{}", error.detail);
+        }
+
+        let text = "[display]\ncurrency = \"CNY\"\nrate = { USD = \"7.1\" }\n";
+        let error = parse(text, config_path(), PROVIDERS).expect_err("not a number");
+        assert_eq!(error.field, "display.rate.USD");
+    }
+
+    #[test]
+    fn an_empty_display_currency_is_rejected() {
+        let text = "[display]\ncurrency = \"  \"\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("empty currency");
+
+        assert_eq!(error.field, "display.currency");
+        assert_eq!(error.line, 2);
+    }
+
+    #[test]
+    fn an_unknown_display_setting_is_named_with_its_line() {
+        let text = "[display]\ncurrency = \"CNY\"\nrates = { USD = 7.1 }\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("unknown setting");
+
+        assert_eq!(error.field, "display.rates");
+        assert_eq!(error.line, 3);
+        assert!(
+            error.detail.contains("currency or rate"),
+            "{}",
+            error.detail
+        );
     }
 }

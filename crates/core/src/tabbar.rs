@@ -17,9 +17,9 @@ use jiff::Timestamp;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::TabbarConfig;
-use crate::domain::{Balance, Snapshot, Unit, Window};
+use crate::domain::{Balance, Snapshot, Window};
 use crate::freshness::Freshness;
-use crate::normalise::{format_countdown, format_percent, status_marker};
+use crate::normalise::{self, format_countdown, format_percent, status_marker};
 use crate::redact::redact;
 
 /// The hard ceiling, whatever `budget_cells` says: Herdr drops a longer line whole.
@@ -356,40 +356,9 @@ fn balances(balances: &[Balance]) -> String {
     balances
         .iter()
         .filter(|balance| balance.value.is_finite())
-        .map(|balance| match &balance.unit {
-            Unit::Usd { currency } => match symbol(currency) {
-                Some(symbol) => format!("{symbol}{:.2}", balance.value),
-                None => format!("{:.2} {currency}", balance.value),
-            },
-            Unit::Credits => format!("{} credits", plain(balance.value)),
-            Unit::Tokens => format!("{} tokens", plain(balance.value)),
-            Unit::Requests => format!("{} requests", plain(balance.value)),
-            Unit::Searches => format!("{} searches", plain(balance.value)),
-            Unit::Unknown => plain(balance.value),
-        })
+        .map(|balance| normalise::format_amount(balance.value, &balance.unit))
         .collect::<Vec<_>>()
         .join(" · ")
-}
-
-/// The sign of the currencies one is likely to meet; anything else keeps its code.
-fn symbol(currency: &str) -> Option<&'static str> {
-    match currency {
-        "USD" => Some("$"),
-        "CNY" | "JPY" => Some("¥"),
-        "EUR" => Some("€"),
-        "GBP" => Some("£"),
-        _ => None,
-    }
-}
-
-/// A number with at most two decimals, and no trailing `.0`.
-fn plain(value: f64) -> String {
-    let rounded = (value * 100.0).round() / 100.0;
-    if rounded.fract() == 0.0 {
-        format!("{}", rounded as i64)
-    } else {
-        format!("{rounded}")
-    }
 }
 
 /// A compact name for a label: the initials of a multi-word label, the word itself

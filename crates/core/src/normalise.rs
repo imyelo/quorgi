@@ -200,6 +200,60 @@ pub fn timestamp_from_epoch(seconds: i64) -> Option<Timestamp> {
     Timestamp::from_second(seconds).ok()
 }
 
+/// Staleness in a shape a person reads at a glance: the largest whole unit only, so
+/// twelve minutes of age reads `12m` and not `12m3s`.
+pub fn format_age(seconds: i64) -> String {
+    let seconds = seconds.max(0);
+    if seconds >= 86_400 {
+        format!("{}d", seconds / 86_400)
+    } else if seconds >= 3_600 {
+        format!("{}h", seconds / 3_600)
+    } else if seconds >= 60 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// The sign of the currencies one is likely to meet; anything else keeps its code.
+pub fn currency_symbol(currency: &str) -> Option<&'static str> {
+    match currency {
+        "USD" => Some("$"),
+        "CNY" | "JPY" => Some("¥"),
+        "EUR" => Some("€"),
+        "GBP" => Some("£"),
+        _ => None,
+    }
+}
+
+/// A number with at most two decimals, and no trailing `.0`.
+pub fn plain_number(value: f64) -> String {
+    let rounded = (value * 100.0).round() / 100.0;
+    if rounded.fract() == 0.0 {
+        format!("{}", rounded as i64)
+    } else {
+        format!("{rounded}")
+    }
+}
+
+/// One quantity with the sign its currency has, or the word for its unit.
+///
+/// A currency is a unit (C11), so it prints with its own sign; an unknown unit keeps
+/// the number and nothing else, because naming it would be a guess.
+pub fn format_amount(value: f64, unit: &Unit) -> String {
+    match unit {
+        Unit::Usd { currency } => match currency_symbol(currency) {
+            Some(symbol) => format!("{symbol}{value:.2}"),
+            None => format!("{value:.2} {currency}"),
+        },
+        Unit::Credits => format!("{} credits", plain_number(value)),
+        Unit::Tokens => format!("{} tokens", plain_number(value)),
+        Unit::Requests => format!("{} requests", plain_number(value)),
+        Unit::Searches => format!("{} searches", plain_number(value)),
+        Unit::Unknown => plain_number(value),
+    }
+}
+
 /// Guarantees exactly one primary window when every adapter marked none.
 ///
 /// C3 lets an adapter designate the account's representative window; C30 lets it

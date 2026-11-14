@@ -5,6 +5,8 @@
 //! while `get --cached-only` never opens a socket. `tabbar` prints one line from the
 //! snapshots and starts a detached refresh for accounts whose data is stale — that
 //! is the only query it ever makes, and `[tabbar] trigger_refresh = false` removes it.
+//! `pane` draws the same snapshots in a terminal, asks for one refresh behind the
+//! first frame, and falls back to `get`'s text when its stdout is not a terminal.
 //!
 //! The first two commands go through the coordinator, which owns the per-account
 //! lock, the minimum interval and the failure backoff. One command invocation is a
@@ -16,6 +18,7 @@
 
 mod accounts;
 mod doctor;
+mod pane;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -40,7 +43,7 @@ use quorgi_core::trigger;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch};
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi setup [--apply] [--config <path>]\n       quorgi doctor [--json]";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi setup [--apply] [--config <path>]\n       quorgi doctor [--json]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -51,6 +54,15 @@ fn main() -> ExitCode {
     match command.as_str() {
         "get" => get(arguments),
         "refresh" => refresh(arguments),
+        "pane" => {
+            if let Some(argument) = arguments.next() {
+                return usage_error(&format!("pane takes no arguments (got \"{argument}\")"));
+            }
+            match environment() {
+                Ok(environment) => pane::run(&environment),
+                Err(code) => code,
+            }
+        }
         "tabbar" => tabbar(arguments),
         "accounts" => accounts::run(arguments),
         "setup" => setup(arguments),

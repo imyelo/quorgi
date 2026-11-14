@@ -23,7 +23,7 @@ use crate::domain::{
     WindowKind,
 };
 use crate::freshness::Freshness;
-use crate::normalise::{format_countdown, format_percent, status_marker};
+use crate::normalise::{format_age, format_countdown, format_percent, status_marker};
 use crate::redact::redact;
 
 /// The only version number this build writes. It grows, it never changes meaning.
@@ -157,21 +157,6 @@ fn reset_column(window: &Window, now: Timestamp) -> String {
     match window.resets_at {
         Some(resets_at) => format_countdown(resets_at.as_second() - now.as_second()),
         None => "--".to_string(),
-    }
-}
-
-/// Staleness in a shape a person reads at a glance: the largest whole unit only, so
-/// twelve minutes of age reads `12m` and not `12m3s`.
-fn format_age(seconds: i64) -> String {
-    let seconds = seconds.max(0);
-    if seconds >= 86_400 {
-        format!("{}d", seconds / 86_400)
-    } else if seconds >= 3_600 {
-        format!("{}h", seconds / 3_600)
-    } else if seconds >= 60 {
-        format!("{}m", seconds / 60)
-    } else {
-        format!("{seconds}s")
     }
 }
 
