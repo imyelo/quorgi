@@ -44,7 +44,74 @@ pub const ACTION_ID: &str = "open";
 pub const ACTION_COMMAND: &str = "quorgi.open";
 
 /// The Herdr key prefix plus the one key this plugin claims.
-pub const KEY: &str = "prefix+g";
+///
+/// `prefix+g` would be the obvious mnemonic, but Herdr 0.9.5 binds `prefix+g` to its
+/// own `goto`, and the built-in wins: a plugin binding on the same key never fires.
+/// `prefix+u` is one of the three free letters in that release (`u`, `f`, `i`).
+pub const KEY: &str = "prefix+u";
+
+/// The `prefix+…` keys Herdr 0.9.5 already binds itself.
+///
+/// Measured against the 0.9.5 binary: every `prefix+<letter>` except `u`, `f` and `i`,
+/// plus the chords below. This list is deliberately only what was measured — a key
+/// missing here is reported as free, so adding guesses would turn doctor's `ok` into
+/// a promise the release does not make.
+pub const BUILTIN_KEYS: &[&str] = &[
+    "prefix+a",
+    "prefix+b",
+    "prefix+c",
+    "prefix+e",
+    "prefix+g",
+    "prefix+h",
+    "prefix+j",
+    "prefix+k",
+    "prefix+l",
+    "prefix+m",
+    "prefix+n",
+    "prefix+o",
+    "prefix+p",
+    "prefix+q",
+    "prefix+r",
+    "prefix+s",
+    "prefix+t",
+    "prefix+v",
+    "prefix+w",
+    "prefix+x",
+    "prefix+z",
+    "prefix+1",
+    "prefix+2",
+    "prefix+3",
+    "prefix+4",
+    "prefix+5",
+    "prefix+6",
+    "prefix+7",
+    "prefix+8",
+    "prefix+9",
+    "prefix+tab",
+    "prefix+shift+tab",
+    "prefix+minus",
+    "prefix+shift+x",
+    "prefix+shift+w",
+    "prefix+shift+t",
+    "prefix+shift+r",
+    "prefix+shift+p",
+    "prefix+shift+n",
+    "prefix+shift+g",
+    "prefix+shift+d",
+    "prefix+shift+h",
+    "prefix+shift+j",
+    "prefix+shift+k",
+    "prefix+shift+l",
+    "prefix+shift+1",
+    "prefix+alt+g",
+    "prefix+alt+1",
+    "prefix+ctrl+k",
+];
+
+/// Whether Herdr 0.9.5 binds `key` to one of its own commands.
+pub fn is_builtin_key(key: &str) -> bool {
+    BUILTIN_KEYS.contains(&key)
+}
 
 /// What the keybinding list shows next to the key.
 pub const KEY_DESCRIPTION: &str = "Open quorgi usage";
@@ -91,6 +158,11 @@ pub fn manifest(binary: &Path, pane: &PaneConfig) -> String {
         width = size(pane.width.as_ref(), DEFAULT_WIDTH),
         height = size(pane.height.as_ref(), DEFAULT_HEIGHT),
     )
+}
+
+/// The effective popup key: `[pane] key` when configured, else the default.
+pub fn binding_key(pane: &PaneConfig) -> &str {
+    pane.key.as_deref().unwrap_or(KEY)
 }
 
 /// The effective popup width, as TOML: cells or a quoted percentage.
@@ -153,7 +225,7 @@ pub(crate) fn quote(value: &str) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{ACTION_COMMAND, MANIFEST_FILE, MIN_HERDR_VERSION, VERSION, manifest, quote};
+    use super::{ACTION_COMMAND, KEY, MANIFEST_FILE, MIN_HERDR_VERSION, VERSION, manifest, quote};
     use crate::config::{PaneConfig, PaneSize};
 
     const BINARY: &str = "/opt/quorgi/bin/quorgi";
@@ -231,6 +303,7 @@ mod tests {
         let pane = PaneConfig {
             width: Some(PaneSize::Cells(110)),
             height: Some(PaneSize::Percent("55%".to_string())),
+            ..PaneConfig::default()
         };
 
         let text = generated(&pane);
@@ -239,6 +312,32 @@ mod tests {
         assert!(text.contains("height = \"55%\"\n"), "{text}");
         assert!(!text.contains("80%"), "{text}");
         assert!(toml_edit::Document::parse(text).is_ok());
+    }
+
+    #[test]
+    fn the_default_key_is_one_herdr_does_not_bind() {
+        assert_eq!(KEY, "prefix+u");
+        assert!(
+            !super::is_builtin_key(KEY),
+            "the default must be a free key, or setup would lose to a built-in"
+        );
+        for free in ["prefix+u", "prefix+f", "prefix+i"] {
+            assert!(!super::is_builtin_key(free), "{free} was measured as free");
+        }
+        for taken in ["prefix+g", "prefix+a", "prefix+tab", "prefix+ctrl+k"] {
+            assert!(super::is_builtin_key(taken), "{taken} is a default");
+        }
+    }
+
+    #[test]
+    fn a_configured_key_overrides_the_default() {
+        let configured = PaneConfig {
+            key: Some("alt+o".to_string()),
+            ..PaneConfig::default()
+        };
+
+        assert_eq!(super::binding_key(&configured), "alt+o");
+        assert_eq!(super::binding_key(&PaneConfig::default()), KEY);
     }
 
     #[test]

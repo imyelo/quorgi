@@ -641,10 +641,15 @@ fn the_target_is_config_then_herdr_config_path_then_xdg() {
         output.stdout
     );
 
+    // The test harness sets HERDR_CONFIG_PATH for isolation; empty means absent,
+    // so this case can still prove that XDG is the fallback.
     let output = run_env(
         home.path(),
         &["setup"],
-        &[("XDG_CONFIG_HOME", xdg.to_str().expect("utf8"))],
+        &[
+            ("HERDR_CONFIG_PATH", ""),
+            ("XDG_CONFIG_HOME", xdg.to_str().expect("utf8")),
+        ],
     );
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert!(
@@ -708,9 +713,10 @@ fn the_dry_run_prints_the_manifest_the_binding_the_link_and_the_open_hint() {
 
     // The keybinding: the entry Herdr reads from config.toml.
     assert!(output.stdout.contains("keybinding:\n"), "{}", output.stdout);
+    let key_line = format!("key = \"{}\"", plugin::KEY);
     for line in [
         "[[keys.command]]",
-        "key = \"prefix+g\"",
+        key_line.as_str(),
         "type = \"plugin_action\"",
         "command = \"quorgi.open\"",
         "description = \"Open quorgi usage\"",
@@ -766,9 +772,10 @@ fn the_dry_run_prints_the_manifest_the_binding_the_link_and_the_open_hint() {
         output.stdout
     );
     assert!(
-        output.stdout.contains(
-            "open: press prefix+g in Herdr, or run `herdr plugin pane open --plugin quorgi --entrypoint pane --placement popup`"
-        ),
+        output.stdout.contains(&format!(
+            "open: press {} in Herdr, or run `herdr plugin pane open --plugin quorgi --entrypoint pane --placement popup`",
+            plugin::KEY
+        )),
         "{}",
         output.stdout
     );
@@ -830,7 +837,10 @@ fn apply_installs_the_manifest_beside_the_tab_bar() {
 
     let written = fs::read_to_string(&target).expect("config");
     assert!(written.contains("[[keys.command]]"), "{written}");
-    assert!(written.contains("key = \"prefix+g\""), "{written}");
+    assert!(
+        written.contains(&format!("key = \"{}\"", plugin::KEY)),
+        "{written}"
+    );
     assert_eq!(written.matches("command = \"quorgi.open\"").count(), 1);
 
     assert_eq!(
@@ -877,6 +887,100 @@ fn a_pane_section_overrides_the_popup_size() {
     assert!(manifest.contains("width = 100\n"), "{manifest}");
     assert!(manifest.contains("height = \"50%\"\n"), "{manifest}");
     assert!(!manifest.contains("width = \"80%\""), "{manifest}");
+}
+
+#[test]
+fn a_pane_key_overrides_the_default_binding() {
+    let home = temp_home();
+    let target = herdr_target(home.path());
+    fs::write(
+        home.path().join("config.toml"),
+        concat!(
+            "[pane]\n",
+            "key = \"alt+o\"\n",
+            "\n",
+            "[tabbar]\n",
+            "trigger_refresh = false\n",
+        ),
+    )
+    .expect("write config");
+
+    let (program, _log) = fake_herdr(home.path(), 0, "");
+    let output = run_env(
+        home.path(),
+        &[
+            "setup",
+            "--apply",
+            "--config",
+            target.to_str().expect("utf8"),
+        ],
+        &[("QUORGI_HERDR", program.to_str().expect("utf8"))],
+    );
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert!(
+        output.stdout.contains("open: press alt+o in Herdr"),
+        "{}",
+        output.stdout
+    );
+    let written = fs::read_to_string(&target).expect("config");
+    assert!(written.contains("key = \"alt+o\"\n"), "{written}");
+    assert!(
+        !written.contains(&format!("key = \"{}\"", plugin::KEY)),
+        "the default must not be written as well: {written}"
+    );
+}
+
+#[test]
+fn apply_rewrites_the_managed_binding_in_place_instead_of_appending() {
+    let home = temp_home();
+    two_accounts(home.path());
+    let target = herdr_target(home.path());
+    fs::create_dir_all(target.parent().expect("parent")).expect("herdr dir");
+
+    let (program, log) = fake_herdr(home.path(), 0, "");
+    let environment = [("QUORGI_HERDR", program.to_str().expect("utf8"))];
+    let arguments = [
+        "setup",
+        "--apply",
+        "--config",
+        target.to_str().expect("utf8"),
+    ];
+
+    let first = run_env(home.path(), &arguments, &environment);
+    assert_eq!(first.code, 0, "stderr: {}", first.stderr);
+    let installed = fs::read_to_string(&target).expect("config");
+
+    // The file as the previous release left it: one managed binding on the built-in
+    // `goto` key, everything else already installed.
+    let current = format!("key = \"{}\"", plugin::KEY);
+    let legacy = installed.replace(&current, "key = \"prefix+g\"");
+    assert_ne!(legacy, installed, "the seed must differ in the key");
+    fs::write(&target, &legacy).expect("seed the old binding");
+
+    let second = run_env(home.path(), &arguments, &environment);
+    assert_eq!(second.code, 0, "stderr: {}", second.stderr);
+
+    let recovered = fs::read_to_string(&target).expect("config");
+    assert_eq!(
+        recovered, installed,
+        "the rewrite must touch no byte besides the key value"
+    );
+    assert_eq!(
+        recovered.matches("command = \"quorgi.open\"").count(),
+        1,
+        "{recovered}"
+    );
+    assert_eq!(
+        recovered.matches(KEYBINDING).count(),
+        1,
+        "a migration rewrites, it never appends: {recovered}"
+    );
+    assert_eq!(
+        reloads(&log),
+        ["server reload-config", "server reload-config"],
+        "a rekeyed binding must be reloaded"
+    );
 }
 
 #[test]

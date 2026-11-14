@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use support::{Server, envelope, run, temp_home};
+use support::{Server, envelope, run, run_env, temp_home};
 
 /// Writes one file under the temporary home and returns its path.
 fn write(home: &Path, name: &str, text: &str) -> PathBuf {
@@ -132,6 +132,18 @@ fn a_healthy_config_is_green_and_says_no_request_was_made() {
         );
     }
 
+    let pairs: Vec<String> = value["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .map(|row| {
+            format!(
+                "{}={}",
+                row["id"].as_str().unwrap_or("?"),
+                row["status"].as_str().unwrap_or("?")
+            )
+        })
+        .collect();
     let statuses: Vec<&str> = value["checks"]
         .as_array()
         .expect("checks")
@@ -142,7 +154,7 @@ fn a_healthy_config_is_green_and_says_no_request_was_made() {
         statuses
             .iter()
             .all(|status| ["ok", "skip"].contains(status)),
-        "a healthy home has nothing to warn about: {statuses:?}"
+        "a healthy home has nothing to warn about: {pairs:?}"
     );
 
     assert_eq!(status(&value, "account.credential"), "ok");
@@ -600,6 +612,118 @@ fn synthetic_jwt(exp: i64) -> String {
         "eyJhbGciOiJub25lIn0.{}.c2lnbmF0dXJl",
         base64url_encode(format!("{{\"exp\":{exp}}}").as_bytes())
     )
+}
+
+// --- Pane keybinding ----------------------------------------------------------
+
+/// Runs `doctor --json` against a Herdr config the test wrote, and returns the report
+/// with its exit code, because both are part of the contract.
+fn pane_keybinding(home: &Path, quorgi_key: Option<&str>, herdr: &str) -> (support::Output, Value) {
+    let mut config = String::new();
+    if let Some(key) = quorgi_key {
+        config.push_str(&format!("[pane]\nkey = \"{key}\"\n"));
+    }
+    write(home, "config.toml", &config);
+
+    let herdr_path = write(home, "herdr/config.toml", herdr);
+    let output = run_env(
+        home,
+        &["doctor", "--json"],
+        &[("HERDR_CONFIG_PATH", herdr_path.to_str().expect("utf8"))],
+    );
+    let value = envelope(&output);
+    (output, value)
+}
+
+// DOC-01
+#[test]
+fn two_bindings_on_one_key_are_a_failure() {
+    let home = temp_home();
+    let herdr = concat!(
+        "[[keys.command]]\n",
+        "key = \"prefix+u\"\n",
+        "command = \"workspace list\"\n",
+        "\n",
+        "[[keys.command]]\n",
+        "key = \"prefix+u\"\n",
+        "type = \"plugin_action\"\n",
+        "command = \"quorgi.open\"\n",
+    );
+
+    let (output, value) = pane_keybinding(home.path(), Some("prefix+u"), herdr);
+
+    assert_eq!(output.code, 1, "stderr: {}", output.stderr);
+    assert_eq!(status(&value, "pane.keybinding"), "fail");
+    let detail = detail(&value, "pane.keybinding");
+    assert!(detail.contains("workspace list"), "{detail}");
+    assert!(detail.contains("Herdr runs one"), "{detail}");
+}
+
+// DOC-01
+#[test]
+fn a_herdr_default_key_is_a_warning_because_the_builtin_wins() {
+    let home = temp_home();
+    let herdr = concat!(
+        "[[keys.command]]\n",
+        "key = \"prefix+g\"\n",
+        "type = \"plugin_action\"\n",
+        "command = \"quorgi.open\"\n",
+    );
+
+    let (output, value) = pane_keybinding(home.path(), Some("prefix+g"), herdr);
+
+    assert_eq!(
+        output.code, 0,
+        "a builtin clash is worth fixing but not broken: {}",
+        output.stderr
+    );
+    assert_eq!(status(&value, "pane.keybinding"), "warn");
+    let detail = detail(&value, "pane.keybinding");
+    assert!(detail.contains("built-in default"), "{detail}");
+    assert!(detail.contains("never fires"), "{detail}");
+    assert!(detail.contains("prefix+u"), "{detail}");
+}
+
+// DOC-01
+#[test]
+fn a_free_key_with_no_competing_binding_is_ok() {
+    let home = temp_home();
+    let herdr = concat!(
+        "[[keys.command]]\n",
+        "key = \"prefix+s\"\n",
+        "command = \"workspace list\"\n",
+        "\n",
+        "[[keys.command]]\n",
+        "key = \"prefix+u\"\n",
+        "type = \"plugin_action\"\n",
+        "command = \"quorgi.open\"\n",
+    );
+
+    let (output, value) = pane_keybinding(home.path(), Some("prefix+u"), herdr);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(status(&value, "pane.keybinding"), "ok");
+    assert!(detail(&value, "pane.keybinding").contains("free"));
+}
+
+// DOC-01
+#[test]
+fn a_binding_can_be_judged_even_when_quorgi_config_names_no_key() {
+    let home = temp_home();
+    let herdr = concat!(
+        "[[keys.command]]\n",
+        "key = \"prefix+u\"\n",
+        "type = \"plugin_action\"\n",
+        "command = \"quorgi.open\"\n",
+    );
+
+    let (output, value) = pane_keybinding(home.path(), None, herdr);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    // The binding in Herdr's file is what fires, so it is judged even when quorgi's
+    // own config never named a key.
+    assert_eq!(status(&value, "pane.keybinding"), "ok");
+    assert!(detail(&value, "pane.keybinding").contains("free"));
 }
 
 fn base64url_encode(bytes: &[u8]) -> String {

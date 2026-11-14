@@ -40,7 +40,9 @@ use quorgi_core::credential::{self, StoredCredential};
 use quorgi_core::doctor::{Check, Report, Verdict};
 use quorgi_core::domain::{Account, CredentialKind, Failure, Status};
 use quorgi_core::paths::Paths;
+use quorgi_core::plugin;
 use quorgi_core::redact::{Redactor, redact};
+use quorgi_core::setup;
 use quorgi_core::state::{StateStore, StoredState};
 use quorgi_core::store::{SnapshotStore, StoredSnapshot};
 use quorgi_providers as providers;
@@ -94,6 +96,7 @@ pub fn run(arguments: impl Iterator<Item = String>) -> ExitCode {
     let accounts = config.as_ref().map(|config| &config.accounts[..]);
 
     file_checks(&paths, accounts, &mut files);
+    config_checks.push(keybinding_check(config.as_ref()));
 
     let mut blocks = Vec::new();
     if let Some(config) = &config {
@@ -225,6 +228,115 @@ fn fields_check(text: &str) -> Check {
         format!(
             "this build ignores {}; a misspelt field has no effect",
             named.join(", ")
+        ),
+    )
+}
+
+/// Whether the key `setup` chose is one the user can actually press.
+///
+/// Two failures are invisible until the popup does not open: another
+/// `[[keys.command]]` in the same file claims the key, or the key is one Herdr already
+/// binds — the built-in wins. `[pane] key` unset means setup has not chosen a key, and
+/// there is nothing to judge.
+fn keybinding_check(config: Option<&Config>) -> Check {
+    const ID: &str = "pane.keybinding";
+
+    // The binding that fires is the one in Herdr's file, so that is what we judge;
+    // quorgi's configured key only tells us whether the file is stale.
+    let configured = config.and_then(|config| config.pane.key.as_deref());
+
+    let path = match super::herdr_config_path(None) {
+        Ok(path) => path,
+        Err(message) => return Check::skip(ID, message),
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Check::skip(
+                ID,
+                format!(
+                    "{} is absent; setup has not written a keybinding",
+                    path.display()
+                ),
+            );
+        }
+        Err(error) => {
+            return Check::skip(ID, format!("cannot read {}: {error}", path.display()));
+        }
+    };
+
+    let bindings = match setup::keybindings(&text, &path) {
+        Ok(bindings) => bindings,
+        Err(error) => return Check::skip(ID, error.detail),
+    };
+    let Some(ours) = bindings
+        .iter()
+        .find(|binding| binding.command.as_deref() == Some(plugin::ACTION_COMMAND))
+    else {
+        return Check::skip(
+            ID,
+            format!(
+                "{} has no [[keys.command]] for {}; run `quorgi setup --apply`",
+                path.display(),
+                plugin::ACTION_COMMAND
+            ),
+        );
+    };
+
+    let Some(key) = ours.key.as_deref() else {
+        return Check::warn(
+            ID,
+            format!(
+                "the {} binding in {} has no key, so nothing can fire it; run `quorgi setup --apply`",
+                plugin::ACTION_COMMAND,
+                path.display()
+            ),
+        );
+    };
+
+    let stale = match configured {
+        Some(configured) if configured != key => format!(
+            " (quorgi's config asks for {configured}, but the file is what fires; run `quorgi setup --apply` to rewrite it)"
+        ),
+        _ => String::new(),
+    };
+
+    if let Some(other) = bindings.iter().find(|binding| {
+        binding.command.as_deref() != Some(plugin::ACTION_COMMAND)
+            && binding.key.as_deref() == Some(key)
+    }) {
+        let owner = other
+            .command
+            .as_deref()
+            .map_or("a binding with no command".to_string(), |command| {
+                format!("command \"{command}\"")
+            });
+        return Check::fail(
+            ID,
+            format!(
+                "{key} is also bound by another [[keys.command]] ({owner}); Herdr runs one of them, so {} may never fire{stale}",
+                plugin::ACTION_COMMAND
+            ),
+        );
+    }
+
+    if plugin::is_builtin_key(key) {
+        return Check::warn(
+            ID,
+            format!(
+                "{key} is a Herdr {} built-in default, so the built-in wins and {} never fires; choose a free key such as {} in [pane] key{stale}",
+                plugin::MIN_HERDR_VERSION,
+                plugin::ACTION_COMMAND,
+                plugin::KEY
+            ),
+        );
+    }
+
+    Check::ok(
+        ID,
+        format!(
+            "{key} is free: no Herdr {} default and no other [[keys.command]] uses it{stale}",
+            plugin::MIN_HERDR_VERSION
         ),
     )
 }

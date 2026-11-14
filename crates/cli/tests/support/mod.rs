@@ -33,6 +33,9 @@ pub fn spawn(home: &Path, arguments: &[&str]) -> Child {
     Command::new(env!("CARGO_BIN_EXE_quorgi"))
         .args(arguments)
         .env("QUORGI_HOME", home)
+        // Herdr's config must never be the developer's own: a test that reads it
+        // inherits whatever bindings that machine happens to have.
+        .env("HERDR_CONFIG_PATH", home.join("herdr").join("config.toml"))
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_CACHE_HOME")
         .env_remove("XDG_STATE_HOME")
@@ -63,6 +66,9 @@ pub fn run_with(home: &Path, arguments: &[&str], environment: &[(&str, &Path)]) 
     command
         .args(arguments)
         .env("QUORGI_HOME", home)
+        // Herdr's config must never be the developer's own: a test that reads it
+        // inherits whatever bindings that machine happens to have.
+        .env("HERDR_CONFIG_PATH", home.join("herdr").join("config.toml"))
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_CACHE_HOME")
         .env_remove("XDG_STATE_HOME");
@@ -80,6 +86,9 @@ pub fn run_env(home: &Path, arguments: &[&str], environment: &[(&str, &str)]) ->
     command
         .args(arguments)
         .env("QUORGI_HOME", home)
+        // Herdr's config must never be the developer's own: a test that reads it
+        // inherits whatever bindings that machine happens to have.
+        .env("HERDR_CONFIG_PATH", home.join("herdr").join("config.toml"))
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_CACHE_HOME")
         .env_remove("XDG_STATE_HOME");

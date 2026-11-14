@@ -35,15 +35,17 @@ pub struct Config {
     pub pane: PaneConfig,
 }
 
-/// `[pane]`: the popup size Herdr is asked for.
+/// `[pane]`: the popup size and the key that opens it.
 ///
-/// Both keys are optional; absent means the size `setup` writes into the plugin
-/// manifest by default. A width and height here override it, so a person who wants
-/// a taller popup edits quorgi's config instead of the generated manifest.
+/// Every key is optional; absent means the value `setup` writes by default. A width
+/// and height here override the manifest, and a key overrides the keybinding, so a
+/// person edits quorgi's config instead of the generated files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PaneConfig {
     pub width: Option<PaneSize>,
     pub height: Option<PaneSize>,
+    /// The key Herdr binds to `quorgi.open`, such as `prefix+u`.
+    pub key: Option<String>,
 }
 
 /// A popup dimension: cells, or a percentage of the terminal.
@@ -717,19 +719,138 @@ fn parse_pane(
         match key {
             "width" => pane.width = Some(pane_size(text, path, &field, setting)?),
             "height" => pane.height = Some(pane_size(text, path, &field, setting)?),
+            "key" => pane.key = Some(pane_key(text, path, &field, setting)?),
             other => {
                 return Err(invalid(
                     text,
                     path,
                     &field,
                     item_span(setting),
-                    format!("unknown setting \"{other}\"; expected width or height"),
+                    format!("unknown setting \"{other}\"; expected width, height or key"),
                 ));
             }
         }
     }
 
     Ok(pane)
+}
+
+/// The modifiers Herdr understands before the key itself.
+///
+/// Kept as a small vocabulary rather than "anything before the last `+`": a misspelt
+/// modifier would otherwise be written into Herdr's config and never fire.
+const MODIFIERS: &[&str] = &[
+    "prefix", "ctrl", "control", "alt", "opt", "option", "shift", "super", "cmd", "command", "meta",
+];
+
+/// Named keys, besides a single character, that a binding may end with.
+const KEY_NAMES: &[&str] = &[
+    "tab",
+    "space",
+    "enter",
+    "return",
+    "esc",
+    "escape",
+    "backspace",
+    "delete",
+    "insert",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "up",
+    "down",
+    "left",
+    "right",
+    "minus",
+    "plus",
+    "comma",
+    "period",
+    "slash",
+    "backslash",
+    "semicolon",
+    "quote",
+    "backtick",
+];
+
+/// Reads `pane.key`: modifiers joined by `+`, then one character or a named key.
+///
+/// Modifiers and key names are stored lowercase, which is how Herdr spells them; a
+/// single-character key keeps the case the user wrote. A value that could never bind
+/// — no modifier, an unknown one, a repeated one, an empty segment — is rejected here,
+/// where the line can be named, rather than written into Herdr's config silently.
+fn pane_key(text: &str, path: &Path, field: &str, item: &Item) -> Result<String, ConfigError> {
+    let span = item_span(item);
+    let expected = "expected a key such as \"prefix+u\" or \"ctrl+alt+x\"";
+
+    let Some(value) = item.as_str().map(str::trim) else {
+        return Err(invalid(text, path, field, span, expected));
+    };
+    let parts: Vec<&str> = value.split('+').collect();
+    if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
+        return Err(invalid(text, path, field, span, expected));
+    }
+
+    let (key, modifiers) = parts.split_last().expect("at least two parts");
+    let mut seen: Vec<String> = Vec::with_capacity(modifiers.len());
+    for modifier in modifiers {
+        let name = modifier.to_ascii_lowercase();
+        if !MODIFIERS.contains(&name.as_str()) {
+            return Err(invalid(
+                text,
+                path,
+                field,
+                span,
+                format!(
+                    "unknown modifier \"{modifier}\"; expected one of: {}",
+                    MODIFIERS.join(", ")
+                ),
+            ));
+        }
+        if seen.contains(&name) {
+            return Err(invalid(
+                text,
+                path,
+                field,
+                span,
+                format!("modifier \"{modifier}\" appears twice"),
+            ));
+        }
+        seen.push(name);
+    }
+
+    let mut characters = key.chars();
+    let single = match (characters.next(), characters.next()) {
+        (Some(character), None) => Some(character),
+        _ => None,
+    };
+    let key = match single {
+        Some(character) if !character.is_whitespace() => character.to_string(),
+        Some(character) => {
+            return Err(invalid(
+                text,
+                path,
+                field,
+                span,
+                format!("a key must not be whitespace, got \"{character}\""),
+            ));
+        }
+        None if KEY_NAMES.contains(&key.to_ascii_lowercase().as_str()) => key.to_ascii_lowercase(),
+        None => {
+            return Err(invalid(
+                text,
+                path,
+                field,
+                span,
+                format!(
+                    "expected a single character or a named key such as {}",
+                    KEY_NAMES[..6].join(", ")
+                ),
+            ));
+        }
+    };
+
+    Ok(format!("{}+{key}", seen.join("+")))
 }
 
 /// Reads one popup dimension: cells, or a percentage such as `"80%"`.
@@ -1558,6 +1679,7 @@ provider = "codex"
         assert_eq!(config.pane, super::PaneConfig::default());
         assert_eq!(config.pane.width, None);
         assert_eq!(config.pane.height, None);
+        assert_eq!(config.pane.key, None);
     }
 
     #[test]
@@ -1571,6 +1693,42 @@ provider = "codex"
             config.pane.height,
             Some(super::PaneSize::Percent("55%".to_string()))
         );
+    }
+
+    #[test]
+    fn a_pane_key_is_read_and_normalised() {
+        for (text, expected) in [
+            ("[pane]\nkey = \"prefix+u\"\n", "prefix+u"),
+            ("[pane]\nkey = \"ctrl+alt+x\"\n", "ctrl+alt+x"),
+            ("[pane]\nkey = \"Prefix+Tab\"\n", "prefix+tab"),
+            ("[pane]\nkey = \"prefix+1\"\n", "prefix+1"),
+            ("[pane]\nkey = \"prefix+minus\"\n", "prefix+minus"),
+        ] {
+            let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+            assert_eq!(config.pane.key.as_deref(), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_key_herdr_could_never_bind_is_rejected_at_its_line() {
+        for (text, detail) in [
+            ("[pane]\nkey = \"g\"\n", "expected a key"),
+            ("[pane]\nkey = \"prefix+\"\n", "expected a key"),
+            ("[pane]\nkey = \"+u\"\n", "expected a key"),
+            ("[pane]\nkey = \"hyper+u\"\n", "unknown modifier"),
+            ("[pane]\nkey = \"ctrl+ctrl+x\"\n", "appears twice"),
+            ("[pane]\nkey = \"prefix+unknown\"\n", "named key"),
+            ("[pane]\nkey = \"prefix+ \"\n", "expected a key"),
+            ("[pane]\nkey = 7\n", "expected a key"),
+            ("[pane]\nkey = \"\"\n", "expected a key"),
+        ] {
+            let error = parse(text, config_path(), PROVIDERS).expect_err("bad key");
+
+            assert_eq!(error.field, "pane.key", "{text}");
+            assert_eq!(error.line, 2, "{text}");
+            assert!(error.detail.contains(detail), "{text}: {}", error.detail);
+        }
     }
 
     #[test]

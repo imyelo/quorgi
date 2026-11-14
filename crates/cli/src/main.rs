@@ -327,8 +327,9 @@ fn entries<'a>(
 /// Without `--apply` this is a dry run: it prints the target, the resolved binary,
 /// both config entries, the complete plugin manifest, the link command and a preview
 /// rendered by the tab bar itself, and touches nothing. With `--apply` it backs each
-/// file up, writes the tab bar entry in place and appends the keybinding (never a
-/// second copy), writes the manifest atomically, and asks Herdr to link the plugin.
+/// file up, writes the tab bar entry in place, writes the keybinding — rewriting the
+/// key of an existing `quorgi.open` entry rather than appending a second one — writes
+/// the manifest atomically, and asks Herdr to link the plugin.
 ///
 /// The reload runs only after `config.toml` changed: a run that changes nothing is
 /// finished. When it fails its stderr is reported and the exit code is non-zero, but
@@ -358,6 +359,7 @@ fn setup(arguments: impl Iterator<Item = String>) -> ExitCode {
         .unwrap_or_else(|| Paths::from_env().config_dir().join(plugin::DIRECTORY));
     let manifest_path = plugin_dir.join(plugin::MANIFEST_FILE);
     let pane = pane_config();
+    let key = plugin::binding_key(&pane).to_string();
     let manifest = plugin::manifest(&binary, &pane);
 
     let existing = match std::fs::read_to_string(&target) {
@@ -372,7 +374,7 @@ fn setup(arguments: impl Iterator<Item = String>) -> ExitCode {
     };
     // The keybinding is planned on the tab bar's output, so one write carries both
     // edits and the file is never left with only half the installation.
-    let keybinding_plan = match setup::plan_keybinding(&tabbar_plan.text, &target) {
+    let keybinding_plan = match setup::plan_keybinding(&tabbar_plan.text, &key, &target) {
         Ok(plan) => plan,
         Err(error) => return fail(&error.to_string()),
     };
@@ -539,6 +541,12 @@ fn parse_setup(arguments: impl Iterator<Item = String>) -> Result<SetupArgs, Exi
 /// it the server reads `$XDG_CONFIG_HOME/herdr/config.toml`, falling back to
 /// `~/.config/herdr/config.toml`.
 fn herdr_target(explicit: Option<PathBuf>) -> Result<PathBuf, ExitCode> {
+    herdr_config_path(explicit).map_err(|message| fail(&message))
+}
+
+/// The same resolution as [`herdr_target`], with a message instead of an exit code,
+/// so `doctor` can report a missing path as a check rather than a usage error.
+pub(crate) fn herdr_config_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
         return Ok(path);
     }
@@ -553,7 +561,7 @@ fn herdr_target(explicit: Option<PathBuf>) -> Result<PathBuf, ExitCode> {
             .join(".config")
             .join("herdr")
             .join("config.toml")),
-        None => Err(fail("cannot locate the Herdr config; pass --config <path>")),
+        None => Err("cannot locate the Herdr config; pass --config <path>".to_string()),
     }
 }
 
@@ -561,15 +569,15 @@ fn non_empty_var(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
-/// The popup size from quorgi's own config. A config this build cannot read only
-/// costs the override: the manifest still gets the defaults.
+/// The popup size and key from quorgi's own config. A config this build cannot read
+/// only costs the overrides: the manifest and the keybinding still get the defaults.
 fn pane_config() -> config::PaneConfig {
     let paths = Paths::from_env();
     match config::load(&paths.config_file(), PROVIDER_IDS) {
         Ok(Some(config)) => config.pane,
         Ok(None) => config::PaneConfig::default(),
         Err(error) => {
-            eprintln!("hint: popup size falls back to the defaults: {error}");
+            eprintln!("hint: the popup size and key fall back to the defaults: {error}");
             config::PaneConfig::default()
         }
     }
@@ -617,7 +625,7 @@ fn print_plan(installation: &Installation<'_>) {
     );
     println!(
         "open: press {} in Herdr, or run `herdr plugin pane open --plugin {} --entrypoint {} --placement popup`",
-        plugin::KEY,
+        plugin::binding_key(installation.pane),
         plugin::ID,
         plugin::PANE_ID
     );

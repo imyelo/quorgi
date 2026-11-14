@@ -6,7 +6,9 @@
 //! used to validate the file and to find spans, not to rewrite it.
 //!
 //! The keybinding is an array-of-tables entry appended at the end of the file, and it
-//! is found by its `command` value, so a second run adds nothing.
+//! is found by its `command` value, so a second run adds nothing. When the key changed
+//! — the default moved from `prefix+g` to `prefix+u`, and `[pane] key` can move it
+//! again — the existing entry's `key` value is rewritten where it stands.
 //!
 //! Planning is pure. Backup, atomic rename and the Herdr reload belong to the caller,
 //! so a dry run cannot touch a file.
@@ -18,7 +20,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
-use toml_edit::{Array, Document, Item, Value};
+use toml_edit::{Array, ArrayOfTables, Document, Item, Table, Value};
 
 use crate::atomic;
 
@@ -130,27 +132,25 @@ pub fn plan(existing: &str, command: &str, path: &Path) -> Result<Plan, SetupErr
     Ok(plan)
 }
 
-/// Plans the `[[keys.command]]` entry that opens the popup from a key.
+/// Plans the `[[keys.command]]` entry that opens the popup from `key`.
 ///
 /// The entry is appended at the end of the file, which is the one position that
 /// cannot disturb an existing document: an array-of-tables header starts a new table
-/// wherever it appears. A file that already has an entry with this command — whether
-/// this command wrote it or a person did — is left byte for byte as it is.
-pub fn plan_keybinding(existing: &str, path: &Path) -> Result<Plan, SetupError> {
+/// wherever it appears. A file that already has an entry with this command is not
+/// appended to again: when its `key` differs from `key`, only that value is rewritten
+/// in place, so a migration touches neither the surrounding lines nor a user's other
+/// bindings.
+pub fn plan_keybinding(existing: &str, key: &str, path: &Path) -> Result<Plan, SetupError> {
     let document: Document<String> = Document::parse(existing.to_owned()).map_err(|error| {
         let offset = error.span().map(|span| span.start).unwrap_or(0);
         SetupError::new(path, line_of(existing, offset), error.message())
     })?;
 
     let newline = newline_of(existing);
-    let block = keybinding_block(newline);
+    let block = keybinding_block(key, newline);
 
-    if keybinding_installed(existing, &document, path)? {
-        return Ok(Plan {
-            changed: false,
-            text: existing.to_string(),
-            snippet: block.trim_end().to_string(),
-        });
+    if let Some(entry) = owned_binding(existing, &document, path)? {
+        return rewrite_keybinding(existing, entry, key, newline, path);
     }
 
     // A blank line separates the new table from whatever the file ends with.
@@ -174,43 +174,229 @@ pub fn plan_keybinding(existing: &str, path: &Path) -> Result<Plan, SetupError> 
     })
 }
 
-/// Looks for an entry Herdr would invoke as this plugin's action.
+/// One `[[keys.command]]` entry as Herdr reads it.
 ///
-/// The command is the identity, not the key: a person who rebound `quorgi.open` keeps
-/// their key, and a second run does not add a competing entry.
-fn keybinding_installed(
-    existing: &str,
-    document: &Document<String>,
+/// The reader exists so `doctor` judges the same entries `setup` writes, with the key
+/// taken from the value rather than re-parsed from the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyBinding {
+    pub key: Option<String>,
+    pub command: Option<String>,
+}
+
+/// Reads every `[[keys.command]]` entry, in file order.
+pub fn keybindings(text: &str, path: &Path) -> Result<Vec<KeyBinding>, SetupError> {
+    let document: Document<String> = Document::parse(text.to_owned()).map_err(|error| {
+        let offset = error.span().map(|span| span.start).unwrap_or(0);
+        SetupError::new(path, line_of(text, offset), error.message())
+    })?;
+
+    let Some(entries) = command_tables(text, &document, path)? else {
+        return Ok(Vec::new());
+    };
+
+    Ok(entries
+        .iter()
+        .map(|entry| KeyBinding {
+            key: entry.get("key").and_then(Item::as_str).map(str::to_string),
+            command: entry
+                .get("command")
+                .and_then(Item::as_str)
+                .map(str::to_string),
+        })
+        .collect())
+}
+
+/// The `[[keys.command]]` tables, or `None` when the file has no `keys.command` key.
+fn command_tables<'a>(
+    text: &str,
+    document: &'a Document<String>,
     path: &Path,
-) -> Result<bool, SetupError> {
+) -> Result<Option<&'a ArrayOfTables>, SetupError> {
     let Some(keys) = document.as_table().get("keys") else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(table) = keys.as_table() else {
         return Err(SetupError::new(
             path,
-            item_line(existing, keys),
+            item_line(text, keys),
             "expected a `[keys]` table",
         ));
     };
     let Some(item) = table.get("command") else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(entries) = item.as_array_of_tables() else {
         return Err(SetupError::new(
             path,
-            item_line(existing, item),
+            item_line(text, item),
             "expected an array of tables (`[[keys.command]]`)",
         ));
     };
 
-    Ok(entries.iter().any(|entry| {
+    Ok(Some(entries))
+}
+
+/// The entry Herdr would invoke as this plugin's action, found by its command.
+fn owned_binding<'a>(
+    text: &str,
+    document: &'a Document<String>,
+    path: &Path,
+) -> Result<Option<&'a Table>, SetupError> {
+    let Some(entries) = command_tables(text, document, path)? else {
+        return Ok(None);
+    };
+
+    Ok(entries.iter().find(|entry| {
         entry.get("command").and_then(Item::as_str) == Some(crate::plugin::ACTION_COMMAND)
     }))
 }
 
+/// Rewrites the `key` value of an existing entry, or adds the line when it has none.
+fn rewrite_keybinding(
+    existing: &str,
+    entry: &Table,
+    key: &str,
+    newline: &str,
+    path: &Path,
+) -> Result<Plan, SetupError> {
+    let header = entry
+        .span()
+        .ok_or_else(|| SetupError::new(path, 1, "the keybinding has no source span to edit"))?;
+    let start = header.start.min(existing.len());
+    let body = entry_body_range(existing, &header);
+
+    let quoted = format!("\"{}\"", crate::plugin::quote(key));
+
+    let (edit, snippet) = match key_value_span(existing, body.clone()) {
+        Some(value) => {
+            let mut snippet = existing[start..body.end].to_string();
+            snippet.replace_range(value.start - start..value.end - start, &quoted);
+            (
+                Edit {
+                    start: value.start,
+                    end: value.end,
+                    text: quoted.clone(),
+                },
+                snippet,
+            )
+        }
+        // A hand-written entry can arrive without a key; the header line is where it
+        // belongs, before the other fields.
+        None => {
+            // A header with no newline at end of file still needs one.
+            let prefix = if body.start == existing.len() && !existing.ends_with('\n') {
+                newline
+            } else {
+                ""
+            };
+            let line = format!("{prefix}key = {quoted}{newline}");
+            let mut snippet = existing[start..body.start].to_string();
+            snippet.push_str(&line);
+            snippet.push_str(&existing[body.start..body.end]);
+            (
+                Edit {
+                    start: body.start,
+                    end: body.start,
+                    text: line,
+                },
+                snippet,
+            )
+        }
+    };
+
+    let text = splice(existing, vec![edit]);
+    validate(&text, path)?;
+
+    Ok(Plan {
+        changed: text != existing,
+        text,
+        snippet: snippet.trim_end().to_string(),
+    })
+}
+
+/// The byte range of a table's body: after its header line, up to the next header.
+///
+/// `toml_edit` records an array-of-tables entry's span as the header alone, so the
+/// fields have to be bounded by hand. A line that starts with `[` at the left margin
+/// begins either a `[table]` or a `[[table]]` and is never part of this entry.
+fn entry_body_range(text: &str, header: &Range<usize>) -> Range<usize> {
+    let start = text[header.end.min(text.len())..]
+        .find('\n')
+        .map_or(text.len(), |offset| header.end + offset + 1);
+
+    let mut offset = start;
+    for line in text[start..].split_inclusive('\n') {
+        if line.trim_start().starts_with('[') {
+            return start..offset;
+        }
+        offset += line.len();
+    }
+
+    start..text.len()
+}
+
+/// The key value inside a `key = …` line, whether the name is bare or quoted.
+fn key_value_span(text: &str, body: Range<usize>) -> Option<Range<usize>> {
+    let mut offset = body.start;
+    for line in text[body].split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+
+        let content = line.trim_end_matches('\n').trim_end_matches('\r');
+        let trimmed = content.trim_start();
+        let indent = content.len() - trimmed.len();
+        let names_key = ["key", "\"key\"", "'key'"].iter().any(|name| {
+            trimmed
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with(['=', ' ', '\t']))
+        });
+        if !names_key {
+            continue;
+        }
+        let Some(equals) = trimmed.find('=') else {
+            continue;
+        };
+        let after = &trimmed[equals + 1..];
+        let value_start = start + indent + equals + 1 + (after.len() - after.trim_start().len());
+        let line_end = start + content.len();
+        let value = &text[value_start..line_end];
+
+        return value_length(value).map(|length| value_start..value_start + length);
+    }
+
+    None
+}
+
+/// How many bytes the TOML value starting at `value` occupies.
+///
+/// Strings are scanned so a `#` inside them is not mistaken for a comment; any other
+/// value ends at a comment or the end of the line.
+fn value_length(value: &str) -> Option<usize> {
+    let bytes = value.as_bytes();
+    match bytes.first() {
+        Some(b'"') => {
+            let mut escaped = false;
+            for (index, byte) in bytes.iter().enumerate().skip(1) {
+                match byte {
+                    b'\\' if !escaped => escaped = true,
+                    b'"' if !escaped => return Some(index + 1),
+                    _ => escaped = false,
+                }
+            }
+            None
+        }
+        Some(b'\'') => value[1..].find('\'').map(|index| index + 2),
+        Some(_) => {
+            let end = value.find('#').unwrap_or(value.len());
+            Some(value[..end].trim_end().len())
+        }
+        None => None,
+    }
+}
+
 /// The keybinding to insert, as its own block.
-fn keybinding_block(newline: &str) -> String {
+fn keybinding_block(key: &str, newline: &str) -> String {
     format!(
         "{KEYBINDING_MARKER}{newline}\
          [[keys.command]]{newline}\
@@ -218,7 +404,7 @@ fn keybinding_block(newline: &str) -> String {
          type = \"plugin_action\"{newline}\
          command = \"{}\"{newline}\
          description = \"{}\"{newline}",
-        crate::plugin::quote(crate::plugin::KEY),
+        crate::plugin::quote(key),
         crate::plugin::quote(crate::plugin::ACTION_COMMAND),
         crate::plugin::quote(crate::plugin::KEY_DESCRIPTION),
     )
@@ -709,10 +895,11 @@ mod tests {
 
     use jiff::Timestamp;
 
-    use super::{INTERVAL_SECONDS, SEPARATOR, TIMEOUT_SECONDS, apply, plan};
+    use super::{INTERVAL_SECONDS, SEPARATOR, TIMEOUT_SECONDS, apply, keybindings, plan};
 
     const BINARY: &str = "/opt/quorgi/bin/quorgi";
     const PATH: &str = "/tmp/quorgi-setup-test/config.toml";
+    const KEY: &str = "prefix+u";
 
     fn config_path() -> &'static Path {
         Path::new(PATH)
@@ -720,6 +907,10 @@ mod tests {
 
     fn planning(text: &str) -> super::Plan {
         plan(text, &format!("{BINARY} tabbar"), config_path()).expect("a plan")
+    }
+
+    fn keybinding(text: &str) -> super::Plan {
+        super::plan_keybinding(text, KEY, config_path()).expect("a plan")
     }
 
     /// The exact bytes the plan inserts, so a test can prove nothing else moved.
@@ -1069,7 +1260,7 @@ mod tests {
     fn the_keybinding_is_appended_with_the_plugin_action() {
         let text = "[keys]\nprefix = \"ctrl+b\"\n";
 
-        let plan = super::plan_keybinding(text, config_path()).expect("a plan");
+        let plan = keybinding(text);
 
         assert!(plan.changed);
         assert!(plan.text.starts_with(text), "{}", plan.text);
@@ -1080,7 +1271,7 @@ mod tests {
         );
         for line in [
             "[[keys.command]]",
-            "key = \"prefix+g\"",
+            "key = \"prefix+u\"",
             "type = \"plugin_action\"",
             "command = \"quorgi.open\"",
             "description = \"Open quorgi usage\"",
@@ -1097,17 +1288,16 @@ mod tests {
 
     #[test]
     fn a_second_keybinding_plan_changes_nothing() {
-        let first =
-            super::plan_keybinding("[keys]\nprefix = \"ctrl+b\"\n", config_path()).expect("a plan");
+        let first = keybinding("[keys]\nprefix = \"ctrl+b\"\n");
 
-        let second = super::plan_keybinding(&first.text, config_path()).expect("a plan");
+        let second = keybinding(&first.text);
 
         assert!(!second.changed, "the binding would be added twice");
         assert_eq!(second.text, first.text);
     }
 
     #[test]
-    fn an_existing_quorgi_binding_keeps_the_key_the_user_chose() {
+    fn an_existing_binding_with_the_same_key_is_left_alone() {
         let text = concat!(
             "[keys]\n",
             "prefix = \"ctrl+b\"\n",
@@ -1119,10 +1309,57 @@ mod tests {
             "description = \"mine\"\n",
         );
 
-        let plan = super::plan_keybinding(text, config_path()).expect("a plan");
+        let plan = keybinding(text);
 
         assert!(!plan.changed, "{}", plan.text);
         assert_eq!(plan.text, text);
+    }
+
+    #[test]
+    fn an_existing_binding_is_rekeyed_in_place() {
+        let text = concat!(
+            "# keep this comment\n",
+            "[keys]\n",
+            "prefix = \"ctrl+b\"\n",
+            "\n",
+            "[[keys.command]]\n",
+            "key = \"prefix+g\"\n",
+            "type = \"plugin_action\"\n",
+            "command = \"quorgi.open\"\n",
+            "description = \"Open quorgi usage\"\n",
+        );
+
+        let plan = keybinding(text);
+
+        assert!(plan.changed);
+        assert_eq!(
+            plan.text,
+            text.replace("key = \"prefix+g\"", "key = \"prefix+u\""),
+            "only the key value may move"
+        );
+        assert_eq!(plan.text.matches("[[keys.command]]").count(), 1);
+    }
+
+    #[test]
+    fn a_hand_written_binding_without_a_key_gains_one_below_its_header() {
+        let text = concat!(
+            "[keys]\n",
+            "\n",
+            "[[keys.command]]\n",
+            "type = \"plugin_action\"\n",
+            "command = \"quorgi.open\"\n",
+        );
+
+        let plan = keybinding(text);
+
+        assert!(plan.changed);
+        assert!(
+            plan.text.contains("[[keys.command]]\nkey = \"prefix+u\"\n"),
+            "the key belongs directly below the header: {}",
+            plan.text
+        );
+        assert_eq!(plan.text.matches("[[keys.command]]").count(), 1);
+        assert!(toml_edit::Document::parse(&plan.text).is_ok());
     }
 
     #[test]
@@ -1141,7 +1378,7 @@ mod tests {
             "command = \"top\"\n",
         );
 
-        let plan = super::plan_keybinding(text, config_path()).expect("a plan");
+        let plan = keybinding(text);
 
         assert!(plan.changed);
         assert!(plan.text.starts_with(text), "{}", plan.text);
@@ -1152,8 +1389,7 @@ mod tests {
 
     #[test]
     fn a_file_without_a_final_newline_still_gets_a_separate_block() {
-        let plan =
-            super::plan_keybinding("[keys]\nprefix = \"ctrl+b\"", config_path()).expect("a plan");
+        let plan = keybinding("[keys]\nprefix = \"ctrl+b\"");
 
         assert!(
             plan.text.contains("\n\n# quorgi-managed keybinding\n"),
@@ -1165,7 +1401,7 @@ mod tests {
 
     #[test]
     fn a_keys_command_that_is_not_an_array_of_tables_is_rejected() {
-        let error = super::plan_keybinding("[keys]\ncommand = \"oops\"\n", config_path())
+        let error = super::plan_keybinding("[keys]\ncommand = \"oops\"\n", KEY, config_path())
             .expect_err("wrong shape");
 
         assert!(
@@ -1176,8 +1412,38 @@ mod tests {
     }
 
     #[test]
+    fn keybindings_reports_each_entry_in_file_order() {
+        let text = concat!(
+            "[[keys.command]]\n",
+            "key = \"prefix+s\"\n",
+            "command = \"workspace list\"\n",
+            "\n",
+            "[[keys.command]]\n",
+            "key = \"prefix+u\"\n",
+            "type = \"plugin_action\"\n",
+            "command = \"quorgi.open\"\n",
+        );
+
+        let bindings = keybindings(text, config_path()).expect("bindings");
+
+        assert_eq!(
+            bindings,
+            [
+                super::KeyBinding {
+                    key: Some("prefix+s".to_string()),
+                    command: Some("workspace list".to_string()),
+                },
+                super::KeyBinding {
+                    key: Some(KEY.to_string()),
+                    command: Some("quorgi.open".to_string()),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn a_file_without_a_keys_table_needs_no_header_only_the_block() {
-        let plan = super::plan_keybinding("", config_path()).expect("a plan");
+        let plan = keybinding("");
 
         assert!(
             plan.text.starts_with("[[keys.command]]")
