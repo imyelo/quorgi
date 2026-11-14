@@ -23,7 +23,7 @@ use crate::domain::{
     WindowKind,
 };
 use crate::freshness::Freshness;
-use crate::normalise::format_countdown;
+use crate::normalise::{format_countdown, format_percent, status_marker};
 use crate::redact::redact;
 
 /// The only version number this build writes. It grows, it never changes meaning.
@@ -84,7 +84,10 @@ pub fn render_text_at_with<S: Borrow<Snapshot>>(
         let snapshot = snapshot.borrow();
         let name = label(snapshot).unwrap_or_else(|| snapshot.account.as_str().to_string());
         let freshness = Freshness::measure(snapshot.observed_at, now, ttl_secs(snapshot));
-        let mut markers = status_marker(snapshot.status);
+        let mut markers: Vec<String> = status_marker(snapshot.status)
+            .map(str::to_string)
+            .into_iter()
+            .collect();
         if freshness.stale
             && let Some(age) = freshness.age_secs
         {
@@ -128,31 +131,10 @@ fn push_marker(out: &mut String, marker: &str) {
 }
 
 /// The word a person needs when a line is not plain `ok`. Empty when it is.
-fn status_marker(status: Status) -> Vec<String> {
-    match status {
-        Status::Ok => Vec::new(),
-        Status::Unauthenticated => vec!["auth!".to_string()],
-        Status::RateLimited => vec!["⏳".to_string()],
-        Status::Unavailable => vec!["!".to_string()],
-        Status::Misconfigured => vec!["cfg!".to_string()],
-    }
-}
-
-/// The remaining side, because the product answers "how much is left" (`58%`),
-/// rounded to one decimal place so a provider's long float does not become a long
-/// column. Absent stays absent.
+/// The remaining side, because the product answers "how much is left" (`58%`).
+/// Absent stays absent.
 fn percent(value: Option<f64>) -> String {
-    match value {
-        Some(value) if value.is_finite() => {
-            let rounded = (value * 10.0).round() / 10.0;
-            if rounded.fract() == 0.0 {
-                format!("{}%", rounded as i64)
-            } else {
-                format!("{rounded:.1}%")
-            }
-        }
-        _ => "--".to_string(),
-    }
+    format_percent(value).unwrap_or_else(|| "--".to_string())
 }
 
 /// The countdown for a recurring window, the span for an allowance.

@@ -2,12 +2,13 @@
 //!
 //! `refresh` fetches one account (or all enabled accounts), normalises the answer
 //! and writes a snapshot. `get` refreshes by default and reads the same snapshots,
-//! while `get --cached-only` never opens a socket.
+//! while `get --cached-only` never opens a socket. `tabbar` only ever reads them: it
+//! is the surface that must stay fast and offline.
 //!
-//! Both commands go through the coordinator, which owns the per-account lock, the
-//! minimum interval and the failure backoff. One command invocation is a sequence of
-//! independent per-account decisions: one account's lock or backoff never delays
-//! another's output.
+//! The first two commands go through the coordinator, which owns the per-account
+//! lock, the minimum interval and the failure backoff. One command invocation is a
+//! sequence of independent per-account decisions: one account's lock or backoff never
+//! delays another's output.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -25,10 +26,11 @@ use quorgi_core::paths::Paths;
 use quorgi_core::redact::redact;
 use quorgi_core::state::StateStore;
 use quorgi_core::store::SnapshotStore;
+use quorgi_core::tabbar;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
-use quorgi_providers::{PROVIDER_IDS, codex};
+use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch};
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi tabbar";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -39,6 +41,7 @@ fn main() -> ExitCode {
     match command.as_str() {
         "get" => get(arguments),
         "refresh" => refresh(arguments),
+        "tabbar" => tabbar(arguments),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -187,6 +190,69 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+/// The one-line tab bar: stored snapshots, formatted, in one fixed width.
+///
+/// No lock, no HTTP client and no credential: this command runs every few seconds
+/// inside a host's status bar, so it may read files and compute, nothing more. Every
+/// data state — no config, no snapshot, every account failed, every account stale —
+/// is a successful run with whatever the line can say.
+fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
+    if let Some(argument) = arguments.into_iter().next() {
+        return usage_error(&format!("tabbar takes no arguments (got \"{argument}\")"));
+    }
+
+    let environment = match environment() {
+        Ok(environment) => environment,
+        Err(code) => return code,
+    };
+    let config = &environment.config;
+
+    // `[tabbar] accounts` is a subset in its own order; without it, every enabled
+    // account in declaration order. Disabled accounts are never shown.
+    let accounts: Vec<&Account> = match &config.tabbar.accounts {
+        Some(ids) => ids
+            .iter()
+            .filter_map(|id| {
+                config
+                    .accounts
+                    .iter()
+                    .find(|account| account.id.as_str() == id)
+            })
+            .filter(|account| account.enabled)
+            .collect(),
+        None => config
+            .accounts
+            .iter()
+            .filter(|account| account.enabled)
+            .collect(),
+    };
+
+    // One read per account, and nothing else: a snapshot that is not there stays
+    // absent, so the renderer can skip the account instead of inventing a value.
+    let snapshots: Vec<Option<Snapshot>> = accounts
+        .iter()
+        .map(|account| environment.store.load(&account.id))
+        .collect();
+
+    let entries: Vec<tabbar::Entry<'_>> = accounts
+        .iter()
+        .zip(&snapshots)
+        .map(|(account, snapshot)| tabbar::Entry {
+            label: &account.label,
+            provider: account.provider.as_str(),
+            snapshot: snapshot.as_ref(),
+            ttl_secs: policy(config, account).map(|policy| policy.ttl_secs),
+        })
+        .collect();
+
+    println!(
+        "{}",
+        tabbar::render(&entries, &config.tabbar, Timestamp::now())
+    );
+
+    ExitCode::SUCCESS
+}
+
 /// The per-account loop both commands share: policy lookup, the refresh decision,
 /// diagnostics and the report the printer needs.
 ///
@@ -309,12 +375,12 @@ fn attempt(
     now: Timestamp,
 ) -> Result<Observation, Failure> {
     let credential = credential::resolve(&account.credential, secrets, now)?;
-    let context = codex::FetchContext {
+    let context = FetchContext {
         http,
         now,
         credential: &credential,
     };
-    codex::fetch(account, &context)
+    fetch(account, &context)
 }
 
 fn selected<'a>(config: &'a Config, requested: Option<&str>) -> Result<Vec<&'a Account>, ExitCode> {

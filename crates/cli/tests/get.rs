@@ -139,7 +139,7 @@ fn an_unknown_provider_names_the_field_the_value_and_the_line() {
     let home = temp_home();
     let path = write_config(
         home.path(),
-        "[[accounts]]\nid = \"glm-work\"\nprovider = \"zai\"\n",
+        "[[accounts]]\nid = \"glm-work\"\nprovider = \"unregistered\"\n",
     );
 
     let output = run(home.path(), &["get", "--json"]);
@@ -161,7 +161,11 @@ fn an_unknown_provider_names_the_field_the_value_and_the_line() {
         "stderr: {}",
         output.stderr
     );
-    assert!(output.stderr.contains("zai"), "stderr: {}", output.stderr);
+    assert!(
+        output.stderr.contains("unregistered"),
+        "stderr: {}",
+        output.stderr
+    );
 }
 
 #[test]

@@ -19,10 +19,15 @@ use toml_edit::Document;
 
 use crate::domain::{CredentialKind, CredentialRef, Failure};
 
-/// What an adapter receives: the token to send and the account it names, if any.
+/// What an adapter receives: the token to send, if the account has one, and the
+/// account id it names, if any.
+///
+/// A missing token is not an error here: `kind = "none"` is a legitimate credential for
+/// a provider that takes none (a loopback service), and only the adapter knows whether
+/// it needs one. An adapter that does need a token says so itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedCredential {
-    pub access_token: String,
+    pub access_token: Option<String>,
     pub account_id: Option<String>,
 }
 
@@ -39,9 +44,10 @@ pub fn resolve(
         CredentialKind::File => resolve_file(credential, now),
         CredentialKind::Env => resolve_env(credential, now),
         CredentialKind::Secret => resolve_secret(credential, secrets_file, now),
-        CredentialKind::None => Err(Failure::misconfigured(
-            "this account declares no credential, and the provider needs one",
-        )),
+        CredentialKind::None => Ok(ResolvedCredential {
+            access_token: None,
+            account_id: None,
+        }),
     }
 }
 
@@ -75,7 +81,7 @@ fn resolve_file(credential: &CredentialRef, now: Timestamp) -> Result<ResolvedCr
     }
 
     Ok(ResolvedCredential {
-        access_token,
+        access_token: Some(access_token),
         account_id: tokens.account_id.filter(|id| !id.trim().is_empty()),
     })
 }
@@ -102,7 +108,7 @@ fn resolve_env(credential: &CredentialRef, now: Timestamp) -> Result<ResolvedCre
     }
 
     Ok(ResolvedCredential {
-        access_token,
+        access_token: Some(access_token),
         account_id: None,
     })
 }
@@ -132,7 +138,7 @@ fn resolve_secret(
     }
 
     Ok(ResolvedCredential {
-        access_token,
+        access_token: Some(access_token),
         account_id: None,
     })
 }

@@ -43,7 +43,7 @@ fn a_secret_key_resolves_to_its_token() {
     assert_eq!(
         resolved,
         ResolvedCredential {
-            access_token: "redacted-access-token".to_string(),
+            access_token: Some("redacted-access-token".to_string()),
             account_id: None,
         },
         "a secret is a token, and names no account"
@@ -151,18 +151,23 @@ fn an_environment_variable_that_is_not_set_is_misconfigured() {
 }
 
 #[test]
-fn an_absent_credential_is_misconfigured() {
+fn an_absent_credential_resolves_to_no_token() {
+    // `kind = "none"` belongs to providers that take no credential; only the adapter
+    // knows whether that is acceptable, so resolution must not decide it.
     let credential = CredentialRef {
         kind: CredentialKind::None,
         name: None,
     };
 
-    let failure = failure(
+    let resolved = resolve(
         &credential,
         Path::new("/nonexistent/quorgi-test-secrets.toml"),
-    );
+        Timestamp::from_second(0).unwrap(),
+    )
+    .expect("none resolves");
 
-    assert_eq!(failure.status, Status::Misconfigured);
+    assert_eq!(resolved.access_token, None);
+    assert_eq!(resolved.account_id, None);
 }
 
 /// A JWT of the real shape: three segments with `exp` in the payload.

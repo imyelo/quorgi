@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use jiff::Timestamp;
 
-use crate::domain::{Unit, WindowKind};
+use crate::domain::{Status, Unit, WindowKind};
 
 /// A window id derived from its duration: `604800` to `7d`, `5400` to `5400s`.
 ///
@@ -142,6 +142,32 @@ pub fn window_kind(starts_at: Option<Timestamp>, expires_at: Option<Timestamp>) 
         WindowKind::Allowance
     } else {
         WindowKind::Recurring
+    }
+}
+
+/// A percentage as a person reads it: `58%`, or `57.5%` when the provider is not
+/// whole, rounded to one decimal place so a long float does not become a long column.
+///
+/// Absent and non-finite input stays absent; nothing here invents a zero.
+pub fn format_percent(value: Option<f64>) -> Option<String> {
+    let value = value.filter(|value| value.is_finite())?;
+    let rounded = (value * 10.0).round() / 10.0;
+
+    Some(if rounded.fract() == 0.0 {
+        format!("{}%", rounded as i64)
+    } else {
+        format!("{rounded:.1}%")
+    })
+}
+
+/// The word a person needs when an account is not plain `ok`. `None` when it is.
+pub fn status_marker(status: Status) -> Option<&'static str> {
+    match status {
+        Status::Ok => None,
+        Status::Unauthenticated => Some("auth!"),
+        Status::RateLimited => Some("⏳"),
+        Status::Unavailable => Some("!"),
+        Status::Misconfigured => Some("cfg!"),
     }
 }
 

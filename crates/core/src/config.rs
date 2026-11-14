@@ -26,6 +26,39 @@ pub struct Config {
     pub accounts: Vec<Account>,
     /// Settings that apply to every account of one provider, keyed by provider id.
     pub providers: BTreeMap<String, ProviderConfig>,
+    /// How the tab bar line is built.
+    pub tabbar: TabbarConfig,
+}
+
+/// The format a tab bar line uses when `[tabbar] format` is not written.
+pub const DEFAULT_TABBAR_FORMAT: &str = "{short} {primary.left}";
+
+/// How the one-line tab bar is built: which accounts, in what shape, how wide.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabbarConfig {
+    /// The accounts to show, in this order. `None` means every enabled account, in
+    /// declaration order.
+    pub accounts: Option<Vec<String>>,
+    /// The template, with `{token}` placeholders.
+    pub format: String,
+    /// How many accounts the line may show.
+    pub max_accounts: usize,
+    /// The widest line, in display columns, the caller is willing to spend.
+    pub budget_cells: usize,
+    /// Whether a stale snapshot is marked with `~`.
+    pub show_stale: bool,
+}
+
+impl Default for TabbarConfig {
+    fn default() -> Self {
+        Self {
+            accounts: None,
+            format: DEFAULT_TABBAR_FORMAT.to_string(),
+            max_accounts: 2,
+            budget_cells: 32,
+            show_stale: true,
+        }
+    }
 }
 
 /// Overrides for the coordination defaults a provider's adapter ships with.
@@ -127,6 +160,7 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
         return Ok(Config {
             accounts: Vec::new(),
             providers: parse_providers(text, path, &document)?,
+            tabbar: parse_tabbar(text, path, &document, &[])?,
         });
     };
 
@@ -146,6 +180,7 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
     }
 
     Ok(Config {
+        tabbar: parse_tabbar(text, path, &document, &accounts)?,
         accounts,
         providers: parse_providers(text, path, &document)?,
     })
@@ -227,6 +262,146 @@ fn seconds(text: &str, path: &Path, field: &str, item: &Item) -> Result<u64, Con
     };
 
     u64::try_from(value).map_err(|_| invalid(text, path, field, span, "must not be negative"))
+}
+
+/// Reads `[tabbar]`. Absent section, and absent keys inside it, keep the defaults.
+///
+/// An entry in `accounts` that names no declared account is rejected here rather
+/// than skipped at print time: a typo in a status bar would otherwise be invisible.
+fn parse_tabbar(
+    text: &str,
+    path: &Path,
+    document: &Document<String>,
+    accounts: &[Account],
+) -> Result<TabbarConfig, ConfigError> {
+    let mut tabbar = TabbarConfig::default();
+
+    let Some(item) = document.as_table().get("tabbar") else {
+        return Ok(tabbar);
+    };
+    let Some(table) = to_table(item) else {
+        return Err(invalid(
+            text,
+            path,
+            "tabbar",
+            item_span(item),
+            "expected a table (`[tabbar]`)",
+        ));
+    };
+
+    for (key, setting) in table.iter() {
+        let field = format!("tabbar.{key}");
+        match key {
+            "accounts" => tabbar.accounts = Some(account_list(text, path, &field, setting)?),
+            "format" => tabbar.format = text_setting(text, path, &field, setting)?,
+            "max_accounts" => tabbar.max_accounts = count(text, path, &field, setting)?,
+            "budget_cells" => tabbar.budget_cells = count(text, path, &field, setting)?,
+            "show_stale" => tabbar.show_stale = bool_setting(text, path, &field, setting)?,
+            other => {
+                return Err(invalid(
+                    text,
+                    path,
+                    &field,
+                    item_span(setting),
+                    format!(
+                        "unknown setting \"{other}\"; expected accounts, format, max_accounts, budget_cells or show_stale"
+                    ),
+                ));
+            }
+        }
+    }
+
+    if let Some(ids) = &tabbar.accounts {
+        let line = table
+            .get("accounts")
+            .and_then(item_span)
+            .map_or(1, |span| line_of(text, span.0));
+
+        for (index, id) in ids.iter().enumerate() {
+            if !accounts.iter().any(|account| account.id.as_str() == id) {
+                let known: Vec<&str> = accounts.iter().map(|account| account.id.as_str()).collect();
+                let list = if known.is_empty() {
+                    "none configured".to_string()
+                } else {
+                    known.join(", ")
+                };
+                return Err(ConfigError {
+                    path: path.to_path_buf(),
+                    line,
+                    field: format!("tabbar.accounts[{index}]"),
+                    detail: format!("unknown account \"{id}\"; configured accounts: {list}"),
+                });
+            }
+        }
+    }
+
+    Ok(tabbar)
+}
+
+/// Reads `tabbar.accounts`: the subset of account ids to show, in this order.
+fn account_list(
+    text: &str,
+    path: &Path,
+    field: &str,
+    item: &Item,
+) -> Result<Vec<String>, ConfigError> {
+    let Some(values) = item.as_array() else {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "expected an array of account ids",
+        ));
+    };
+
+    let mut ids = Vec::with_capacity(values.len());
+    for value in values.iter() {
+        let span = value.span().map(|span| (span.start, span.end));
+        match value.as_str() {
+            Some(id) if !id.trim().is_empty() => ids.push(id.to_string()),
+            Some(_) => return Err(invalid(text, path, field, span, "must not be empty")),
+            None => return Err(invalid(text, path, field, span, "expected a string")),
+        }
+    }
+
+    Ok(ids)
+}
+
+fn text_setting(text: &str, path: &Path, field: &str, item: &Item) -> Result<String, ConfigError> {
+    match item.as_str() {
+        Some(value) => Ok(value.to_string()),
+        None => Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "expected a string",
+        )),
+    }
+}
+
+fn bool_setting(text: &str, path: &Path, field: &str, item: &Item) -> Result<bool, ConfigError> {
+    match item.as_bool() {
+        Some(value) => Ok(value),
+        None => Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "expected a boolean",
+        )),
+    }
+}
+
+/// Reads a whole, non-negative count: accounts on the line, or columns to spend.
+fn count(text: &str, path: &Path, field: &str, item: &Item) -> Result<usize, ConfigError> {
+    let span = item_span(item);
+    let Some(value) = item.as_integer() else {
+        return Err(invalid(text, path, field, span, "expected a whole number"));
+    };
+
+    usize::try_from(value).map_err(|_| invalid(text, path, field, span, "must not be negative"))
 }
 
 fn parse_account(
@@ -464,7 +639,7 @@ mod tests {
     use std::path::Path;
 
     use super::{load, parse};
-    use crate::config::ProviderConfig;
+    use crate::config::{ProviderConfig, TabbarConfig};
     use crate::domain::CredentialKind;
 
     const PATH: &str = "/tmp/quorgi-test/config.toml";
@@ -744,5 +919,111 @@ ttl_secs = 60
 
         assert_eq!(error.field, "providers.codex.min_interval_secs");
         assert!(error.detail.contains("negative"), "{}", error.detail);
+    }
+
+    #[test]
+    fn tabbar_defaults_apply_when_the_section_is_absent() {
+        let text = "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\n";
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(config.tabbar, TabbarConfig::default());
+        assert_eq!(config.tabbar.accounts, None);
+        assert_eq!(config.tabbar.format, "{short} {primary.left}");
+        assert_eq!(config.tabbar.max_accounts, 2);
+        assert_eq!(config.tabbar.budget_cells, 32);
+        assert!(config.tabbar.show_stale);
+    }
+
+    #[test]
+    fn every_tabbar_setting_is_read() {
+        let text = r#"
+[tabbar]
+accounts = ["codex-home", "codex-work"]
+format = "{account} {primary.used}"
+max_accounts = 3
+budget_cells = 48
+show_stale = false
+
+[[accounts]]
+id = "codex-work"
+provider = "codex"
+
+[[accounts]]
+id = "codex-home"
+provider = "codex"
+"#;
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(
+            config.tabbar,
+            TabbarConfig {
+                accounts: Some(vec!["codex-home".to_string(), "codex-work".to_string()]),
+                format: "{account} {primary.used}".to_string(),
+                max_accounts: 3,
+                budget_cells: 48,
+                show_stale: false,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unknown_tabbar_setting_names_the_field_the_value_and_the_line() {
+        let text = "[tabbar]\nbudget_cells = 32\nalignment = \"left\"\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("unknown setting");
+
+        assert_eq!(error.field, "tabbar.alignment");
+        assert_eq!(error.line, 3);
+        assert!(error.detail.contains("alignment"), "{}", error.detail);
+        assert!(error.detail.contains("budget_cells"), "{}", error.detail);
+    }
+
+    #[test]
+    fn a_wrongly_typed_tabbar_setting_is_rejected() {
+        for (text, field) in [
+            ("[tabbar]\nformat = 7\n", "tabbar.format"),
+            ("[tabbar]\nshow_stale = \"yes\"\n", "tabbar.show_stale"),
+            ("[tabbar]\nmax_accounts = 2.5\n", "tabbar.max_accounts"),
+            ("[tabbar]\nbudget_cells = \"32\"\n", "tabbar.budget_cells"),
+            ("[tabbar]\naccounts = \"codex-work\"\n", "tabbar.accounts"),
+        ] {
+            let error = parse(text, config_path(), PROVIDERS).expect_err("wrong type");
+
+            assert_eq!(error.field, field, "{text}");
+            assert_eq!(error.line, 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_negative_tabbar_count_is_rejected() {
+        let text = "[tabbar]\nbudget_cells = -1\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("negative count");
+
+        assert_eq!(error.field, "tabbar.budget_cells");
+        assert!(error.detail.contains("negative"), "{}", error.detail);
+    }
+
+    #[test]
+    fn a_tabbar_account_list_must_name_declared_accounts() {
+        let text = "[tabbar]\naccounts = [\"codex-work\", \"ghost\"]\n\n[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("unknown account");
+
+        assert_eq!(error.field, "tabbar.accounts[1]");
+        assert!(error.detail.contains("ghost"), "{}", error.detail);
+        assert!(error.detail.contains("codex-work"), "{}", error.detail);
+    }
+
+    #[test]
+    fn a_tabbar_section_that_is_not_a_table_is_rejected() {
+        let text = "tabbar = 3\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("not a table");
+
+        assert_eq!(error.field, "tabbar");
+        assert_eq!(error.line, 1);
     }
 }

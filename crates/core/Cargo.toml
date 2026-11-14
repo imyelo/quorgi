@@ -11,6 +11,7 @@ libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
 toml_edit.workspace = true
+unicode-width.workspace = true
 
 [dev-dependencies]
 proptest = "1"

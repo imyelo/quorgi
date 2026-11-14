@@ -39,7 +39,6 @@ use toml_edit::Item;
 
 use quorgi_core::config::ProviderConfig;
 use quorgi_core::coordinator::RefreshPolicy;
-use quorgi_core::credential::ResolvedCredential;
 use quorgi_core::domain::{
     Account, Amount, Balance, Failure, Observation, ResetCard, ResetCards, Status, Unit, Window,
 };
@@ -50,6 +49,13 @@ use quorgi_core::normalise::{
 use quorgi_core::redact::Redactor;
 
 use crate::http::{HttpClient, HttpError, HttpRequest};
+
+/// The refresh context lives in [`crate`] now that every adapter shares it; this
+/// re-export keeps `codex::FetchContext` working for callers that still name it.
+pub use crate::FetchContext;
+
+/// The id the registry, config and the CLI agree on.
+pub const ID: &str = "codex";
 
 /// Where Codex's own API lives when an account does not override it.
 pub const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
@@ -62,31 +68,29 @@ pub const DEFAULT_TTL_SECS: u64 = 300;
 const USER_AGENT: &str = concat!("quorgi/", env!("CARGO_PKG_VERSION"));
 const MAX_ERROR_CHARS: usize = 200;
 
-/// Everything one refresh needs besides the account.
-///
-/// The client, the moment and the already-resolved credential travel together so a
-/// caller cannot pass the wrong token to the wrong clock. There is deliberately no
-/// cancellation token: this slice has no daemon, and the caller's 8 s lock timeout
-/// already bounds how long a refresh may wait.
-pub struct FetchContext<'a> {
-    pub http: &'a dyn HttpClient,
-    pub now: Timestamp,
-    pub credential: &'a ResolvedCredential,
-}
-
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
 /// This is the refresh unit: it may issue one request (no reset cards to detail, or a
 /// failed usage call) or two (usage, then reset-card detail). It knows nothing about
 /// a previous snapshot; the caller merges.
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
-    let redactor = Redactor::new().with_secret(ctx.credential.access_token.clone());
+    // Codex needs a token. Core deliberately does not decide that: `kind = "none"` is a
+    // legitimate credential for a provider that takes none, so the adapter that needs
+    // one is the one that says so.
+    let Some(token) = ctx.credential.access_token.as_deref() else {
+        return Err(Failure::misconfigured(
+            "the codex provider needs a credential, and this account declares none",
+        ));
+    };
+
+    let redactor = Redactor::new().with_secret(token.to_owned());
 
     let base = base_url(account);
-    let response = match ctx
-        .http
-        .execute(&signed_get(&usage_url(&base), ctx.credential))
-    {
+    let response = match ctx.http.execute(&signed_get(
+        &usage_url(&base),
+        token,
+        ctx.credential.account_id.as_deref(),
+    )) {
         Ok(response) => response,
         Err(error) => {
             return Err(Failure {
@@ -121,7 +125,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         reset_cards.cards = if reset_cards.count == 0 {
             Some(Vec::new())
         } else {
-            detail_cards(&base, ctx.credential, ctx.http)
+            detail_cards(&base, token, ctx.credential.account_id.as_deref(), ctx.http)
         };
     }
 
@@ -131,25 +135,15 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
 /// The coordination limits for a Codex account: adapter defaults, minus any
 /// `[providers.codex]` override.
 pub fn limits(overrides: Option<&ProviderConfig>) -> RefreshPolicy {
-    RefreshPolicy::new(
-        overrides
-            .and_then(|config| config.min_interval_secs)
-            .unwrap_or(DEFAULT_MIN_INTERVAL_SECS),
-        overrides
-            .and_then(|config| config.ttl_secs)
-            .unwrap_or(DEFAULT_TTL_SECS),
-    )
+    crate::policy(DEFAULT_MIN_INTERVAL_SECS, DEFAULT_TTL_SECS, overrides)
 }
 
 /// A GET carrying the credential core resolved, for either endpoint.
-fn signed_get(url: &str, credential: &ResolvedCredential) -> HttpRequest {
+fn signed_get(url: &str, token: &str, account_id: Option<&str>) -> HttpRequest {
     let mut request = HttpRequest::get(url)
-        .header(
-            "Authorization",
-            format!("Bearer {}", credential.access_token),
-        )
+        .header("Authorization", format!("Bearer {token}"))
         .header("User-Agent", USER_AGENT);
-    if let Some(account_id) = credential.account_id.as_deref() {
+    if let Some(account_id) = account_id {
         request = request.header("ChatGPT-Account-ID", account_id);
     }
     request
@@ -162,11 +156,12 @@ fn signed_get(url: &str, credential: &ResolvedCredential) -> HttpRequest {
 /// read is dropped individually: one odd card must not cost the whole list.
 fn detail_cards(
     base: &str,
-    credential: &ResolvedCredential,
+    token: &str,
+    account_id: Option<&str>,
     http: &dyn HttpClient,
 ) -> Option<Vec<ResetCard>> {
     let response = http
-        .execute(&signed_get(&reset_cards_url(base), credential))
+        .execute(&signed_get(&reset_cards_url(base), token, account_id))
         .ok()?;
     if !(200..300).contains(&response.status) {
         return None;

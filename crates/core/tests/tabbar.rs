@@ -1,0 +1,578 @@
+//! The tab bar line: templates, display columns and the degradation ladder.
+//!
+//! Pure formatting, one clock, no disk and no network. Every case states the whole
+//! line, because the line is the product: a person reads it at a glance and Herdr
+//! renders whatever bytes it is handed.
+
+use jiff::Timestamp;
+use quorgi_core::config::TabbarConfig;
+use quorgi_core::domain::{
+    AccountId, Balance, ErrorInfo, ProviderId, Snapshot, Status, Unit, Window, WindowKind,
+};
+use quorgi_core::tabbar::{Entry, MAX_CELLS, render};
+use unicode_width::UnicodeWidthStr;
+
+fn at(text: &str) -> Timestamp {
+    text.parse().expect("timestamp")
+}
+
+fn window(id: &str, primary: bool, used: f64, left: f64) -> Window {
+    Window {
+        id: id.to_string(),
+        name: id.to_string(),
+        primary,
+        kind: WindowKind::Recurring,
+        duration_secs: None,
+        anchor: None,
+        starts_at: None,
+        resets_at: None,
+        expires_at: None,
+        used: None,
+        limit: None,
+        remaining: None,
+        used_percent: Some(used),
+        remaining_percent: Some(left),
+    }
+}
+
+fn snapshot(account: &str, status: Status, windows: Vec<Window>) -> Snapshot {
+    Snapshot {
+        account: AccountId::new(account),
+        provider: ProviderId::new("codex"),
+        status,
+        plan: None,
+        windows,
+        balance: None,
+        reset_cards: None,
+        observed_at: Some(at("2026-11-13T00:10:00Z")),
+        source_time: None,
+        error: None,
+    }
+}
+
+/// The two windows a Codex account reports: `57%` left in the primary, `29%` weekly.
+fn codex(account: &str) -> Snapshot {
+    snapshot(
+        account,
+        Status::Ok,
+        vec![
+            window("5h", true, 43.0, 57.0),
+            window("7d", false, 71.0, 29.0),
+        ],
+    )
+}
+
+fn entry<'a>(label: &'a str, snapshot: &'a Snapshot, ttl_secs: Option<u64>) -> Entry<'a> {
+    Entry {
+        label,
+        provider: "codex",
+        snapshot: Some(snapshot),
+        ttl_secs,
+    }
+}
+
+fn format(template: &str) -> TabbarConfig {
+    TabbarConfig {
+        format: template.to_string(),
+        ..TabbarConfig::default()
+    }
+}
+
+fn line(entries: &[Entry<'_>], config: &TabbarConfig) -> String {
+    render(entries, config, at("2026-11-13T00:10:00Z"))
+}
+
+#[test]
+fn two_accounts_are_short_names_and_remaining_percent_joined_by_a_dot() {
+    let main = codex("codex-main");
+    let glm = codex("glm-work");
+
+    let rendered = line(
+        &[
+            entry("Codex CLI", &main, Some(300)),
+            entry("GLM", &glm, Some(300)),
+        ],
+        &TabbarConfig::default(),
+    );
+
+    assert_eq!(rendered, "CC 57% · GLM 57%");
+}
+
+#[test]
+fn the_short_name_is_the_initials_of_a_multi_word_label() {
+    let main = codex("codex-main");
+    let one_word = codex("glm");
+
+    let rendered = line(
+        &[
+            entry("OpenCode Go", &main, Some(300)),
+            entry("GLM", &one_word, Some(300)),
+        ],
+        &format("{short}"),
+    );
+
+    assert_eq!(rendered, "OG · GLM");
+}
+
+#[test]
+fn the_account_token_is_the_label_and_the_short_token_is_the_initials() {
+    let main = codex("codex-main");
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("{account}")
+        ),
+        "Codex CLI"
+    );
+    assert_eq!(
+        line(&[entry("Codex CLI", &main, Some(300))], &format("{short}")),
+        "CC"
+    );
+}
+
+#[test]
+fn the_provider_token_is_the_provider_id() {
+    let main = codex("codex-main");
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("{provider}")
+        ),
+        "codex"
+    );
+}
+
+#[test]
+fn left_and_used_come_from_the_primary_window() {
+    let main = codex("codex-main");
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("{primary.left} {primary.used}")
+        ),
+        "57% 43%"
+    );
+}
+
+#[test]
+fn a_window_can_be_read_by_id() {
+    let main = codex("codex-main");
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("{win:7d.left}/{win:7d.used}")
+        ),
+        "29%/71%"
+    );
+}
+
+#[test]
+fn tight_is_the_window_with_the_least_left() {
+    let main = codex("codex-main");
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("{tight.left}")
+        ),
+        "29%"
+    );
+}
+
+#[test]
+fn an_unknown_window_id_renders_nothing_and_an_unknown_token_keeps_its_braces() {
+    let main = codex("codex-main");
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("{win:9d.left}|{nosuch}|{win:5h.foo}")
+        ),
+        "|{nosuch}|{win:5h.foo}"
+    );
+}
+
+#[test]
+fn the_reset_token_is_the_nearest_countdown() {
+    let mut main = codex("codex-main");
+    main.windows[0].resets_at = Some(at("2026-11-13T01:10:00Z"));
+    main.windows[1].resets_at = Some(at("2026-11-13T12:10:00Z"));
+
+    assert_eq!(
+        line(&[entry("Codex CLI", &main, Some(300))], &format("{reset}")),
+        "1h0m"
+    );
+}
+
+#[test]
+fn the_plan_token_is_the_provider_plan_name_and_absent_is_empty() {
+    let mut main = codex("codex-main");
+    main.plan = Some("pro".to_string());
+
+    assert_eq!(
+        line(&[entry("Codex CLI", &main, Some(300))], &format("[{plan}]")),
+        "[pro]"
+    );
+
+    main.plan = None;
+    assert_eq!(
+        line(&[entry("Codex CLI", &main, Some(300))], &format("[{plan}]")),
+        "[]"
+    );
+}
+
+#[test]
+fn the_balance_token_keeps_the_original_unit() {
+    let mut credits = codex("codex-main");
+    credits.balance = Some(Balance {
+        value: 12.5,
+        unit: Unit::Credits,
+    });
+    let mut money = codex("relay");
+    money.balance = Some(Balance {
+        value: 12.4,
+        unit: Unit::Usd {
+            currency: "USD".to_string(),
+        },
+    });
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &credits, Some(300))],
+            &format("{balance}")
+        ),
+        "12.5 credits"
+    );
+    assert_eq!(
+        line(&[entry("Relay", &money, Some(300))], &format("{balance}")),
+        "$12.40"
+    );
+}
+
+#[test]
+fn a_snapshot_without_the_token_value_renders_nothing_not_a_placeholder() {
+    let bare = snapshot("codex-bare", Status::Ok, Vec::new());
+
+    assert_eq!(
+        line(
+            &[entry("Bare", &bare, Some(300))],
+            &format("{primary.left}|{tight.left}|{balance}|{reset}")
+        ),
+        "|||"
+    );
+}
+
+#[test]
+fn a_stale_snapshot_trails_a_tilde_and_show_stale_false_removes_it() {
+    // Observed twelve minutes ago against a five-minute TTL.
+    let mut old = codex("codex-main");
+    old.observed_at = Some(at("2026-11-12T23:58:00Z"));
+    let entries = [entry("Codex CLI", &old, Some(300))];
+
+    assert_eq!(line(&entries, &TabbarConfig::default()), "CC 57% ~");
+
+    let quiet = TabbarConfig {
+        show_stale: false,
+        ..TabbarConfig::default()
+    };
+    assert_eq!(line(&entries, &quiet), "CC 57%");
+}
+
+#[test]
+fn the_stale_token_places_the_mark_and_suppresses_the_trailing_one() {
+    let mut old = codex("codex-main");
+    old.observed_at = Some(at("2026-11-12T23:58:00Z"));
+    let entries = [entry("Codex CLI", &old, Some(300))];
+
+    assert_eq!(line(&entries, &format("[{stale}] {short}")), "[~] CC");
+
+    let quiet = TabbarConfig {
+        show_stale: false,
+        ..format("[{stale}] {short}")
+    };
+    assert_eq!(line(&entries, &quiet), "[] CC");
+}
+
+#[test]
+fn a_failed_account_carries_its_status_marker_and_keeps_its_numbers() {
+    let cases = [
+        (Status::Unauthenticated, "auth!"),
+        (Status::RateLimited, "⏳"),
+        (Status::Unavailable, "!"),
+        (Status::Misconfigured, "cfg!"),
+    ];
+
+    for (status, marker) in cases {
+        let failed = snapshot("codex-main", status, vec![window("5h", true, 43.0, 57.0)]);
+        let rendered = line(
+            &[entry("Codex CLI", &failed, Some(300))],
+            &TabbarConfig::default(),
+        );
+
+        assert_eq!(rendered, format!("CC 57% {marker}"), "{status:?}");
+    }
+}
+
+#[test]
+fn an_account_with_no_snapshot_is_skipped_entirely() {
+    let glm = codex("glm-work");
+    let missing = Entry {
+        label: "Codex CLI",
+        provider: "codex",
+        snapshot: None,
+        ttl_secs: Some(300),
+    };
+
+    let rendered = line(
+        &[missing, entry("GLM", &glm, Some(300))],
+        &TabbarConfig::default(),
+    );
+
+    assert_eq!(rendered, "GLM 57%");
+}
+
+#[test]
+fn same_provider_accounts_are_neither_deduplicated_nor_merged() {
+    let first = codex("codex-one");
+    let second = codex("codex-two");
+
+    let rendered = line(
+        &[
+            entry("Codex CLI", &first, Some(300)),
+            entry("Codex CLI", &second, Some(300)),
+        ],
+        &TabbarConfig::default(),
+    );
+
+    assert_eq!(rendered, "CC 57% · CC 57%");
+}
+
+#[test]
+fn max_accounts_keeps_the_configured_priority_order_without_an_ellipsis() {
+    let first = codex("codex-one");
+    let second = codex("codex-two");
+    let third = codex("codex-three");
+
+    let rendered = line(
+        &[
+            entry("Codex One", &first, Some(300)),
+            entry("Codex Two", &second, Some(300)),
+            entry("Codex Three", &third, Some(300)),
+        ],
+        &TabbarConfig::default(),
+    );
+
+    assert_eq!(rendered, "CO 57% · CT 57%");
+}
+
+#[test]
+fn the_first_rung_drops_the_label_and_keeps_the_short_name() {
+    let main = codex("codex-main");
+    let glm = codex("glm-work");
+    let entries = [
+        entry("Codex CLI", &main, Some(300)),
+        entry("GLM", &glm, Some(300)),
+    ];
+
+    let config = TabbarConfig {
+        format: "{account} {primary.left}".to_string(),
+        budget_cells: 18,
+        ..TabbarConfig::default()
+    };
+
+    assert_eq!(line(&entries, &config), "CC 57% · GLM 57%");
+}
+
+#[test]
+fn the_second_rung_drops_the_percent_sign() {
+    let main = codex("codex-main");
+    let glm = codex("glm-work");
+    let entries = [
+        entry("Codex CLI", &main, Some(300)),
+        entry("GLM", &glm, Some(300)),
+    ];
+
+    let config = TabbarConfig {
+        budget_cells: 15,
+        ..TabbarConfig::default()
+    };
+
+    assert_eq!(line(&entries, &config), "CC 57 · GLM 57");
+}
+
+#[test]
+fn the_third_rung_drops_the_lowest_priority_account_and_says_so() {
+    let main = codex("codex-main");
+    let glm = codex("glm-work");
+    let entries = [
+        entry("Codex CLI", &main, Some(300)),
+        entry("GLM", &glm, Some(300)),
+    ];
+
+    let config = TabbarConfig {
+        budget_cells: 13,
+        ..TabbarConfig::default()
+    };
+
+    assert_eq!(line(&entries, &config), "CC 57 · …");
+}
+
+#[test]
+fn the_last_rung_is_the_short_name_and_the_remaining_percent() {
+    let main = codex("codex-main");
+    let glm = codex("glm-work");
+    let entries = [
+        entry("Codex CLI", &main, Some(300)),
+        entry("GLM", &glm, Some(300)),
+    ];
+
+    let config = TabbarConfig {
+        budget_cells: 8,
+        ..TabbarConfig::default()
+    };
+
+    assert_eq!(line(&entries, &config), "CC 57%");
+}
+
+#[test]
+fn even_the_last_rung_is_cut_to_the_budget_in_display_columns() {
+    let main = codex("codex-main");
+    let entries = [entry("Codex CLI", &main, Some(300))];
+
+    let config = TabbarConfig {
+        budget_cells: 4,
+        ..TabbarConfig::default()
+    };
+    let rendered = line(&entries, &config);
+
+    assert_eq!(rendered, "CC …");
+    assert_eq!(UnicodeWidthStr::width(rendered.as_str()), 4);
+}
+
+#[test]
+fn a_zero_budget_renders_nothing_and_still_exits_cleanly() {
+    let main = codex("codex-main");
+
+    let config = TabbarConfig {
+        budget_cells: 0,
+        ..TabbarConfig::default()
+    };
+
+    assert_eq!(line(&[entry("Codex CLI", &main, Some(300))], &config), "");
+}
+
+#[test]
+fn width_is_counted_in_display_columns_so_a_wide_character_is_two() {
+    let main = codex("codex-main");
+    let entries = [entry("周期", &main, Some(300))];
+
+    let config = TabbarConfig {
+        budget_cells: 3,
+        ..TabbarConfig::default()
+    };
+    let rendered = line(&entries, &config);
+
+    assert_eq!(rendered, "周…");
+    assert_eq!(UnicodeWidthStr::width(rendered.as_str()), 3);
+}
+
+#[test]
+fn no_line_ever_exceeds_eighty_columns_even_with_a_huge_budget() {
+    let long = "a".repeat(120);
+    let main = codex("codex-main");
+
+    let config = TabbarConfig {
+        budget_cells: 10_000,
+        ..format("{account}")
+    };
+    let rendered = line(&[entry(&long, &main, Some(300))], &config);
+
+    assert!(
+        UnicodeWidthStr::width(rendered.as_str()) <= MAX_CELLS,
+        "{} columns",
+        UnicodeWidthStr::width(rendered.as_str())
+    );
+    assert!(rendered.ends_with('…'), "{rendered}");
+}
+
+#[test]
+fn a_format_with_space_around_a_token_is_trimmed_not_padded() {
+    let main = codex("codex-main");
+    let bare = snapshot("codex-bare", Status::Ok, Vec::new());
+
+    assert_eq!(
+        line(
+            &[
+                entry("Codex CLI", &main, Some(300)),
+                entry("Bare", &bare, Some(300)),
+            ],
+            &format("{short} {primary.left}")
+        ),
+        "CC 57% · Bare"
+    );
+}
+
+#[test]
+fn a_snapshot_error_never_reaches_the_line() {
+    let mut main = codex("codex-main");
+    main.error = Some(ErrorInfo::new("provider said: Bearer abcdefghijklmnop"));
+
+    let rendered = line(
+        &[entry("Codex CLI", &main, Some(300))],
+        &TabbarConfig::default(),
+    );
+
+    assert_eq!(rendered, "CC 57%");
+}
+
+#[test]
+fn an_amount_that_is_not_finite_does_not_become_a_number() {
+    let mut main = codex("codex-main");
+    main.balance = Some(Balance {
+        value: f64::INFINITY,
+        unit: Unit::Credits,
+    });
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("[{balance}]")
+        ),
+        "[]"
+    );
+}
+
+#[test]
+fn the_balance_uses_its_own_unit_and_never_invents_one() {
+    let mut unknown = codex("codex-main");
+    unknown.balance = Some(Balance {
+        value: 7.0,
+        unit: Unit::Unknown,
+    });
+    let mut other_money = codex("relay");
+    other_money.balance = Some(Balance {
+        value: 3.5,
+        unit: Unit::Usd {
+            currency: "CHF".to_string(),
+        },
+    });
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &unknown, Some(300))],
+            &format("{balance}")
+        ),
+        "7"
+    );
+    assert_eq!(
+        line(
+            &[entry("Relay", &other_money, Some(300))],
+            &format("{balance}")
+        ),
+        "3.50 CHF"
+    );
+}
