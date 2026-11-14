@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic; shapes inferred from public documentation, not a live capture. A refused request delivered under HTTP 200, as Zhipu-family APIs sometimes do"
+http_status = 200
+referenced_by = ["ZAI-16"]

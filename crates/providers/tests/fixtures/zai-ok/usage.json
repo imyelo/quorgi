@@ -1,0 +1,39 @@
+{
+  "code": 200,
+  "msg": "success",
+  "success": true,
+  "trace_id": "synthetic-trace",
+  "data": {
+    "level": "pro",
+    "limits": [
+      {
+        "type": "TOKENS_LIMIT",
+        "key": "five-hour",
+        "name": "5h",
+        "percentage": 12,
+        "used": 200,
+        "limit": 1000,
+        "windowSeconds": 18000,
+        "nextResetTime": 1794632400000
+      },
+      {
+        "type": "TOKENS_LIMIT",
+        "key": "weekly",
+        "name": "Weekly",
+        "percentage": 46.5,
+        "windowSeconds": 604800,
+        "nextResetTime": 1794873600000
+      },
+      {
+        "type": "TIME_LIMIT",
+        "key": "monthly",
+        "name": "Monthly",
+        "percentage": 71,
+        "windowSeconds": 2592000,
+        "nextResetTime": 1796083200000
+      }
+    ],
+    "spend_control": { "enabled": false },
+    "rate_limit_reached_type": null
+  }
+}

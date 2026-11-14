@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; the inferred per-window primary flag, on the weekly window on purpose so a hardcoded rolling primary would fail"
+http_status = 200
+referenced_by = ["OGO-04"]

@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; a null window entry next to two real ones"
+http_status = 200
+referenced_by = ["OGO-10"]

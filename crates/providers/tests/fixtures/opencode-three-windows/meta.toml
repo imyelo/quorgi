@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; three-window shape inferred from public documentation and other clients, not a live capture"
+http_status = 200
+referenced_by = ["OGO-01", "OGO-02", "OGO-03", "OGO-11", "OGO-12"]

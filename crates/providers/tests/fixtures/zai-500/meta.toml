@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic; shapes inferred from public documentation, not a live capture"
+http_status = 500
+referenced_by = ["ZAI-15"]

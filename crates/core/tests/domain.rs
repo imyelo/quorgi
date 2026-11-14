@@ -188,3 +188,60 @@ fn no_combination_produces_nan_or_an_unbounded_percentage() {
         }
     }
 }
+
+// C30: an adapter that marks no primary window must not leave the default tab-bar
+// format empty, so the shortest recurring window is promoted.
+#[test]
+fn a_window_list_without_a_primary_promotes_the_shortest_one() {
+    use quorgi_core::domain::Window;
+    use quorgi_core::normalise::ensure_primary;
+
+    fn window(id: &str, duration_secs: Option<u64>) -> Window {
+        Window {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            primary: false,
+            kind: WindowKind::Recurring,
+            duration_secs,
+            anchor: None,
+            starts_at: None,
+            resets_at: None,
+            expires_at: None,
+            used: None,
+            limit: None,
+            remaining: None,
+            used_percent: None,
+            remaining_percent: None,
+        }
+    }
+
+    let mut windows = vec![
+        window("monthly", Some(2_592_000)),
+        window("5h", Some(18_000)),
+    ];
+    ensure_primary(&mut windows);
+    assert_eq!(
+        windows.iter().position(|w| w.primary),
+        Some(1),
+        "shortest recurring window wins"
+    );
+
+    let mut marked = vec![
+        window("monthly", Some(2_592_000)),
+        window("5h", Some(18_000)),
+    ];
+    marked[0].primary = true;
+    ensure_primary(&mut marked);
+    assert_eq!(
+        marked.iter().filter(|w| w.primary).count(),
+        1,
+        "an existing mark stands"
+    );
+
+    let mut undated = vec![window("rolling", None), window("weekly", None)];
+    ensure_primary(&mut undated);
+    assert!(undated[0].primary, "no durations means provider order");
+
+    let mut empty: Vec<Window> = Vec::new();
+    ensure_primary(&mut empty);
+}

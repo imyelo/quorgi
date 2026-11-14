@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; a 403, which other clients read as a lapsed subscription rather than a bad session"
+http_status = 403
+referenced_by = ["OGO-14"]

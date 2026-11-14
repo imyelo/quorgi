@@ -1,0 +1,23 @@
+{
+  "code": "200",
+  "success": "true",
+  "data": {
+    "level": "max",
+    "limits": [
+      {
+        "key": "five-hour",
+        "name": "5h",
+        "percentage": "42.5",
+        "windowSeconds": "18000",
+        "nextResetTime": "1794632400000"
+      },
+      {
+        "key": "weekly",
+        "name": "Weekly",
+        "percentage": "n/a",
+        "windowSeconds": "604800",
+        "nextResetTime": ""
+      }
+    ]
+  }
+}

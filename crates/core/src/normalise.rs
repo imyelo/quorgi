@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use jiff::Timestamp;
 
-use crate::domain::{Status, Unit, WindowKind};
+use crate::domain::{Status, Unit, Window, WindowKind};
 
 /// A window id derived from its duration: `604800` to `7d`, `5400` to `5400s`.
 ///
@@ -198,4 +198,26 @@ pub fn format_countdown(seconds: i64) -> String {
 /// An epoch second as a UTC timestamp. Out-of-range input is absent, never an error.
 pub fn timestamp_from_epoch(seconds: i64) -> Option<Timestamp> {
     Timestamp::from_second(seconds).ok()
+}
+
+/// Guarantees exactly one primary window when every adapter marked none.
+///
+/// C3 lets an adapter designate the account's representative window; C30 lets it
+/// decline, because a provider that never says must not leave the default tab-bar
+/// format empty. The most constraining recurring window wins: shortest known duration,
+/// then provider order.
+pub fn ensure_primary(windows: &mut [Window]) {
+    if windows.is_empty() || windows.iter().any(|window| window.primary) {
+        return;
+    }
+
+    let shortest = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, window)| window.duration_secs.map(|duration| (duration, index)))
+        .min_by_key(|(duration, index)| (*duration, *index))
+        .map(|(_, index)| index)
+        .unwrap_or(0);
+
+    windows[shortest].primary = true;
 }

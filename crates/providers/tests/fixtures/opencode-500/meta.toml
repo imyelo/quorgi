@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; a 500 with a short provider message"
+http_status = 500
+referenced_by = ["OGO-16"]

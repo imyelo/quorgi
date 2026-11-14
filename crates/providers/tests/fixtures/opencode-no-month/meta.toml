@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; a body without the month window, with the rolling window exhausted"
+http_status = 200
+referenced_by = ["OGO-06"]

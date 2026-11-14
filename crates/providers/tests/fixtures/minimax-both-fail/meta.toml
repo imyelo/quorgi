@@ -1,0 +1,13 @@
+# Synthetic fixture: the response shape is inferred from public documentation, not
+# captured from the live service.
+synthetic = true
+shape = "shapes inferred from public documentation, not a live capture"
+note = "both hosts fail, which is the one failure that names both attempts"
+
+[[attempt]]
+status = 500
+body = "international-error.json"
+
+[[attempt]]
+status = 502
+body = "domestic-error.json"

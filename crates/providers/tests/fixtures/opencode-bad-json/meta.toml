@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; an HTML proxy page where the JSON body belongs"
+http_status = 200
+referenced_by = ["OGO-17"]

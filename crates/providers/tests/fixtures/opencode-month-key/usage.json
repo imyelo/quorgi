@@ -1,0 +1,12 @@
+{
+  "usage": {
+    "rolling": { "percent": 42, "resetsAt": "2026-11-14T05:00:00Z" },
+    "month": {
+      "key": "billing-month",
+      "name": "Billing month",
+      "percent": 12,
+      "duration_secs": 2592000,
+      "resetsAt": "2026-12-01T00:00:00Z"
+    }
+  }
+}

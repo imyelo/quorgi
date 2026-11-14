@@ -1,0 +1,5 @@
+synthetic = true
+note = "synthetic, not recorded; a 429 that carries Retry-After: 120, which quorgi must not read"
+http_status = 429
+retry_after = "120"
+referenced_by = ["OGO-15"]

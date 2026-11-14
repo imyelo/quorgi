@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; a 401 for a session the provider will not accept"
+http_status = 401
+referenced_by = ["OGO-13"]

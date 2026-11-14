@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; the inferred top-level primary_window marker, naming the rolling window"
+http_status = 200
+referenced_by = ["OGO-05"]

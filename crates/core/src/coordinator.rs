@@ -29,6 +29,7 @@ use crate::clock::Clock;
 use crate::domain::{Account, Failure, Observation, Snapshot, Status};
 use crate::freshness::Freshness;
 use crate::lock::AccountLock;
+use crate::normalise;
 use crate::state::{CoordinationState, StateStore};
 use crate::store::SnapshotStore;
 
@@ -167,7 +168,11 @@ impl<'a> Coordinator<'a> {
         }
 
         let refreshed = match refresh(now) {
-            Ok(observation) => Snapshot::observed(account, now, observation),
+            Ok(mut observation) => {
+                // One place makes the primary-window rule true for every provider.
+                normalise::ensure_primary(&mut observation.windows);
+                Snapshot::observed(account, now, observation)
+            }
             Err(failure) => Snapshot::failed(&previous, failure),
         };
         self.store.save(&refreshed)?;

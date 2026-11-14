@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; the provider's other month spelling and a window that repeats its own key"
+http_status = 200
+referenced_by = ["OGO-07"]

@@ -1,0 +1,9 @@
+# Synthetic fixture: the response shape is inferred from public documentation, not
+# captured from the live service.
+synthetic = true
+shape = "shapes inferred from public documentation, not a live capture"
+note = "the interval window is not applicable to this plan (status 3) and must vanish"
+
+[[attempt]]
+status = 200
+body = "body.json"

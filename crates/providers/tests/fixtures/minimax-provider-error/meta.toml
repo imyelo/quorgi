@@ -1,0 +1,15 @@
+# Synthetic fixture: the response shape is inferred from public documentation, not
+# captured from the live service. The provider answers HTTP 200 and puts its own
+# error code in the envelope, which is the case an adapter only reading the HTTP
+# status would misreport as success.
+synthetic = true
+shape = "shapes inferred from public documentation, not a live capture"
+note = "HTTP 200 carrying provider error code 1004 (key rejected)"
+
+[[attempt]]
+status = 200
+body = "body.json"
+
+[[attempt]]
+status = 200
+body = "body.json"

@@ -1,0 +1,9 @@
+# Synthetic fixture: the response shape is inferred from public documentation, not
+# captured from the live service. Replaced by a real capture once the live smoke runs.
+synthetic = true
+shape = "shapes inferred from public documentation, not a live capture"
+note = "a healthy coding plan: an interval window and a weekly window"
+
+[[attempt]]
+status = 200
+body = "body.json"

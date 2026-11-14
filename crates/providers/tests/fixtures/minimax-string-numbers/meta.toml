@@ -1,0 +1,10 @@
+# Synthetic fixture: the response shape is inferred from public documentation, not
+# captured from the live service. Every value is a string, which is how providers
+# send numbers often enough for the PRD to require one lenient reading (C26).
+synthetic = true
+shape = "shapes inferred from public documentation, not a live capture"
+note = "counts, percentages and the reset moment all arrive as strings"
+
+[[attempt]]
+status = 200
+body = "body.json"

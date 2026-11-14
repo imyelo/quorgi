@@ -23,8 +23,8 @@ use support::{Replay, Scenario};
 const NO_SECRETS: &str = "/nonexistent/quorgi-test-secrets.toml";
 const CONFIG: &str = "/nonexistent/quorgi-test/config.toml";
 
-/// The five providers this slice registers without implementing.
-const UNIMPLEMENTED: &[&str] = &["zai", "opencode-go", "minimax", "newapi", "magpie"];
+/// The providers this slice still registers without implementing.
+const UNIMPLEMENTED: &[&str] = &["newapi", "magpie"];
 
 fn now() -> Timestamp {
     "2026-11-14T00:00:00Z".parse().expect("timestamp")
@@ -153,7 +153,7 @@ fn an_unimplemented_provider_shows_unavailable_and_asks_for_nothing() {
 #[test]
 fn the_registry_hands_a_stub_account_to_its_own_module() {
     let scenario = Scenario::load("ok-full");
-    let account = with_provider(&scenario.account(), "minimax");
+    let account = with_provider(&scenario.account(), "newapi");
     let replay = Replay::new(Vec::new());
 
     let outcome = registry_fetch(&account, &replay);

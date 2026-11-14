@@ -1,0 +1,32 @@
+{
+  "code": 200,
+  "success": true,
+  "data": {
+    "limits": [
+      {
+        "key": "five-hour",
+        "name": "5h",
+        "used": 250,
+        "limit": 1000,
+        "windowSeconds": 18000
+      },
+      {
+        "key": "weekly",
+        "name": "Weekly",
+        "used": 500,
+        "windowSeconds": 604800
+      },
+      {
+        "type": "TIME_LIMIT",
+        "percentage": 33
+      },
+      {
+        "windowSeconds": 86400,
+        "percentage": 5
+      },
+      {
+        "percentage": 90
+      }
+    ]
+  }
+}

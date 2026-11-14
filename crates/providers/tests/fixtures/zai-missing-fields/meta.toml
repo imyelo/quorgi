@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic; shapes inferred from public documentation, not a live capture. Windows with no percentage, no limit, no name, no duration and no reset time"
+http_status = 200
+referenced_by = ["ZAI-09", "ZAI-10", "ZAI-11", "ZAI-19"]

@@ -1,0 +1,4 @@
+synthetic = true
+note = "synthetic, not recorded; a numeric string, an out-of-range percentage, an unreadable percentage and a numeric resetsAt"
+http_status = 200
+referenced_by = ["OGO-08", "OGO-09"]

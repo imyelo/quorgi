@@ -1,0 +1,26 @@
+{
+  "base_resp": {
+    "status_code": 0,
+    "status_msg": "success"
+  },
+  "data": {
+    "plan": "Coding Plan",
+    "windows": [
+      {
+        "window": "interval",
+        "name": "5-hour",
+        "used": 0,
+        "limit": 0,
+        "status": 3
+      },
+      {
+        "window": "weekly",
+        "name": "Weekly",
+        "used": 2500,
+        "limit": 20000,
+        "reset_at": 1763500000,
+        "status": 1
+      }
+    ]
+  }
+}

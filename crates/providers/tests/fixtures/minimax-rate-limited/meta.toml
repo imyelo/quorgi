@@ -1,0 +1,13 @@
+# Synthetic fixture: the response shape is inferred from public documentation, not
+# captured from the live service.
+synthetic = true
+shape = "shapes inferred from public documentation, not a live capture"
+note = "both hosts ask the client to slow down"
+
+[[attempt]]
+status = 429
+body = "body.json"
+
+[[attempt]]
+status = 429
+body = "body.json"
