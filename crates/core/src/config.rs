@@ -47,6 +47,12 @@ pub struct TabbarConfig {
     pub budget_cells: usize,
     /// Whether a stale snapshot is marked with `~`.
     pub show_stale: bool,
+    /// Whether a stale or never-observed account starts a detached refresh.
+    ///
+    /// This is the tab bar's only implicit query, and the only switch that stops it:
+    /// off means the command reads files and nothing else, exactly as it did before
+    /// the refresh existed.
+    pub trigger_refresh: bool,
 }
 
 impl Default for TabbarConfig {
@@ -57,6 +63,7 @@ impl Default for TabbarConfig {
             max_accounts: 2,
             budget_cells: 32,
             show_stale: true,
+            trigger_refresh: true,
         }
     }
 }
@@ -297,6 +304,9 @@ fn parse_tabbar(
             "max_accounts" => tabbar.max_accounts = count(text, path, &field, setting)?,
             "budget_cells" => tabbar.budget_cells = count(text, path, &field, setting)?,
             "show_stale" => tabbar.show_stale = bool_setting(text, path, &field, setting)?,
+            "trigger_refresh" => {
+                tabbar.trigger_refresh = bool_setting(text, path, &field, setting)?;
+            }
             other => {
                 return Err(invalid(
                     text,
@@ -304,7 +314,7 @@ fn parse_tabbar(
                     &field,
                     item_span(setting),
                     format!(
-                        "unknown setting \"{other}\"; expected accounts, format, max_accounts, budget_cells or show_stale"
+                        "unknown setting \"{other}\"; expected accounts, format, max_accounts, budget_cells, show_stale or trigger_refresh"
                     ),
                 ));
             }
@@ -933,6 +943,10 @@ ttl_secs = 60
         assert_eq!(config.tabbar.max_accounts, 2);
         assert_eq!(config.tabbar.budget_cells, 32);
         assert!(config.tabbar.show_stale);
+        assert!(
+            config.tabbar.trigger_refresh,
+            "a stale line refreshes itself unless told not to"
+        );
     }
 
     #[test]
@@ -944,6 +958,7 @@ format = "{account} {primary.used}"
 max_accounts = 3
 budget_cells = 48
 show_stale = false
+trigger_refresh = false
 
 [[accounts]]
 id = "codex-work"
@@ -964,6 +979,7 @@ provider = "codex"
                 max_accounts: 3,
                 budget_cells: 48,
                 show_stale: false,
+                trigger_refresh: false,
             }
         );
     }
@@ -978,6 +994,11 @@ provider = "codex"
         assert_eq!(error.line, 3);
         assert!(error.detail.contains("alignment"), "{}", error.detail);
         assert!(error.detail.contains("budget_cells"), "{}", error.detail);
+        assert!(
+            error.detail.contains("trigger_refresh"),
+            "the message lists the settings this build knows: {}",
+            error.detail
+        );
     }
 
     #[test]
@@ -985,6 +1006,10 @@ provider = "codex"
         for (text, field) in [
             ("[tabbar]\nformat = 7\n", "tabbar.format"),
             ("[tabbar]\nshow_stale = \"yes\"\n", "tabbar.show_stale"),
+            (
+                "[tabbar]\ntrigger_refresh = \"no\"\n",
+                "tabbar.trigger_refresh",
+            ),
             ("[tabbar]\nmax_accounts = 2.5\n", "tabbar.max_accounts"),
             ("[tabbar]\nbudget_cells = \"32\"\n", "tabbar.budget_cells"),
             ("[tabbar]\naccounts = \"codex-work\"\n", "tabbar.accounts"),

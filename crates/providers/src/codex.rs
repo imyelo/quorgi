@@ -34,21 +34,24 @@
 use std::collections::HashSet;
 
 use jiff::Timestamp;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use toml_edit::Item;
 
 use quorgi_core::config::ProviderConfig;
 use quorgi_core::coordinator::RefreshPolicy;
 use quorgi_core::domain::{
-    Account, Amount, Balance, Failure, Observation, ResetCard, ResetCards, Status, Unit, Window,
+    Account, Balance, Failure, Observation, ResetCard, ResetCards, Status, Unit, Window,
 };
 use quorgi_core::normalise::{
-    dedupe_id, duration_id, percentages, slug, timestamp_from_epoch, window_id, window_kind,
-    window_name,
+    dedupe_id, duration_id, percentages, slug, window_id, window_kind, window_name,
 };
 use quorgi_core::redact::Redactor;
 
-use crate::http::{HttpClient, HttpError, HttpRequest};
+use crate::common::{
+    classify_status, describe_http_error, failure_with_snippet, lenient_count, lenient_integer,
+    lenient_number, lenient_seconds, parse_timestamp, timestamp_from_seconds, unknown_unit,
+};
+use crate::http::{HttpClient, HttpRequest};
 
 /// The refresh context lives in [`crate`] now that every adapter shares it; this
 /// re-export keeps `codex::FetchContext` working for callers that still name it.
@@ -95,7 +98,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         Err(error) => {
             return Err(Failure {
                 status: Status::Unavailable,
-                message: describe_http_error(&error, &redactor),
+                message: describe_http_error(&error, &redactor, MAX_ERROR_CHARS),
             });
         }
     };
@@ -234,66 +237,6 @@ fn endpoint_url(base: &str, official_path: &str, relay_path: &str) -> String {
     }
 }
 
-/// The parsed numeric value of a JSON scalar, or `None` when it is not a number.
-///
-/// A string is read as a number because real responses carry values that way; a
-/// non-finite result is unknown, never a value.
-fn number_value(value: &serde_json::Value) -> Option<f64> {
-    let parsed = match value {
-        serde_json::Value::Number(number) => number.as_f64(),
-        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    }?;
-    parsed.is_finite().then_some(parsed)
-}
-
-/// A numeric field as `f64`: number or numeric string, anything else unknown.
-fn lenient_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.as_ref().and_then(number_value))
-}
-
-/// An integral value from the same lenient reading. A fractional or out-of-range
-/// number is unknown: seconds and counts are not rounded into something else.
-fn whole_value(value: &serde_json::Value) -> Option<f64> {
-    number_value(value).filter(|number| number.fract() == 0.0)
-}
-
-fn lenient_seconds<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value
-        .as_ref()
-        .and_then(whole_value)
-        .and_then(|number| (number >= 0.0 && number <= u64::MAX as f64).then_some(number as u64)))
-}
-
-fn lenient_epoch<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.as_ref().and_then(whole_value).and_then(|number| {
-        (number >= i64::MIN as f64 && number <= i64::MAX as f64).then_some(number as i64)
-    }))
-}
-
-fn lenient_count<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value
-        .as_ref()
-        .and_then(whole_value)
-        .and_then(|number| (number >= 0.0 && number <= u32::MAX as f64).then_some(number as u32)))
-}
-
 #[derive(Debug, Default, Deserialize)]
 struct UsageResponse {
     plan_type: Option<String>,
@@ -325,7 +268,7 @@ struct WindowPayload {
     reset_after: Option<f64>,
     #[serde(default, deserialize_with = "lenient_number")]
     reset_after_seconds: Option<f64>,
-    #[serde(default, deserialize_with = "lenient_epoch")]
+    #[serde(default, deserialize_with = "lenient_integer")]
     reset_at: Option<i64>,
     starts_at: Option<String>,
     expires_at: Option<String>,
@@ -462,11 +405,14 @@ fn build_window(
 
     let starts_at = payload.starts_at.as_deref().and_then(parse_timestamp);
     let expires_at = payload.expires_at.as_deref().and_then(parse_timestamp);
-    let resets_at = payload.reset_at.and_then(timestamp_from_epoch).or_else(|| {
-        payload
-            .reset_seconds()
-            .and_then(|seconds| timestamp_from_epoch(now.as_second().saturating_add(seconds)))
-    });
+    let resets_at = payload
+        .reset_at
+        .and_then(timestamp_from_seconds)
+        .or_else(|| {
+            payload
+                .reset_seconds()
+                .and_then(|seconds| timestamp_from_seconds(now.as_second().saturating_add(seconds)))
+        });
 
     let (used_percent, remaining_percent) =
         percentages(payload.used_percent, payload.used, payload.limit);
@@ -493,14 +439,6 @@ fn build_window(
     }
 }
 
-/// A provider count whose unit the provider did not name.
-fn unknown_unit(value: Option<f64>) -> Option<Amount> {
-    value.map(|value| Amount {
-        value,
-        unit: Unit::Unknown,
-    })
-}
-
 fn balances(credits: Option<&Credits>) -> Vec<Balance> {
     let Some(credits) = credits else {
         return Vec::new();
@@ -523,20 +461,6 @@ fn reset_cards(reset_credits: Option<&ResetCredits>) -> Option<ResetCards> {
     Some(ResetCards { count, cards: None })
 }
 
-fn parse_timestamp(text: &str) -> Option<Timestamp> {
-    text.parse().ok()
-}
-
-fn describe_http_error(error: &HttpError, redactor: &Redactor) -> String {
-    match error {
-        HttpError::Timeout => "request timed out".to_string(),
-        HttpError::Transport(detail) => truncate(
-            &redactor.redact(&format!("network error: {detail}")),
-            MAX_ERROR_CHARS,
-        ),
-    }
-}
-
 /// What a non-2xx answer means, and the short redacted snippet that explains it.
 ///
 /// A 401 — or any body naming `token_expired` — is the credential's fault; a 429 is
@@ -545,38 +469,26 @@ fn describe_http_error(error: &HttpError, redactor: &Redactor) -> String {
 /// coordination layer, and the header must never become data.
 fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
     let text = String::from_utf8_lossy(body);
-    let status_kind = if status == 401 || text.contains("token_expired") {
+    let kind = if status == 401 || text.contains("token_expired") {
         Status::Unauthenticated
-    } else if status == 429 {
-        Status::RateLimited
     } else {
-        Status::Unavailable
+        classify_status(status, false)
     };
 
-    let snippet = truncate(&redactor.redact(&text), MAX_ERROR_CHARS);
-    let mut message = match status_kind {
+    let message = match kind {
         Status::Unauthenticated => format!("provider rejected the access token (HTTP {status})"),
         Status::RateLimited => format!("provider rate limited the request (HTTP {status})"),
         _ => format!("provider returned HTTP {status}"),
     };
-    if !snippet.trim().is_empty() {
-        message.push_str(": ");
-        message.push_str(&snippet);
-    }
 
-    Failure {
-        status: status_kind,
-        message: truncate(&message, MAX_ERROR_CHARS),
-    }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    failure_with_snippet(
+        kind,
+        message,
+        &text,
+        redactor,
+        MAX_ERROR_CHARS,
+        MAX_ERROR_CHARS,
+    )
 }
 
 #[cfg(test)]

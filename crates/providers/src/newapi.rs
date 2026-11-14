@@ -53,7 +53,7 @@
 //! Numeric fields are read leniently (PRD C26): a JSON string holding a number is a
 //! number, and one unreadable value becomes unknown rather than failing the body.
 
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use toml_edit::Value as TomlValue;
 
@@ -63,7 +63,11 @@ use quorgi_core::domain::{Account, Balance, Failure, Observation, Status, Unit};
 use quorgi_core::redact::Redactor;
 
 pub use crate::FetchContext;
-use crate::http::{HttpClient, HttpError, HttpRequest};
+use crate::common::{
+    describe_http_error, failure_with_snippet, known_status, lenient_bool, lenient_number,
+    lenient_text, number_value,
+};
+use crate::http::{HttpClient, HttpRequest};
 
 /// The id the registry, config and the CLI agree on.
 pub const ID: &str = "newapi";
@@ -295,7 +299,13 @@ fn get(
 ) -> Result<Envelope, Failure> {
     let response = match http.execute(request) {
         Ok(response) => response,
-        Err(error) => return Err(unavailable(describe_http_error(&error, redactor))),
+        Err(error) => {
+            return Err(unavailable(describe_http_error(
+                &error,
+                redactor,
+                MAX_ERROR_CHARS,
+            )));
+        }
     };
 
     let parsed = serde_json::from_slice::<Envelope>(&response.body).ok();
@@ -374,57 +384,6 @@ impl Envelope {
     }
 }
 
-// --- Lenient scalars (PRD C26) ------------------------------------------------
-
-/// The parsed numeric value of a JSON scalar, or `None` when it is not a number.
-fn number_value(value: &Value) -> Option<f64> {
-    let parsed = match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    }?;
-    parsed.is_finite().then_some(parsed)
-}
-
-fn lenient_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<Value>::deserialize(deserializer)?;
-    Ok(value.as_ref().and_then(number_value))
-}
-
-/// A text field: a string as sent, a bare number as its decimal form, anything else
-/// unknown.
-fn lenient_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<Value>::deserialize(deserializer)?;
-    Ok(match value {
-        Some(Value::String(text)) => Some(text),
-        Some(Value::Number(number)) => Some(number.to_string()),
-        _ => None,
-    })
-}
-
-fn lenient_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<Value>::deserialize(deserializer)?;
-    Ok(match value {
-        Some(Value::Bool(flag)) => Some(flag),
-        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        },
-        Some(Value::Number(number)) => number.as_f64().map(|number| number != 0.0),
-        _ => None,
-    })
-}
-
 // --- Failures -----------------------------------------------------------------
 
 /// What a refused answer means, and the short redacted snippet that explains it.
@@ -463,11 +422,11 @@ fn refusal(
     let kind = detail
         .as_deref()
         .and_then(classify_text)
-        .or_else(|| classify_status(status))
+        .or_else(|| known_status(status, true))
         .or_else(|| {
             body_code
                 .and_then(|code| u16::try_from(code).ok())
-                .and_then(classify_status)
+                .and_then(|code| known_status(code, true))
         })
         .unwrap_or(Status::Unavailable);
 
@@ -475,7 +434,7 @@ fn refusal(
         Some(code) => format!("HTTP {status}, body code {code}"),
         None => format!("HTTP {status}"),
     };
-    let mut message = match kind {
+    let message = match kind {
         Status::Unauthenticated => {
             format!("provider rejected the credential or the user id ({location})")
         }
@@ -483,18 +442,14 @@ fn refusal(
         _ => format!("provider returned {location}"),
     };
 
-    if let Some(detail) = detail {
-        let snippet = truncate(&redactor.redact(&detail), MAX_ERROR_CHARS / 2);
-        if !snippet.trim().is_empty() {
-            message.push_str(": ");
-            message.push_str(&snippet);
-        }
-    }
-
-    Some(Failure {
-        status: kind,
-        message: truncate(&message, MAX_ERROR_CHARS),
-    })
+    Some(failure_with_snippet(
+        kind,
+        message,
+        detail.as_deref().unwrap_or_default(),
+        redactor,
+        MAX_ERROR_CHARS / 2,
+        MAX_ERROR_CHARS,
+    ))
 }
 
 /// What the provider's own words say about a refusal.
@@ -515,42 +470,11 @@ fn classify_text(text: &str) -> Option<Status> {
     None
 }
 
-/// What an HTTP status says when the body has no opinion.
-///
-/// 403 is the credential's fault here, not the site's: NewAPI answers it when the
-/// `New-Api-User` header is missing or names the wrong user.
-fn classify_status(status: u16) -> Option<Status> {
-    match status {
-        401 | 403 => Some(Status::Unauthenticated),
-        429 => Some(Status::RateLimited),
-        _ => None,
-    }
-}
-
 fn unavailable(message: impl Into<String>) -> Failure {
     Failure {
         status: Status::Unavailable,
         message: message.into(),
     }
-}
-
-fn describe_http_error(error: &HttpError, redactor: &Redactor) -> String {
-    match error {
-        HttpError::Timeout => "request timed out".to_string(),
-        HttpError::Transport(detail) => truncate(
-            &redactor.redact(&format!("network error: {detail}")),
-            MAX_ERROR_CHARS,
-        ),
-    }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]

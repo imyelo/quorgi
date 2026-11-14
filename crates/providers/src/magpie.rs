@@ -82,18 +82,22 @@
 use std::collections::HashSet;
 
 use jiff::Timestamp;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use toml_edit::Item;
 
 use quorgi_core::config::ProviderConfig;
 use quorgi_core::coordinator::RefreshPolicy;
 use quorgi_core::domain::{
-    Account, Amount, Balance, Failure, Observation, Status, Unit, Window, WindowKind,
+    Account, Balance, Failure, Observation, Status, Unit, Window, WindowKind,
 };
 use quorgi_core::normalise::{dedupe_id, percentages, window_id, window_name};
 use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
+use crate::common::{
+    classify_status, failure_with_snippet, lenient_number, lenient_text, parse_timestamp, truncate,
+    unknown_unit,
+};
 use crate::http::{HttpError, HttpRequest};
 
 /// The id the registry, config and the CLI agree on.
@@ -426,14 +430,6 @@ fn build_window(payload: &WindowPayload, used_ids: &mut HashSet<String>) -> Wind
     }
 }
 
-/// A count whose unit the upstream did not name.
-fn unknown_unit(value: Option<f64>) -> Option<Amount> {
-    value.map(|value| Amount {
-        value,
-        unit: Unit::Unknown,
-    })
-}
-
 // --- Balances -----------------------------------------------------------------
 
 /// One balance entry as its parts: `¥99.99 · $9.99` is two balances, not one string.
@@ -528,42 +524,11 @@ fn number(text: &str) -> Option<f64> {
 
 /// An RFC 3339 instant, converted to UTC by its own offset. An unreadable value is
 /// absent; it is never replaced by "now".
+///
+/// magpie's timestamps arrive as text that may carry surrounding space, so this
+/// adapter trims first; the other adapters' timestamp fields arrive bare.
 fn timestamp(text: &str) -> Option<Timestamp> {
-    text.trim().parse::<Timestamp>().ok()
-}
-
-// --- Lenient scalars (PRD C26) ------------------------------------------------
-
-/// The parsed numeric value of a JSON scalar, or `None` when it is not a number.
-fn number_value(value: &serde_json::Value) -> Option<f64> {
-    let parsed = match value {
-        serde_json::Value::Number(number) => number.as_f64(),
-        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    }?;
-    parsed.is_finite().then_some(parsed)
-}
-
-fn lenient_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.as_ref().and_then(number_value))
-}
-
-/// A text field: a string as sent, a bare number as its decimal form, anything else
-/// unknown. A wrong type here must not cost the rest of the entry.
-fn lenient_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(match value {
-        Some(serde_json::Value::String(text)) => Some(text),
-        Some(serde_json::Value::Number(number)) => Some(number.to_string()),
-        _ => None,
-    })
+    parse_timestamp(text.trim())
 }
 
 // --- Failures -----------------------------------------------------------------
@@ -571,13 +536,9 @@ where
 /// What a non-2xx answer means. Only the status can classify it, so the body is quoted
 /// only as the short redacted snippet that explains it.
 fn status_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
-    let kind = match status {
-        401 | 403 => Status::Unauthenticated,
-        429 => Status::RateLimited,
-        _ => Status::Unavailable,
-    };
+    let kind = classify_status(status, true);
 
-    let mut message = match kind {
+    let message = match kind {
         Status::Unauthenticated => format!(
             "the magpie service refused the request (HTTP {status}); this adapter sends no credential, so a gateway in front of magpie must not demand one"
         ),
@@ -588,16 +549,14 @@ fn status_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
     };
 
     let text = String::from_utf8_lossy(body);
-    let snippet = truncate(&redactor.redact(&text), MAX_ERROR_CHARS / 2);
-    if !snippet.trim().is_empty() {
-        message.push_str(": ");
-        message.push_str(&snippet);
-    }
-
-    Failure {
-        status: kind,
-        message: truncate(&message, MAX_ERROR_CHARS),
-    }
+    failure_with_snippet(
+        kind,
+        message,
+        &text,
+        redactor,
+        MAX_ERROR_CHARS / 2,
+        MAX_ERROR_CHARS,
+    )
 }
 
 /// Why no answer arrived. A stopped magpie lands here, and the message has to say so:
@@ -619,15 +578,6 @@ fn unavailable(message: impl Into<String>) -> Failure {
         status: Status::Unavailable,
         message: message.into(),
     }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
 }
 
 #[cfg(test)]

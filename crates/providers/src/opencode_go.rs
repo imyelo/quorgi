@@ -45,8 +45,7 @@
 
 use std::collections::HashSet;
 
-use jiff::Timestamp;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use toml_edit::Item;
 
@@ -56,7 +55,11 @@ use quorgi_core::domain::{Account, Failure, Observation, Status, Window};
 use quorgi_core::normalise::{dedupe_id, percentages, window_id, window_kind, window_name};
 use quorgi_core::redact::Redactor;
 
-use crate::http::{HttpError, HttpRequest};
+use crate::common::{
+    classify_status, describe_http_error, failure_with_snippet, lenient_number, lenient_seconds,
+    parse_timestamp,
+};
+use crate::http::HttpRequest;
 
 pub use crate::FetchContext;
 
@@ -123,7 +126,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         Err(error) => {
             return Err(Failure {
                 status: Status::Unavailable,
-                message: describe_http_error(&error, &redactor),
+                message: describe_http_error(&error, &redactor, MAX_ERROR_CHARS),
             });
         }
     };
@@ -189,41 +192,6 @@ fn usage_url(base: &str) -> String {
     let base = base.trim_end_matches('/');
     let base = base.strip_suffix("/v1").unwrap_or(base);
     format!("{base}{USAGE_PATH}")
-}
-
-/// The parsed numeric value of a JSON scalar, or `None` when it is not a number.
-fn number_value(value: &Value) -> Option<f64> {
-    let parsed = match value {
-        Value::Number(number) => number.as_f64(),
-        Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    }?;
-    parsed.is_finite().then_some(parsed)
-}
-
-fn lenient_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<Value>::deserialize(deserializer)?;
-    Ok(value.as_ref().and_then(number_value))
-}
-
-/// An integral value from the same lenient reading. A fractional or out-of-range
-/// number is unknown: seconds are not rounded into something else.
-fn whole_value(value: &Value) -> Option<f64> {
-    number_value(value).filter(|number| number.fract() == 0.0)
-}
-
-fn lenient_seconds<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<Value>::deserialize(deserializer)?;
-    Ok(value
-        .as_ref()
-        .and_then(whole_value)
-        .and_then(|number| (number >= 0.0 && number <= u64::MAX as f64).then_some(number as u64)))
 }
 
 /// The usage body: the windows either wrapped in `usage` or at the top level.
@@ -414,20 +382,6 @@ fn window_key_id(payload: &WindowPayload, container_key: &str) -> String {
     window_id(key, payload.duration_secs, payload.name.as_deref())
 }
 
-fn parse_timestamp(text: &str) -> Option<Timestamp> {
-    text.parse().ok()
-}
-
-fn describe_http_error(error: &HttpError, redactor: &Redactor) -> String {
-    match error {
-        HttpError::Timeout => "request timed out".to_string(),
-        HttpError::Transport(detail) => truncate(
-            &redactor.redact(&format!("network error: {detail}")),
-            MAX_ERROR_CHARS,
-        ),
-    }
-}
-
 /// What a non-2xx answer means, and the short redacted snippet that explains it.
 ///
 /// The mapping is the project-wide one: a 401 is the session's fault, a 429 is the
@@ -436,40 +390,24 @@ fn describe_http_error(error: &HttpError, redactor: &Redactor) -> String {
 /// deliberately not read: retry timing belongs to the coordination layer.
 fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
     let text = String::from_utf8_lossy(body);
-    let status_kind = if status == 401 {
-        Status::Unauthenticated
-    } else if status == 429 {
-        Status::RateLimited
-    } else {
-        Status::Unavailable
-    };
+    let kind = classify_status(status, false);
 
-    let snippet = truncate(&redactor.redact(&text), MAX_ERROR_CHARS);
-    let mut message = match status_kind {
+    let message = match kind {
         Status::Unauthenticated => {
             format!("provider rejected the console session (HTTP {status})")
         }
         Status::RateLimited => format!("provider rate limited the request (HTTP {status})"),
         _ => format!("provider returned HTTP {status}"),
     };
-    if !snippet.trim().is_empty() {
-        message.push_str(": ");
-        message.push_str(&snippet);
-    }
 
-    Failure {
-        status: status_kind,
-        message: truncate(&message, MAX_ERROR_CHARS),
-    }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    failure_with_snippet(
+        kind,
+        message,
+        &text,
+        redactor,
+        MAX_ERROR_CHARS,
+        MAX_ERROR_CHARS,
+    )
 }
 
 #[cfg(test)]

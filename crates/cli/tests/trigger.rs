@@ -1,0 +1,407 @@
+//! The tab bar's one implicit query, as two real processes see it.
+//!
+//! Every case runs the real binary against a temporary `QUORGI_HOME` and a loopback
+//! endpoint. "A child really ran" is never inferred from the absence of an error: it
+//! is the endpoint's own hit counter moving, or `observed_at` advancing on disk.
+//! "The parent did not wait" is wall time against an endpoint that deliberately
+//! sleeps, and "the child wrote nothing into the line" is the exact bytes of stdout.
+
+mod support;
+
+use std::fs;
+use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+
+use quorgi_core::clock::SystemClock;
+use quorgi_core::domain::{AccountId, ProviderId, Snapshot, Status, Window, WindowKind};
+use quorgi_core::lock::AccountLock;
+use quorgi_core::store::SnapshotStore;
+use support::{Server, fixture, fixture_text, run, temp_home};
+
+const USAGE_PATH: &str = "/api/codex/usage";
+
+/// How long a test waits for a background child before calling it absent.
+const DEADLINE: Duration = Duration::from_secs(15);
+
+/// Long enough for a spawned child to reach a loopback endpoint if one was spawned.
+const GRACE: Duration = Duration::from_millis(500);
+
+/// A config with Codex accounts pointed at one endpoint.
+///
+/// The interval is zero so a test never mistakes "the interval said no" for "no child
+/// was started"; the TTL is five minutes, so only the seeded dates decide staleness.
+fn write_config(home: &Path, base_url: &str, ids: &[&str], trigger_refresh: bool) {
+    let mut text = format!(
+        concat!(
+            "[tabbar]\n",
+            "trigger_refresh = {}\n",
+            "\n",
+            "[providers.codex]\n",
+            "min_interval_secs = 0\n",
+            "ttl_secs = 300\n",
+            "\n",
+        ),
+        trigger_refresh
+    );
+
+    for id in ids {
+        text.push_str(&format!(
+            concat!(
+                "[[accounts]]\n",
+                "id = \"{id}\"\n",
+                "provider = \"codex\"\n",
+                "label = \"{id}\"\n",
+                "credential = {{ kind = \"file\", name = \"{credential}\" }}\n",
+                "options = {{ base_url = \"{base_url}\" }}\n",
+                "\n",
+            ),
+            id = id,
+            credential = fixture("ok-full", "auth.json").display(),
+            base_url = base_url,
+        ));
+    }
+
+    fs::write(home.join("config.toml"), text).expect("write config");
+}
+
+fn at(seconds_ago: i64) -> Timestamp {
+    Timestamp::from_second(Timestamp::now().as_second() - seconds_ago).expect("timestamp")
+}
+
+/// Writes a stored snapshot directly, with the observation time the test wants.
+fn seed(home: &Path, id: &str, left: f64, observed_at: Timestamp) {
+    let snapshot = Snapshot {
+        account: AccountId::new(id),
+        provider: ProviderId::new("codex"),
+        status: Status::Ok,
+        plan: Some("pro".to_string()),
+        windows: vec![Window {
+            id: "5h".to_string(),
+            name: "5h".to_string(),
+            primary: true,
+            kind: WindowKind::Recurring,
+            duration_secs: Some(18_000),
+            anchor: None,
+            starts_at: None,
+            resets_at: None,
+            expires_at: None,
+            used: None,
+            limit: None,
+            remaining: None,
+            used_percent: Some(100.0 - left),
+            remaining_percent: Some(left),
+        }],
+        balances: Vec::new(),
+        reset_cards: None,
+        observed_at: Some(observed_at),
+        source_time: None,
+        error: None,
+    };
+
+    SnapshotStore::new(home.join("cache/snapshots"))
+        .save(&snapshot)
+        .expect("seed the snapshot");
+}
+
+fn stored(home: &Path, id: &str) -> Snapshot {
+    SnapshotStore::new(home.join("cache/snapshots"))
+        .load(&AccountId::new(id))
+        .unwrap_or_else(|| panic!("no stored snapshot for {id}"))
+}
+
+/// Adds `[tabbar] accounts`, the display subset and its order.
+fn list_in_tabbar(home: &Path, ids: &[&str]) {
+    let path = home.join("config.toml");
+    let listed = ids
+        .iter()
+        .map(|id| format!("\"{id}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    fs::write(
+        &path,
+        fs::read_to_string(&path)
+            .expect("the config just written")
+            .replace(
+                "[tabbar]\ntrigger_refresh = true",
+                &format!("[tabbar]\ntrigger_refresh = true\naccounts = [{listed}]"),
+            ),
+    )
+    .expect("write config");
+}
+
+/// Polls until `condition` holds. The deadline is a test failure, never a hang.
+fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    let deadline = Instant::now() + DEADLINE;
+    while !condition() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_stale_account_is_refreshed_after_the_old_line_is_printed() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_config(home.path(), &server.base_url(), &["codex-work"], true);
+    let seeded_at = at(600);
+    seed(home.path(), "codex-work", 57.0, seeded_at);
+
+    let output = run(home.path(), &["tabbar"]);
+
+    // The line is the stored value, byte for byte: the child was started after it.
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "CW 57% ~\n");
+    assert!(output.stderr.is_empty(), "stderr: {}", output.stderr);
+
+    // The endpoint is the witness that a child existed, and the snapshot moving is
+    // the witness that the child finished the refresh it was started for.
+    wait_for("the background child to reach the endpoint", || {
+        server.path_hits(USAGE_PATH) >= 1
+    });
+    wait_for("the stored observation to move forward", || {
+        stored(home.path(), "codex-work").observed_at > Some(seeded_at)
+    });
+
+    let refreshed = stored(home.path(), "codex-work");
+    assert_eq!(refreshed.status, Status::Ok);
+    assert_eq!(refreshed.account, AccountId::new("codex-work"));
+}
+
+#[test]
+fn a_slow_endpoint_does_not_delay_the_line() {
+    let home = temp_home();
+    let server = Server::with_delay(
+        200,
+        fixture_text("ok-full", "usage.json"),
+        Duration::from_secs(1),
+    );
+    write_config(home.path(), &server.base_url(), &["codex-work"], true);
+    let seeded_at = at(600);
+    seed(home.path(), "codex-work", 57.0, seeded_at);
+
+    let started = Instant::now();
+    let output = run(home.path(), &["tabbar"]);
+    let elapsed = started.elapsed();
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "CW 57% ~\n");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "the line must not wait for a one-second endpoint (waited {elapsed:?})"
+    );
+
+    // The child did run; it simply did not get to answer this line. This also proves
+    // the child holds none of the parent's pipes: `run` returns when the process
+    // exits *and* every inherited write end is closed, so a child that inherited
+    // stdout or stderr would have kept this call open for the full request.
+    wait_for("the detached refresh to finish", || {
+        stored(home.path(), "codex-work").observed_at > Some(seeded_at)
+    });
+    assert!(server.path_hits(USAGE_PATH) >= 1);
+}
+
+#[test]
+fn a_fresh_account_starts_no_child() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_config(home.path(), &server.base_url(), &["codex-work"], true);
+    let seeded_at = at(0);
+    seed(home.path(), "codex-work", 57.0, seeded_at);
+
+    let output = run(home.path(), &["tabbar"]);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "CW 57%\n");
+
+    // A child that existed would have reached this loopback endpoint by now.
+    thread::sleep(GRACE);
+    assert_eq!(server.hits(), 0, "fresh data is answered without a request");
+    assert_eq!(
+        stored(home.path(), "codex-work").observed_at,
+        Some(seeded_at),
+        "nothing rewrote the snapshot"
+    );
+}
+
+#[test]
+fn trigger_refresh_false_is_a_pure_read_again() {
+    let home = temp_home();
+    let server = Server::with_delay(
+        200,
+        fixture_text("ok-full", "usage.json"),
+        Duration::from_secs(1),
+    );
+    write_config(home.path(), &server.base_url(), &["codex-work"], false);
+    let seeded_at = at(600);
+    seed(home.path(), "codex-work", 57.0, seeded_at);
+
+    let started = Instant::now();
+    let output = run(home.path(), &["tabbar"]);
+    let elapsed = started.elapsed();
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "CW 57% ~\n");
+    assert!(output.stderr.is_empty(), "stderr: {}", output.stderr);
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "no waiting either way"
+    );
+
+    // A stale account with a slow endpoint: a child would be inside its request by
+    // now, so zero hits after the grace period means no child was started.
+    thread::sleep(GRACE);
+    assert_eq!(server.hits(), 0, "the switch turns the implicit query off");
+    assert_eq!(
+        stored(home.path(), "codex-work").observed_at,
+        Some(seeded_at),
+        "nothing rewrote the snapshot"
+    );
+}
+
+#[test]
+fn a_held_lock_means_no_second_refresh_and_no_wait() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_config(home.path(), &server.base_url(), &["codex-work"], true);
+    let seeded_at = at(600);
+    seed(home.path(), "codex-work", 57.0, seeded_at);
+
+    // Another process is already refreshing this account: the lock is the in-flight
+    // marker, so the tab bar must not start a second one.
+    let guard = AccountLock::acquire(
+        &home.path().join("state/locks"),
+        &AccountId::new("codex-work"),
+        Duration::ZERO,
+        &SystemClock,
+    )
+    .expect("acquire the account lock")
+    .expect("nothing else holds it");
+
+    let started = Instant::now();
+    let output = run(home.path(), &["tabbar"]);
+    let elapsed = started.elapsed();
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "CW 57% ~\n");
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "a held lock is skipped, not waited for (waited {elapsed:?})"
+    );
+
+    thread::sleep(GRACE);
+    assert_eq!(server.hits(), 0, "the lock holder does the requesting");
+    assert_eq!(
+        stored(home.path(), "codex-work").observed_at,
+        Some(seeded_at)
+    );
+
+    // The lock is now free. A child started while it was held would be sitting in
+    // `acquire`, and would refresh by itself the moment this drop lands. Nothing
+    // arrives, so no child was started: the lock really was the reason for silence.
+    drop(guard);
+    thread::sleep(GRACE);
+    assert_eq!(
+        server.hits(),
+        0,
+        "no child was left waiting on the lock we just released"
+    );
+    assert_eq!(
+        stored(home.path(), "codex-work").observed_at,
+        Some(seeded_at)
+    );
+
+    // A call made now, with the lock free, does refresh — the silence above was the
+    // lock and not a broken trigger.
+    let again = run(home.path(), &["tabbar"]);
+    assert_eq!(again.code, 0, "stderr: {}", again.stderr);
+    wait_for("the refresh that the lock had blocked", || {
+        stored(home.path(), "codex-work").observed_at > Some(seeded_at)
+    });
+    assert!(server.path_hits(USAGE_PATH) >= 1);
+}
+
+#[test]
+fn each_stale_account_is_refreshed_once_per_call() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_config(
+        home.path(),
+        &server.base_url(),
+        &["codex-one", "codex-two"],
+        true,
+    );
+    let seeded_at = at(600);
+    seed(home.path(), "codex-one", 57.0, seeded_at);
+    seed(home.path(), "codex-two", 89.0, seeded_at);
+
+    let output = run(home.path(), &["tabbar"]);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "CO 57% ~ · CT 89% ~\n");
+
+    wait_for("both accounts to be refreshed", || {
+        stored(home.path(), "codex-one").observed_at > Some(seeded_at)
+            && stored(home.path(), "codex-two").observed_at > Some(seeded_at)
+    });
+
+    // One usage request per account, and no third from a duplicate spawn.
+    thread::sleep(GRACE);
+    assert_eq!(
+        server.path_hits(USAGE_PATH),
+        2,
+        "two stale accounts, two children"
+    );
+}
+
+#[test]
+fn the_same_account_listed_twice_is_refreshed_once() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_config(home.path(), &server.base_url(), &["codex-work"], true);
+    list_in_tabbar(home.path(), &["codex-work", "codex-work"]);
+    let seeded_at = at(600);
+    seed(home.path(), "codex-work", 57.0, seeded_at);
+
+    let output = run(home.path(), &["tabbar"]);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+
+    wait_for("the one account to be refreshed", || {
+        stored(home.path(), "codex-work").observed_at > Some(seeded_at)
+    });
+    thread::sleep(GRACE);
+    assert_eq!(
+        server.path_hits(USAGE_PATH),
+        1,
+        "one account is one refresh, however often it is listed"
+    );
+}
+
+#[test]
+fn a_failing_child_changes_neither_the_bytes_nor_the_exit_code() {
+    let home = temp_home();
+    let server = Server::with_status(401, "{\"error\":{\"message\":\"bad token\"}}");
+    write_config(home.path(), &server.base_url(), &["codex-work"], true);
+    let seeded_at = at(600);
+    seed(home.path(), "codex-work", 57.0, seeded_at);
+
+    let output = run(home.path(), &["tabbar"]);
+
+    assert_eq!(output.code, 0, "a failed refresh is not a failed tab bar");
+    assert_eq!(output.stdout, "CW 57% ~\n", "the old value is still shown");
+    assert!(output.stderr.is_empty(), "stderr: {}", output.stderr);
+
+    // The child's failure is observable where it belongs: in the snapshot, which now
+    // carries the rejected credential and keeps the observation time of the numbers.
+    wait_for("the child to record its failure", || {
+        stored(home.path(), "codex-work").status == Status::Unauthenticated
+    });
+    let failed = stored(home.path(), "codex-work");
+    assert_eq!(
+        failed.observed_at,
+        Some(seeded_at),
+        "numbers are not erased"
+    );
+    assert_eq!(failed.windows[0].remaining_percent, Some(57.0));
+}

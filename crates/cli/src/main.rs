@@ -2,8 +2,9 @@
 //!
 //! `refresh` fetches one account (or all enabled accounts), normalises the answer
 //! and writes a snapshot. `get` refreshes by default and reads the same snapshots,
-//! while `get --cached-only` never opens a socket. `tabbar` only ever reads them: it
-//! is the surface that must stay fast and offline.
+//! while `get --cached-only` never opens a socket. `tabbar` prints one line from the
+//! snapshots and starts a detached refresh for accounts whose data is stale — that
+//! is the only query it ever makes, and `[tabbar] trigger_refresh = false` removes it.
 //!
 //! The first two commands go through the coordinator, which owns the per-account
 //! lock, the minimum interval and the failure backoff. One command invocation is a
@@ -27,6 +28,7 @@ use quorgi_core::redact::redact;
 use quorgi_core::state::StateStore;
 use quorgi_core::store::SnapshotStore;
 use quorgi_core::tabbar;
+use quorgi_core::trigger;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch};
 
@@ -192,10 +194,16 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
 
 /// The one-line tab bar: stored snapshots, formatted, in one fixed width.
 ///
-/// No lock, no HTTP client and no credential: this command runs every few seconds
-/// inside a host's status bar, so it may read files and compute, nothing more. Every
-/// data state — no config, no snapshot, every account failed, every account stale —
-/// is a successful run with whatever the line can say.
+/// The line itself never waits for the network. It is read from the snapshots on
+/// disk, and when one of those is stale — or was never taken — a detached child is
+/// left behind to refresh it while this command returns the stored value. That is
+/// the only implicit query in the product (C1); `trigger_refresh = false` turns it
+/// off and makes the command a pure read again.
+///
+/// Every data state — no config, no snapshot, every account failed, every account
+/// stale — is a successful run with whatever the line can say. Starting the refresh
+/// is best effort too: a child that cannot be spawned costs one old line, never an
+/// error.
 fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
     if let Some(argument) = arguments.into_iter().next() {
         return usage_error(&format!("tabbar takes no arguments (got \"{argument}\")"));
@@ -245,12 +253,55 @@ fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
         })
         .collect();
 
-    println!(
-        "{}",
-        tabbar::render(&entries, &config.tabbar, Timestamp::now())
-    );
+    // One clock reading for the line and for the refresh decision, so the mark and
+    // the spawn cannot disagree about whether the data is stale.
+    let now = Timestamp::now();
+    println!("{}", tabbar::render(&entries, &config.tabbar, now));
+
+    // After the line, never before it: whatever a child writes to disk from here on
+    // cannot reach the bytes this command has already produced.
+    if config.tabbar.trigger_refresh {
+        refresh_in_background(&environment, config, &accounts, &snapshots, now);
+    }
 
     ExitCode::SUCCESS
+}
+
+/// Starts one detached refresh per account the printed line cannot answer for.
+///
+/// The set of accounts comes from [`trigger::pending`], which drops fresh data, the
+/// accounts this build has no adapter for, and any account listed twice. On top of
+/// that, nothing is started while another process holds the account lock: the lock
+/// *is* the in-flight marker (C28), and its holder is already doing the work.
+///
+/// The child re-checks the interval and the backoff inside its own coordinator call,
+/// so this deliberately does not duplicate those gates: scheduling stays in one place,
+/// and the worst a missed gate can cost here is one child that does nothing. A spawn
+/// that fails is ignored — the tab bar has already printed.
+fn refresh_in_background(
+    environment: &Environment,
+    config: &Config,
+    accounts: &[&Account],
+    snapshots: &[Option<Snapshot>],
+    now: Timestamp,
+) {
+    let candidates: Vec<trigger::Candidate<'_>> = accounts
+        .iter()
+        .zip(snapshots)
+        .map(|(account, snapshot)| trigger::Candidate {
+            account,
+            snapshot: snapshot.as_ref(),
+            policy: policy(config, account),
+        })
+        .collect();
+
+    for account in trigger::pending(&candidates, now) {
+        if AccountLock::held_since(&environment.locks, &account.id).is_some() {
+            continue;
+        }
+
+        let _ = trigger::spawn(&account.id);
+    }
 }
 
 /// The per-account loop both commands share: policy lookup, the refresh decision,

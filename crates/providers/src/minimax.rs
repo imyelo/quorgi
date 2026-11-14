@@ -56,19 +56,21 @@
 
 use std::collections::HashSet;
 
-use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
 use toml_edit::Item;
 
 use quorgi_core::config::ProviderConfig;
 use quorgi_core::coordinator::RefreshPolicy;
-use quorgi_core::domain::{Account, Amount, Failure, Observation, Status, Unit, Window};
-use quorgi_core::normalise::{
-    dedupe_id, percentages, slug, timestamp_from_epoch, window_id, window_kind, window_name,
-};
+use quorgi_core::domain::{Account, Failure, Observation, Status, Window};
+use quorgi_core::normalise::{dedupe_id, percentages, slug, window_id, window_kind, window_name};
 use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
+use crate::common::{
+    classify_status, describe_http_error, failure_with_snippet, integer_value, lenient_integer,
+    lenient_number, lenient_seconds, parse_timestamp, redacted_snippet, timestamp_from_seconds,
+    truncate, unknown_unit,
+};
 use crate::http::HttpRequest;
 
 /// The id the registry, config and the CLI agree on.
@@ -172,7 +174,13 @@ fn refresh_from(
 
     let response = match ctx.http.execute(&request) {
         Ok(response) => response,
-        Err(error) => return Err(unavailable(describe_http_error(&error, redactor))),
+        Err(error) => {
+            return Err(unavailable(describe_http_error(
+                &error,
+                redactor,
+                SNIPPET_CHARS,
+            )));
+        }
     };
 
     if !(200..300).contains(&response.status) {
@@ -297,77 +305,28 @@ fn host_of(base: &str) -> &str {
         .unwrap_or("")
 }
 
-/// The parsed numeric value of a JSON scalar, or `None` when it is not a number.
-///
-/// A string is read as a number because providers send values that way; a non-finite
-/// result is unknown, never a value.
-fn number_value(value: &serde_json::Value) -> Option<f64> {
-    let parsed = match value {
-        serde_json::Value::Number(number) => number.as_f64(),
-        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    }?;
-    parsed.is_finite().then_some(parsed)
-}
-
-/// An integral value from the same lenient reading. A fractional or out-of-range
-/// number is unknown: seconds and counts are not rounded into something else.
-fn whole_value(value: &serde_json::Value) -> Option<f64> {
-    number_value(value).filter(|number| number.fract() == 0.0)
-}
-
-fn lenient_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.as_ref().and_then(number_value))
-}
-
-fn lenient_integer<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.as_ref().and_then(whole_value).and_then(|number| {
-        (number >= i64::MIN as f64 && number <= i64::MAX as f64).then_some(number as i64)
-    }))
-}
-
-fn lenient_seconds<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value
-        .as_ref()
-        .and_then(whole_value)
-        .and_then(|number| (number >= 0.0 && number <= u64::MAX as f64).then_some(number as u64)))
-}
-
 /// A moment as epoch seconds: a number, a numeric string, or an ISO 8601 string.
 ///
 /// The unit is seconds. A provider that sends milliseconds would put the reset
 /// thousands of years away, which is why the live smoke has to confirm the unit
-/// before this parser is trusted.
+/// before this parser is trusted. The ISO 8601 fallback is this adapter's own: the
+/// other adapters' epoch fields are documented as numeric.
 fn lenient_epoch<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(match value.as_ref() {
-        Some(serde_json::Value::String(text)) => {
-            let whole = whole_value(&serde_json::Value::String(text.clone()));
-            match whole {
-                Some(number) if number >= i64::MIN as f64 && number <= i64::MAX as f64 => {
-                    Some(number as i64)
-                }
-                _ => text.parse::<Timestamp>().ok().map(|time| time.as_second()),
-            }
-        }
-        other => other.and_then(whole_value).and_then(|number| {
-            (number >= i64::MIN as f64 && number <= i64::MAX as f64).then_some(number as i64)
-        }),
+    let Some(value) = value.as_ref() else {
+        return Ok(None);
+    };
+
+    if let Some(integer) = integer_value(value) {
+        return Ok(Some(integer));
+    }
+
+    Ok(match value {
+        serde_json::Value::String(text) => parse_timestamp(text).map(|time| time.as_second()),
+        _ => None,
     })
 }
 
@@ -412,7 +371,7 @@ impl BaseResp {
         let detail = self
             .status_msg
             .as_deref()
-            .map(|message| truncate(&redactor.redact(message.trim()), SNIPPET_CHARS))
+            .map(|message| redacted_snippet(message.trim(), redactor, SNIPPET_CHARS))
             .unwrap_or_default();
         if !detail.is_empty() {
             message.push_str(": ");
@@ -525,7 +484,7 @@ fn build_window(payload: WindowPayload, used_ids: &mut HashSet<String>) -> Windo
 
     let starts_at = payload.starts_at.as_deref().and_then(parse_timestamp);
     let expires_at = payload.expires_at.as_deref().and_then(parse_timestamp);
-    let resets_at = payload.reset_at.and_then(timestamp_from_epoch);
+    let resets_at = payload.reset_at.and_then(timestamp_from_seconds);
 
     let (used_percent, remaining_percent) =
         percentages(payload.used_percent, payload.used, payload.limit);
@@ -599,22 +558,6 @@ fn assign_primary(windows: &mut [Window]) {
     }
 }
 
-/// A provider count whose unit the provider did not name.
-fn unknown_unit(value: Option<f64>) -> Option<Amount> {
-    value.map(|value| Amount {
-        value,
-        unit: Unit::Unknown,
-    })
-}
-
-fn parse_timestamp(text: &str) -> Option<Timestamp> {
-    text.parse().ok()
-}
-
-fn describe_http_error(error: &crate::http::HttpError, redactor: &Redactor) -> String {
-    truncate(&redactor.redact(&error.to_string()), SNIPPET_CHARS)
-}
-
 /// What a non-2xx answer means, and the short redacted snippet that explains it.
 ///
 /// A 401 or a 403 is the key's fault — a domestic key on the international host is
@@ -623,39 +566,23 @@ fn describe_http_error(error: &crate::http::HttpError, redactor: &Redactor) -> S
 /// `Retry-After` is deliberately not read: retry timing belongs to the coordination
 /// layer, and a header must never become data.
 fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
-    let kind = if status == 401 || status == 403 {
-        Status::Unauthenticated
-    } else if status == 429 {
-        Status::RateLimited
-    } else {
-        Status::Unavailable
-    };
+    let kind = classify_status(status, true);
 
     let text = String::from_utf8_lossy(body);
-    let snippet = truncate(&redactor.redact(&text), SNIPPET_CHARS);
-    let mut message = match kind {
+    let message = match kind {
         Status::Unauthenticated => format!("provider rejected the API key (HTTP {status})"),
         Status::RateLimited => format!("provider rate limited the request (HTTP {status})"),
         _ => format!("provider returned HTTP {status}"),
     };
-    if !snippet.trim().is_empty() {
-        message.push_str(": ");
-        message.push_str(&snippet);
-    }
 
-    Failure {
-        status: kind,
-        message: truncate(&message, MAX_ERROR_CHARS),
-    }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    failure_with_snippet(
+        kind,
+        message,
+        &text,
+        redactor,
+        SNIPPET_CHARS,
+        MAX_ERROR_CHARS,
+    )
 }
 
 #[cfg(test)]

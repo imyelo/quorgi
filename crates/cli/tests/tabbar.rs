@@ -3,7 +3,8 @@
 //! Every test runs the real binary against a temporary `QUORGI_HOME`. Snapshots are
 //! written as JSON files directly, because the tab bar must render whatever is stored
 //! and nothing else; the replay endpoint only ever counts connections, which must stay
-//! at zero.
+//! at zero. The implicit refresh has its own file (`trigger.rs`), because these cases
+//! are about bytes: every config here turns it off explicitly.
 
 use std::fs;
 use std::path::Path;
@@ -69,7 +70,13 @@ fn seconds_ago(seconds: i64) -> Timestamp {
         .expect("a timestamp inside the supported range")
 }
 
+/// The three accounts every case shares. The implicit refresh is off here on purpose:
+/// these cases are about bytes, and a background child would make them depend on
+/// timing and on a socket. `trigger.rs` is where the refresh itself is tested.
 const THREE_ACCOUNTS: &str = r#"
+[tabbar]
+trigger_refresh = false
+
 [providers.codex]
 ttl_secs = 300
 
@@ -89,6 +96,14 @@ provider = "codex"
 label = "Codex Old"
 "#;
 
+/// The render cases add their own `[tabbar]` keys without writing a second table.
+fn with_tabbar(settings: &str) -> String {
+    THREE_ACCOUNTS.replace(
+        "[tabbar]\ntrigger_refresh = false",
+        &format!("[tabbar]\ntrigger_refresh = false\n{settings}"),
+    )
+}
+
 /// The two snapshots every case shares: one fresh, one twelve minutes old.
 fn fresh_and_stale_snapshots(home: &Path) {
     write_snapshot(
@@ -101,7 +116,7 @@ fn fresh_and_stale_snapshots(home: &Path) {
     );
 }
 
-/// Both accounts in the default configuration, one fresh and one stale.
+/// Both accounts in the shared configuration, one fresh and one stale.
 fn two_accounts(home: &Path) {
     write_config(home, THREE_ACCOUNTS);
     fresh_and_stale_snapshots(home);
@@ -110,13 +125,7 @@ fn two_accounts(home: &Path) {
 /// The narrow case: a third, failed account is in the running, but only six columns
 /// survive the ladder.
 fn three_accounts_narrow(home: &Path) {
-    write_config(
-        home,
-        &THREE_ACCOUNTS.replace(
-            "[providers.codex]",
-            "[tabbar]\nmax_accounts = 3\nbudget_cells = 8\n\n[providers.codex]",
-        ),
-    );
+    write_config(home, &with_tabbar("max_accounts = 3\nbudget_cells = 8"));
     fresh_and_stale_snapshots(home);
     write_snapshot(
         home,
@@ -167,6 +176,9 @@ fn no_credential_is_read_and_no_connection_is_made() {
         home.path(),
         &format!(
             concat!(
+                "[tabbar]\n",
+                "trigger_refresh = false\n",
+                "\n",
                 "[[accounts]]\n",
                 "id = \"codex-main\"\n",
                 "provider = \"codex\"\n",
@@ -225,6 +237,9 @@ fn every_account_failing_or_stale_is_still_exit_zero() {
     write_config(
         home.path(),
         concat!(
+            "[tabbar]\n",
+            "trigger_refresh = false\n",
+            "\n",
             "[providers.codex]\n",
             "ttl_secs = 1\n",
             "\n",
@@ -264,10 +279,7 @@ fn the_accounts_list_selects_the_subset_and_its_order() {
     let home = temp_home();
     write_config(
         home.path(),
-        &THREE_ACCOUNTS.replace(
-            "[providers.codex]",
-            "[tabbar]\naccounts = [\"glm-work\", \"codex-main\"]\n\n[providers.codex]",
-        ),
+        &with_tabbar("accounts = [\"glm-work\", \"codex-main\"]"),
     );
     fresh_and_stale_snapshots(home.path());
     write_snapshot(
@@ -279,18 +291,13 @@ fn the_accounts_list_selects_the_subset_and_its_order() {
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert_eq!(output.stdout, "GLM 95% ~ · CC 57%\n");
+    assert!(output.stderr.is_empty(), "stderr: {}", output.stderr);
 }
 
 #[test]
 fn show_stale_false_drops_the_tilde() {
     let home = temp_home();
-    write_config(
-        home.path(),
-        &THREE_ACCOUNTS.replace(
-            "[providers.codex]",
-            "[tabbar]\nshow_stale = false\n\n[providers.codex]",
-        ),
-    );
+    write_config(home.path(), &with_tabbar("show_stale = false"));
     fresh_and_stale_snapshots(home.path());
 
     let output = run(home.path(), &["tabbar"]);
@@ -304,10 +311,7 @@ fn a_custom_format_is_rendered_for_every_account() {
     let home = temp_home();
     write_config(
         home.path(),
-        &THREE_ACCOUNTS.replace(
-            "[providers.codex]",
-            "[tabbar]\nformat = \"{account} {primary.used}\"\n\n[providers.codex]",
-        ),
+        &with_tabbar("format = \"{account} {primary.used}\""),
     );
     fresh_and_stale_snapshots(home.path());
 

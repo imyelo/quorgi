@@ -124,6 +124,8 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     }
 }
 
+mod common;
+
 pub mod codex;
 pub mod http;
 pub mod magpie;

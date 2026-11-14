@@ -3,7 +3,8 @@
 //! A snapshot is the only thing a surface reads. This crate holds the shapes it is
 //! stored and printed in, the config that says which accounts exist, the paths
 //! everything lives under, and the coordination that decides when a refresh may run:
-//! one OS lock per account, a minimum interval, a TTL and a failure backoff.
+//! one OS lock per account, a minimum interval, a TTL and a failure backoff. It also
+//! holds the tab bar's one implicit query: a stale line starts a detached refresh.
 
 pub mod clock;
 pub mod config;
@@ -19,5 +20,6 @@ pub mod redact;
 pub mod state;
 pub mod store;
 pub mod tabbar;
+pub mod trigger;
 
 mod atomic;

@@ -49,20 +49,21 @@
 use std::collections::HashSet;
 
 use jiff::Timestamp;
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use toml_edit::Item;
 
 use quorgi_core::config::ProviderConfig;
 use quorgi_core::coordinator::RefreshPolicy;
-use quorgi_core::domain::{
-    Account, Amount, Failure, Observation, Status, Unit, Window, WindowKind,
-};
-use quorgi_core::normalise::{
-    dedupe_id, percentages, slug, timestamp_from_epoch, window_id, window_name,
-};
+use quorgi_core::domain::{Account, Failure, Observation, Status, Window, WindowKind};
+use quorgi_core::normalise::{dedupe_id, percentages, slug, window_id, window_name};
 use quorgi_core::redact::Redactor;
 
-use crate::http::{HttpError, HttpRequest};
+use crate::common::{
+    classify_status, describe_http_error, failure_with_snippet, lenient_bool, lenient_integer,
+    lenient_number, lenient_seconds, lenient_text, timestamp_from_milliseconds,
+    timestamp_from_seconds, unknown_unit,
+};
+use crate::http::HttpRequest;
 
 /// The refresh context lives in [`crate`]; this re-export keeps `zai::FetchContext`
 /// working for callers that name it.
@@ -127,7 +128,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         Err(error) => {
             return Err(Failure {
                 status: Status::Unavailable,
-                message: describe_http_error(&error, &redactor),
+                message: describe_http_error(&error, &redactor, MAX_ERROR_CHARS),
             });
         }
     };
@@ -197,18 +198,6 @@ fn quota_url(base: &str) -> String {
     } else {
         format!("{base}{QUOTA_PATH}")
     }
-}
-
-/// A millisecond epoch as an instant.
-///
-/// `nextResetTime` is in milliseconds by contract, so the conversion follows the
-/// field, not the magnitude: a 1970-era millisecond value is still a millisecond
-/// value. Non-positive input is a sentinel, not an instant, and stays absent.
-fn timestamp_from_millisecond(milliseconds: i64) -> Option<Timestamp> {
-    if milliseconds <= 0 {
-        return None;
-    }
-    Timestamp::from_millisecond(milliseconds).ok()
 }
 
 // --- Envelope -----------------------------------------------------------------
@@ -299,14 +288,14 @@ struct LimitPayload {
     #[serde(default, alias = "total", deserialize_with = "lenient_number")]
     limit: Option<f64>,
     /// The documented reset field: a millisecond epoch.
-    #[serde(default, alias = "nextResetTime", deserialize_with = "lenient_epoch")]
+    #[serde(default, alias = "nextResetTime", deserialize_with = "lenient_integer")]
     next_reset_time: Option<i64>,
     /// A seconds-typed absolute reset, when a variant of the API sends one.
     #[serde(
         default,
         alias = "resetTime",
         alias = "reset_at",
-        deserialize_with = "lenient_epoch"
+        deserialize_with = "lenient_integer"
     )]
     resets_at_seconds: Option<i64>,
     /// A relative reset in seconds, counted from the observation moment.
@@ -334,11 +323,11 @@ impl LimitPayload {
     /// seconds-typed instant, then a relative countdown.
     fn resets_at(&self, now: Timestamp) -> Option<Timestamp> {
         self.next_reset_time
-            .and_then(timestamp_from_millisecond)
+            .and_then(timestamp_from_milliseconds)
             .or_else(|| {
                 self.resets_at_seconds
                     .filter(|seconds| *seconds > 0)
-                    .and_then(timestamp_from_epoch)
+                    .and_then(timestamp_from_seconds)
             })
             .or_else(|| {
                 self.reset_after_seconds
@@ -346,7 +335,7 @@ impl LimitPayload {
                         let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
                         now.as_second().saturating_add(seconds)
                     })
-                    .and_then(timestamp_from_epoch)
+                    .and_then(timestamp_from_seconds)
             })
     }
 }
@@ -439,92 +428,6 @@ fn mark_primary(windows: &mut [Window]) {
     }
 }
 
-/// A provider count whose unit the provider did not name.
-fn unknown_unit(value: Option<f64>) -> Option<Amount> {
-    value.map(|value| Amount {
-        value,
-        unit: Unit::Unknown,
-    })
-}
-
-// --- Lenient scalars (PRD C26) ------------------------------------------------
-
-/// The parsed numeric value of a JSON scalar, or `None` when it is not a number.
-fn number_value(value: &serde_json::Value) -> Option<f64> {
-    let parsed = match value {
-        serde_json::Value::Number(number) => number.as_f64(),
-        serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
-        _ => None,
-    }?;
-    parsed.is_finite().then_some(parsed)
-}
-
-/// An integral value from the same lenient reading. A fractional or out-of-range
-/// number is unknown: seconds and counts are not rounded into something else.
-fn whole_value(value: &serde_json::Value) -> Option<f64> {
-    number_value(value).filter(|number| number.fract() == 0.0)
-}
-
-fn lenient_number<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.as_ref().and_then(number_value))
-}
-
-fn lenient_seconds<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value
-        .as_ref()
-        .and_then(whole_value)
-        .and_then(|number| (number >= 0.0 && number <= u64::MAX as f64).then_some(number as u64)))
-}
-
-fn lenient_epoch<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.as_ref().and_then(whole_value).and_then(|number| {
-        (number >= i64::MIN as f64 && number <= i64::MAX as f64).then_some(number as i64)
-    }))
-}
-
-/// A text field: a string as sent, a bare number as its decimal form, anything else
-/// unknown. A wrong type here must not cost the rest of the body.
-fn lenient_text<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(match value {
-        Some(serde_json::Value::String(text)) => Some(text),
-        Some(serde_json::Value::Number(number)) => Some(number.to_string()),
-        _ => None,
-    })
-}
-
-fn lenient_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(match value {
-        Some(serde_json::Value::Bool(flag)) => Some(flag),
-        Some(serde_json::Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        },
-        Some(serde_json::Value::Number(number)) => number.as_f64().map(|number| number != 0.0),
-        _ => None,
-    })
-}
-
 // --- Failures -----------------------------------------------------------------
 
 /// What a body says when it did not answer: an HTTP status outside 2xx, or a success
@@ -551,82 +454,55 @@ fn envelope_failure(
         return None;
     }
 
-    let status = match (http_status, code) {
-        (401, _) | (_, Some(401)) => Status::Unauthenticated,
-        (429, _) | (_, Some(429)) => Status::RateLimited,
-        _ => Status::Unavailable,
+    let status = match classify_status(http_status, false) {
+        Status::Unauthenticated => Status::Unauthenticated,
+        http_kind => match code {
+            Some(401) => Status::Unauthenticated,
+            Some(429) => Status::RateLimited,
+            _ => http_kind,
+        },
     };
 
     let location = match code.filter(|code| *code != i64::from(http_status)) {
         Some(code) => format!("HTTP {http_status}, body code {code}"),
         None => format!("HTTP {http_status}"),
     };
-    let mut message = match status {
+    let message = match status {
         Status::Unauthenticated => format!("provider rejected the API key ({location})"),
         Status::RateLimited => format!("provider rate limited the request ({location})"),
         _ => format!("provider returned {location}"),
     };
 
-    if let Some(detail) = body.msg.as_deref() {
-        let snippet = truncate(&redactor.redact(detail), MAX_ERROR_CHARS / 2);
-        if !snippet.trim().is_empty() {
-            message.push_str(": ");
-            message.push_str(&snippet);
-        }
-    }
-
-    Some(Failure {
+    Some(failure_with_snippet(
         status,
-        message: truncate(&message, MAX_ERROR_CHARS),
-    })
+        message,
+        body.msg.as_deref().unwrap_or_default(),
+        redactor,
+        MAX_ERROR_CHARS / 2,
+        MAX_ERROR_CHARS,
+    ))
 }
 
 /// The fallback for a body that was not the provider's envelope at all — a proxy's
 /// HTML page, a truncated answer — so only the status can classify it.
 fn raw_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
     let text = String::from_utf8_lossy(body);
-    let kind = if status == 401 {
-        Status::Unauthenticated
-    } else if status == 429 {
-        Status::RateLimited
-    } else {
-        Status::Unavailable
-    };
+    let kind = classify_status(status, false);
 
-    let snippet = truncate(&redactor.redact(&text), MAX_ERROR_CHARS);
-    let mut message = match kind {
+    let message = match kind {
         Status::Unauthenticated => format!("provider rejected the API key (HTTP {status})"),
         Status::RateLimited => format!("provider rate limited the request (HTTP {status})"),
         _ => format!("provider returned HTTP {status}"),
     };
-    if !snippet.trim().is_empty() {
-        message.push_str(": ");
-        message.push_str(&snippet);
-    }
 
-    Failure {
-        status: kind,
-        message: truncate(&message, MAX_ERROR_CHARS),
-    }
-}
-
-fn describe_http_error(error: &HttpError, redactor: &Redactor) -> String {
-    match error {
-        HttpError::Timeout => "request timed out".to_string(),
-        HttpError::Transport(detail) => truncate(
-            &redactor.redact(&format!("network error: {detail}")),
-            MAX_ERROR_CHARS,
-        ),
-    }
-}
-
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    failure_with_snippet(
+        kind,
+        message,
+        &text,
+        redactor,
+        MAX_ERROR_CHARS,
+        MAX_ERROR_CHARS,
+    )
 }
 
 #[cfg(test)]
