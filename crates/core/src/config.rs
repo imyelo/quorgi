@@ -31,6 +31,28 @@ pub struct Config {
     pub tabbar: TabbarConfig,
     /// Whether balances are shown in their own currency or in one target currency.
     pub display: DisplayConfig,
+    /// The size of the popup herdr opens for `quorgi pane`.
+    pub pane: PaneConfig,
+}
+
+/// `[pane]`: the popup size Herdr is asked for.
+///
+/// Both keys are optional; absent means the size `setup` writes into the plugin
+/// manifest by default. A width and height here override it, so a person who wants
+/// a taller popup edits quorgi's config instead of the generated manifest.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PaneConfig {
+    pub width: Option<PaneSize>,
+    pub height: Option<PaneSize>,
+}
+
+/// A popup dimension: cells, or a percentage of the terminal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneSize {
+    /// A number of cells. Herdr reads a bare number as cells.
+    Cells(u16),
+    /// A percentage kept as the user wrote it, such as `"80%"`.
+    Percent(String),
 }
 
 /// `[display]`: an optional target currency and the manual rates to reach it.
@@ -189,7 +211,10 @@ pub fn unknown_fields(
     let table = document.as_table();
 
     for (key, item) in table.iter() {
-        if !matches!(key, "accounts" | "providers" | "tabbar" | "display") {
+        if !matches!(
+            key,
+            "accounts" | "providers" | "tabbar" | "display" | "pane"
+        ) {
             push(&mut unknown, text, key, item_span(item));
         }
     }
@@ -308,6 +333,7 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
             providers: parse_providers(text, path, &document)?,
             tabbar: parse_tabbar(text, path, &document, &[])?,
             display: parse_display(text, path, &document)?,
+            pane: parse_pane(text, path, &document)?,
         });
     };
 
@@ -331,6 +357,7 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
         accounts,
         providers: parse_providers(text, path, &document)?,
         display: parse_display(text, path, &document)?,
+        pane: parse_pane(text, path, &document)?,
     })
 }
 
@@ -657,6 +684,94 @@ fn parse_display(
     }
 
     Ok(display)
+}
+
+/// Reads `[pane]`. An absent section keeps the defaults `setup` writes into the
+/// Herdr plugin manifest.
+///
+/// A dimension is either a number of cells or a percentage string, matching what
+/// Herdr accepts in a manifest; anything else is rejected here rather than written
+/// into a manifest Herdr would refuse to load.
+fn parse_pane(
+    text: &str,
+    path: &Path,
+    document: &Document<String>,
+) -> Result<PaneConfig, ConfigError> {
+    let mut pane = PaneConfig::default();
+
+    let Some(item) = document.as_table().get("pane") else {
+        return Ok(pane);
+    };
+    let Some(table) = to_table(item) else {
+        return Err(invalid(
+            text,
+            path,
+            "pane",
+            item_span(item),
+            "expected a table (`[pane]`)",
+        ));
+    };
+
+    for (key, setting) in table.iter() {
+        let field = format!("pane.{key}");
+        match key {
+            "width" => pane.width = Some(pane_size(text, path, &field, setting)?),
+            "height" => pane.height = Some(pane_size(text, path, &field, setting)?),
+            other => {
+                return Err(invalid(
+                    text,
+                    path,
+                    &field,
+                    item_span(setting),
+                    format!("unknown setting \"{other}\"; expected width or height"),
+                ));
+            }
+        }
+    }
+
+    Ok(pane)
+}
+
+/// Reads one popup dimension: cells, or a percentage such as `"80%"`.
+fn pane_size(text: &str, path: &Path, field: &str, item: &Item) -> Result<PaneSize, ConfigError> {
+    let span = item_span(item);
+    let expected = "expected a number of cells or a percentage such as \"80%\"";
+
+    if let Some(cells) = item.as_integer() {
+        return u16::try_from(cells)
+            .ok()
+            .filter(|cells| *cells > 0)
+            .map(PaneSize::Cells)
+            .ok_or_else(|| invalid(text, path, field, span, expected));
+    }
+
+    let Some(value) = item.as_str().map(str::trim) else {
+        return Err(invalid(text, path, field, span, expected));
+    };
+    let Some(number) = value.strip_suffix('%') else {
+        return Err(invalid(text, path, field, span, expected));
+    };
+
+    let parsed: f64 = number.trim().parse().map_err(|_| {
+        invalid(
+            text,
+            path,
+            field,
+            span,
+            "expected a percentage such as \"80%\"",
+        )
+    })?;
+    if !parsed.is_finite() || parsed <= 0.0 || parsed > 100.0 {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            span,
+            "a percentage must be greater than 0 and at most 100",
+        ));
+    }
+
+    Ok(PaneSize::Percent(format!("{}%", number.trim())))
 }
 
 /// Reads `display.currency`: a non-empty code, uppercased so `cny` and `CNY` agree.
@@ -1434,6 +1549,54 @@ provider = "codex"
 
         assert_eq!(error.field, "tabbar");
         assert_eq!(error.line, 1);
+    }
+
+    #[test]
+    fn pane_defaults_apply_when_the_section_is_absent() {
+        let config = parse("", config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(config.pane, super::PaneConfig::default());
+        assert_eq!(config.pane.width, None);
+        assert_eq!(config.pane.height, None);
+    }
+
+    #[test]
+    fn pane_sizes_accept_cells_and_percentages() {
+        let text = "[pane]\nwidth = 120\nheight = \"55%\"\n";
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(config.pane.width, Some(super::PaneSize::Cells(120)));
+        assert_eq!(
+            config.pane.height,
+            Some(super::PaneSize::Percent("55%".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_pane_size_that_herdr_would_reject_is_rejected_here() {
+        for (text, field) in [
+            ("[pane]\nwidth = 0\n", "pane.width"),
+            ("[pane]\nwidth = -10\n", "pane.width"),
+            ("[pane]\nwidth = 70000\n", "pane.width"),
+            ("[pane]\nheight = \"tall\"\n", "pane.height"),
+            ("[pane]\nheight = \"0%\"\n", "pane.height"),
+            ("[pane]\nheight = \"120%\"\n", "pane.height"),
+            ("[pane]\nheight = true\n", "pane.height"),
+            ("[pane]\ndepth = 2\n", "pane.depth"),
+        ] {
+            let error = parse(text, config_path(), PROVIDERS).expect_err("bad pane size");
+
+            assert_eq!(error.field, field, "{text}");
+            assert_eq!(error.line, 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_pane_section_is_not_an_unknown_field() {
+        let text = "[pane]\nwidth = 100\n";
+
+        assert!(super::unknown_fields(text, PROVIDERS, options_of).is_empty());
     }
 
     fn options_of(provider: &str) -> &'static [&'static str] {

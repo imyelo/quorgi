@@ -15,8 +15,8 @@ jiff = { workspace = true, features = ["serde"] }
 quorgi-core.workspace = true
 quorgi-providers.workspace = true
 ratatui.workspace = true
+serde_json.workspace = true
 unicode-width.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

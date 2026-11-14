@@ -18,6 +18,7 @@ pub mod freshness;
 pub mod lock;
 pub mod normalise;
 pub mod paths;
+pub mod plugin;
 pub mod redact;
 pub mod setup;
 pub mod state;

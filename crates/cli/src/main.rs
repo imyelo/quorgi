@@ -14,13 +14,13 @@
 //! delays another's output.
 //!
 //! `doctor` is the exception: it diagnoses the same files without opening a socket,
-//! and `setup` installs the tab bar into Herdr's config.
+//! and `setup` installs the tab bar and the popup plugin into Herdr.
 
 mod accounts;
 mod doctor;
 mod pane;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -34,6 +34,7 @@ use quorgi_core::domain::{Account, ErrorInfo, Failure, Observation, Snapshot, St
 use quorgi_core::envelope;
 use quorgi_core::lock::AccountLock;
 use quorgi_core::paths::Paths;
+use quorgi_core::plugin;
 use quorgi_core::redact::redact;
 use quorgi_core::setup;
 use quorgi_core::state::StateStore;
@@ -43,7 +44,7 @@ use quorgi_core::trigger;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch};
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi setup [--apply] [--config <path>]\n       quorgi doctor [--json]";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -321,16 +322,19 @@ fn entries<'a>(
         .collect()
 }
 
-/// Installs the tab bar command into Herdr's `config.toml`.
+/// Installs the tab bar command and the popup plugin into Herdr.
 ///
 /// Without `--apply` this is a dry run: it prints the target, the resolved binary,
-/// the entry and a preview rendered by the tab bar itself, and touches nothing. With
-/// `--apply` it backs the file up, replaces the entry in place (never appending a
-/// second copy), writes atomically and asks the running server to reload.
+/// both config entries, the complete plugin manifest, the link command and a preview
+/// rendered by the tab bar itself, and touches nothing. With `--apply` it backs each
+/// file up, writes the tab bar entry in place and appends the keybinding (never a
+/// second copy), writes the manifest atomically, and asks Herdr to link the plugin.
 ///
-/// The reload runs only after a write: a run that changes nothing is finished. When
-/// it fails its stderr is reported and the exit code is non-zero, but the file stays
-/// written — a server that is not running must not undo a correct config.
+/// The reload runs only after `config.toml` changed: a run that changes nothing is
+/// finished. When it fails its stderr is reported and the exit code is non-zero, but
+/// the file stays written — a server that is not running must not undo a correct
+/// config. Herdr does not hot-reload plugin manifests, so the reload is for the
+/// keybinding only, and the output says so.
 fn setup(arguments: impl Iterator<Item = String>) -> ExitCode {
     let parsed = match parse_setup(arguments) {
         Ok(parsed) => parsed,
@@ -349,6 +353,12 @@ fn setup(arguments: impl Iterator<Item = String>) -> ExitCode {
         Ok(target) => target,
         Err(code) => return code,
     };
+    let plugin_dir = parsed
+        .plugin_dir
+        .unwrap_or_else(|| Paths::from_env().config_dir().join(plugin::DIRECTORY));
+    let manifest_path = plugin_dir.join(plugin::MANIFEST_FILE);
+    let pane = pane_config();
+    let manifest = plugin::manifest(&binary, &pane);
 
     let existing = match std::fs::read_to_string(&target) {
         Ok(text) => text,
@@ -356,33 +366,116 @@ fn setup(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(error) => return fail(&format!("cannot read {}: {error}", target.display())),
     };
 
-    let plan = match setup::plan(&existing, &command, &target) {
+    let tabbar_plan = match setup::plan(&existing, &command, &target) {
         Ok(plan) => plan,
         Err(error) => return fail(&error.to_string()),
     };
+    // The keybinding is planned on the tab bar's output, so one write carries both
+    // edits and the file is never left with only half the installation.
+    let keybinding_plan = match setup::plan_keybinding(&tabbar_plan.text, &target) {
+        Ok(plan) => plan,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let config_changed = tabbar_plan.changed || keybinding_plan.changed;
 
-    print_plan(&target, &binary, &plan, &preview());
+    let installation = Installation {
+        target: &target,
+        binary: &binary,
+        tabbar: &tabbar_plan,
+        keybinding: &keybinding_plan,
+        manifest_path: &manifest_path,
+        manifest: &manifest,
+        pane: &pane,
+        preview: preview(),
+    };
+    print_plan(&installation);
 
     if !parsed.apply {
         return ExitCode::SUCCESS;
     }
-    if !plan.changed {
+
+    if config_changed {
+        match setup::apply(&target, &keybinding_plan.text, Timestamp::now()) {
+            Ok(backup) => {
+                println!("wrote: {}", target.display());
+                if let Some(backup) = backup {
+                    println!("backup: {}", backup.display());
+                }
+            }
+            Err(error) => return fail(&format!("cannot write {}: {error}", target.display())),
+        }
+    } else {
         println!("unchanged: {}", target.display());
+    }
+
+    let manifest_changed = match std::fs::read_to_string(&manifest_path) {
+        Ok(written) => written != manifest,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            return fail(&format!("cannot read {}: {error}", manifest_path.display()));
+        }
+    };
+    if manifest_changed {
+        match setup::apply(&manifest_path, &manifest, Timestamp::now()) {
+            Ok(backup) => {
+                println!("wrote manifest: {}", manifest_path.display());
+                if let Some(backup) = backup {
+                    println!("backup manifest: {}", backup.display());
+                }
+            }
+            Err(error) => {
+                return fail(&format!(
+                    "cannot write {}: {error}",
+                    manifest_path.display()
+                ));
+            }
+        }
+    } else {
+        println!("manifest unchanged: {}", manifest_path.display());
+    }
+
+    let program = herdr_program();
+    match ensure_linked(&program, &plugin_dir, &manifest_path) {
+        Ok(LinkOutcome::Linked) => println!("linked: {}", plugin_dir.display()),
+        Ok(LinkOutcome::Already) => println!("already linked: {}", plugin_dir.display()),
+        Ok(LinkOutcome::Moved(previous)) => println!(
+            "relinked: {} (was {})",
+            plugin_dir.display(),
+            previous.display()
+        ),
+        Err(message) => {
+            // The config is already written and valid, so a reload here keeps the
+            // keybinding live: a rerun will see the file unchanged and would
+            // otherwise never ask Herdr to read it. The link is still the failure
+            // being reported, so a reload problem must not replace that message.
+            if config_changed {
+                let _ = reload();
+            }
+            return fail(&format!(
+                "the manifest was written to {}, but Herdr did not link it: {message}",
+                manifest_path.display()
+            ));
+        }
+    }
+
+    if !config_changed {
+        println!("no reload: Herdr's config.toml is unchanged");
+        if manifest_changed {
+            report_manifest_reload();
+        }
         return ExitCode::SUCCESS;
     }
 
-    match setup::apply(&target, &plan.text, Timestamp::now()) {
-        Ok(backup) => {
-            println!("wrote: {}", target.display());
-            if let Some(backup) = backup {
-                println!("backup: {}", backup.display());
-            }
-        }
-        Err(error) => return fail(&format!("cannot write {}: {error}", target.display())),
-    }
-
     match reload() {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            println!(
+                "reloaded: Herdr's config.toml (the keybinding; manifests are not hot-reloaded)"
+            );
+            if manifest_changed {
+                report_manifest_reload();
+            }
+            ExitCode::SUCCESS
+        }
         // C22 keeps 1 for "an account failed". Setup refreshes no account, so a
         // reload that did not happen is a hard error like an unreadable config.
         Err(message) => fail(&format!(
@@ -391,10 +484,18 @@ fn setup(arguments: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+/// One sentence for a manifest a running server has not read.
+fn report_manifest_reload() {
+    println!(
+        "note: restart the Herdr server to load the manifest; link and `server reload-config` do not re-read it"
+    );
+}
+
 #[derive(Debug, Default)]
 struct SetupArgs {
     apply: bool,
     config: Option<PathBuf>,
+    plugin_dir: Option<PathBuf>,
 }
 
 fn parse_setup(arguments: impl Iterator<Item = String>) -> Result<SetupArgs, ExitCode> {
@@ -408,8 +509,15 @@ fn parse_setup(arguments: impl Iterator<Item = String>) -> Result<SetupArgs, Exi
                 Some(path) => parsed.config = Some(PathBuf::from(path)),
                 None => return Err(usage_error("--config needs a path")),
             },
+            "--plugin-dir" => match arguments.next() {
+                Some(path) => parsed.plugin_dir = Some(PathBuf::from(path)),
+                None => return Err(usage_error("--plugin-dir needs a path")),
+            },
             flag if flag.starts_with("--config=") && flag.len() > "--config=".len() => {
                 parsed.config = Some(PathBuf::from(&flag["--config=".len()..]));
+            }
+            flag if flag.starts_with("--plugin-dir=") && flag.len() > "--plugin-dir=".len() => {
+                parsed.plugin_dir = Some(PathBuf::from(&flag["--plugin-dir=".len()..]));
             }
             flag if flag.starts_with('-') => {
                 return Err(usage_error(&format!("unknown option \"{flag}\"")));
@@ -453,18 +561,72 @@ fn non_empty_var(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
-fn print_plan(target: &Path, binary: &Path, plan: &setup::Plan, preview: &Preview) {
-    println!("target: {}", target.display());
-    println!("binary: {}", binary.display());
+/// The popup size from quorgi's own config. A config this build cannot read only
+/// costs the override: the manifest still gets the defaults.
+fn pane_config() -> config::PaneConfig {
+    let paths = Paths::from_env();
+    match config::load(&paths.config_file(), PROVIDER_IDS) {
+        Ok(Some(config)) => config.pane,
+        Ok(None) => config::PaneConfig::default(),
+        Err(error) => {
+            eprintln!("hint: popup size falls back to the defaults: {error}");
+            config::PaneConfig::default()
+        }
+    }
+}
+
+/// Everything one dry run prints, gathered so the printer has one input.
+struct Installation<'a> {
+    target: &'a Path,
+    binary: &'a Path,
+    tabbar: &'a setup::Plan,
+    keybinding: &'a setup::Plan,
+    manifest_path: &'a Path,
+    manifest: &'a str,
+    pane: &'a config::PaneConfig,
+    preview: Preview,
+}
+
+fn print_plan(installation: &Installation<'_>) {
+    println!("target: {}", installation.target.display());
+    println!("binary: {}", installation.binary.display());
     println!("entry:");
-    for line in plan.snippet.lines() {
+    for line in installation.tabbar.snippet.lines() {
         println!("  {line}");
     }
+    println!("keybinding:");
+    for line in installation.keybinding.snippet.lines() {
+        println!("  {line}");
+    }
+    println!(
+        "pane: {} x {}",
+        plugin::width_label(installation.pane),
+        plugin::height_label(installation.pane)
+    );
+    println!("manifest: {}", installation.manifest_path.display());
+    print!("{}", installation.manifest);
+    println!();
+    println!(
+        "link: {} plugin link {} --enabled (skipped when Herdr already lists it)",
+        herdr_program().to_string_lossy(),
+        installation
+            .manifest_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .display()
+    );
+    println!(
+        "open: press {} in Herdr, or run `herdr plugin pane open --plugin {} --entrypoint {} --placement popup`",
+        plugin::KEY,
+        plugin::ID,
+        plugin::PANE_ID
+    );
+
     println!("accounts:");
-    if preview.accounts.is_empty() {
+    if installation.preview.accounts.is_empty() {
         println!("  (none)");
     }
-    for account in &preview.accounts {
+    for account in &installation.preview.accounts {
         println!(
             "  {}  {}  {}  {}",
             account.id,
@@ -479,13 +641,16 @@ fn print_plan(target: &Path, binary: &Path, plan: &setup::Plan, preview: &Previe
     }
     println!(
         "preview: {}",
-        if preview.line.is_empty() {
+        if installation.preview.line.is_empty() {
             "(empty)"
         } else {
-            preview.line.as_str()
+            installation.preview.line.as_str()
         }
     );
-    println!("width: {} columns", tabbar::display_width(&preview.line));
+    println!(
+        "width: {} columns",
+        tabbar::display_width(&installation.preview.line)
+    );
 }
 
 /// What the dry run can say about the quorgi side of setup: the accounts the tab bar
@@ -541,12 +706,156 @@ fn preview() -> Preview {
     }
 }
 
-/// Asks the running Herdr server to reload `config.toml`, returning its complaint.
+/// What Herdr's registry said about this plugin directory.
+#[derive(Debug)]
+enum LinkOutcome {
+    /// The registry already names this manifest: nothing was run.
+    Already,
+    /// The plugin was not in the registry.
+    Linked,
+    /// The plugin id was registered from another directory and now points here.
+    Moved(PathBuf),
+}
+
+/// Links `directory` unless `herdr plugin list --json` already names `manifest`.
 ///
-/// `QUORGI_HERDR` names the executable to invoke, which lets tests observe the call
-/// without a live server; it defaults to `herdr` from PATH.
+/// A repeat `plugin link` is what the list is for: the registry is keyed by plugin
+/// id, so the check is what keeps a second `setup --apply` from doing anything at
+/// all. Any complaint from Herdr is returned verbatim, JSON error included.
+fn ensure_linked(
+    program: &OsStr,
+    directory: &Path,
+    manifest: &Path,
+) -> Result<LinkOutcome, String> {
+    let list = run_herdr(program, &["plugin", "list", "--json"])?;
+    let listed: serde_json::Value = serde_json::from_str(list.trim()).map_err(|error| {
+        format!(
+            "`plugin list --json` did not print JSON ({error}); nothing to compare the manifest with"
+        )
+    })?;
+
+    let outcome = match plugin_entry(&listed, plugin::ID) {
+        Some(entry) => match entry
+            .get("manifest_path")
+            .and_then(serde_json::Value::as_str)
+        {
+            Some(path) if same_path(Path::new(path), manifest) => return Ok(LinkOutcome::Already),
+            Some(path) => LinkOutcome::Moved(PathBuf::from(path)),
+            None => return Ok(LinkOutcome::Already),
+        },
+        None if manifest_listed(&listed, manifest) => return Ok(LinkOutcome::Already),
+        None => LinkOutcome::Linked,
+    };
+
+    let output = std::process::Command::new(program)
+        .args(["plugin", "link"])
+        .arg(directory)
+        .arg("--enabled")
+        .output()
+        .map_err(|error| format!("cannot run {}: {error}", program.to_string_lossy()))?;
+    if !output.status.success() {
+        return Err(herdr_error(&output, program));
+    }
+
+    Ok(outcome)
+}
+
+/// The registry entry for one plugin id, wherever the JSON nests the list.
+fn plugin_entry<'a>(
+    value: &'a serde_json::Value,
+    id: &str,
+) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("plugin_id").and_then(serde_json::Value::as_str) == Some(id) {
+                return Some(map);
+            }
+            map.values().find_map(|value| plugin_entry(value, id))
+        }
+        serde_json::Value::Array(items) => items.iter().find_map(|value| plugin_entry(value, id)),
+        _ => None,
+    }
+}
+
+/// Whether the JSON from `plugin list` names this manifest path.
+fn manifest_listed(value: &serde_json::Value, manifest: &Path) -> bool {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map
+                .get("manifest_path")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|path| same_path(Path::new(path), manifest))
+            {
+                return true;
+            }
+            map.values().any(|value| manifest_listed(value, manifest))
+        }
+        serde_json::Value::Array(items) => {
+            items.iter().any(|value| manifest_listed(value, manifest))
+        }
+        _ => false,
+    }
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    let normalized =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    normalized(left) == normalized(right)
+}
+
+/// Extracts Herdr's own message, preferring the JSON error body it prints.
+fn herdr_error(output: &std::process::Output, program: &OsStr) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(stdout.trim())
+        && let Some(error) = value.get("error")
+    {
+        let code = error.get("code").and_then(serde_json::Value::as_str);
+        let message = error
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim();
+        return match (code, message.is_empty()) {
+            (Some(code), false) => format!("{code}: {message}"),
+            (_, false) => message.to_string(),
+            _ => error.to_string(),
+        };
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        return stderr.trim().to_string();
+    }
+    format!(
+        "{} exited with {}",
+        program.to_string_lossy(),
+        output.status
+    )
+}
+
+/// Runs Herdr and returns its stdout, or its complaint as an error.
+fn run_herdr(program: &OsStr, arguments: &[&str]) -> Result<String, String> {
+    let output = std::process::Command::new(program)
+        .args(arguments)
+        .output()
+        .map_err(|error| format!("cannot run {}: {error}", program.to_string_lossy()))?;
+
+    if !output.status.success() {
+        return Err(herdr_error(&output, program));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// The Herdr executable: `QUORGI_HERDR` when set, which is how tests observe calls
+/// without a live server; `herdr` from PATH otherwise.
+fn herdr_program() -> OsString {
+    non_empty_var("QUORGI_HERDR").unwrap_or_else(|| OsString::from("herdr"))
+}
+
+/// Asks the running Herdr server to reload `config.toml`, returning its complaint.
 fn reload() -> Result<(), String> {
-    let program = non_empty_var("QUORGI_HERDR").unwrap_or_else(|| OsString::from("herdr"));
+    let program = herdr_program();
     let output = std::process::Command::new(&program)
         .args(["server", "reload-config"])
         .output()
