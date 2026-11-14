@@ -15,11 +15,14 @@
 //! balance would be an invented conversion. Either call failing fails this account's
 //! refresh and no other — nothing is shared between accounts here.
 //!
-//! Authorisation is `Authorization: Bearer <key>` plus `New-Api-User: <user id>`. The
-//! key is the credential core resolved; the user id is the account's `options.user_id`
-//! when it sets one, else the credential's `account_id` (a site's `auth.json` records
-//! it). A missing key or a missing user id is `misconfigured` and costs no request —
-//! the adapter is the only place that knows this provider needs both.
+//! Authorisation is `Authorization: Bearer <key>`, plus `New-Api-User: <user id>` when
+//! this account knows one. The key is the credential core resolved; the user id is the
+//! account's `options.user_id` when it sets one, else the credential's `account_id` (a
+//! site's `auth.json` records it). The header stays optional because its necessity is
+//! not established in either direction: upstream NewAPI reads it on `/api/user/self`,
+//! some deployments do not, and a site can refuse a valid key identically with or
+//! without it. So the adapter sends the header when it has an id and asks anyway when
+//! it does not — a missing key alone is `misconfigured` and costs no request.
 //!
 //! NewAPI reports usage as a balance and nothing else, so `windows` is always empty.
 //! A window derived from a quota would be quorgi's arithmetic, not the provider's
@@ -36,19 +39,25 @@
 //! everything else — 5xx, a transport error, a timeout, a malformed success body — is
 //! `unavailable`.
 //!
+//! An `unauthenticated` refusal is the one case the header can explain, so when no user
+//! id was configured the message ends with a hint that the site may require
+//! `options.user_id`. With an id configured the refusal says nothing about the header,
+//! and with any other kind of failure the hint would misdirect: only the auth family
+//! gets it.
+//!
 //! # What is known and what is inferred
 //!
 //! Confident, from the PRD and NewAPI's public protocol: the two paths, the `Bearer`
-//! key plus `New-Api-User`, `quota / quota_per_unit`, `quota_per_unit` counting quota
-//! units per US dollar, the `success: false` envelope under HTTP 200, and that a site
-//! has no windows.
+//! key, `quota / quota_per_unit`, `quota_per_unit` counting quota units per US dollar,
+//! the `success: false` envelope under HTTP 200, and that a site has no windows.
 //!
 //! Inferred from public documentation and other clients rather than from a capture:
 //! whether the payload sits under `data` or at the root (both are read), which field
 //! names the currency (`currency` / `currency_code`; USD when the site sends none,
-//! which is the denomination `quota_per_unit` is defined in), and the exact error
-//! wording the classifier matches. Every fixture is synthetic and says so; the
-//! ticket's live-smoke item lists what a real site should confirm.
+//! which is the denomination `quota_per_unit` is defined in), whether a site wants
+//! `New-Api-User` at all (so it is optional), and the exact error wording the
+//! classifier matches. Every fixture is synthetic and says so; the ticket's live-smoke
+//! item lists what a real site should confirm.
 //!
 //! Numeric fields are read leniently (PRD C26): a JSON string holding a number is a
 //! number, and one unreadable value becomes unknown rather than failing the body.
@@ -64,7 +73,7 @@ use crate::FetchContext;
 use crate::common::{
     MAX_ERROR_CHARS, base_url_override, describe_http_error, failure_with_snippet, known_status,
     lenient_bool, lenient_number, lenient_text, number_value, refusal_message, status_location,
-    unavailable,
+    truncate, unavailable,
 };
 use crate::http::{HttpClient, HttpRequest, USER_AGENT};
 
@@ -89,8 +98,10 @@ pub const DEFAULT_TTL_SECS: u64 = 1_800;
 const SELF_PATH: &str = "/api/user/self";
 /// The public site status: the divisor and the currency come from here.
 const STATUS_PATH: &str = "/api/status";
-/// The header NewAPI expects the numeric user id in.
+/// The header NewAPI expects the numeric user id in, when the account has one.
 const USER_ID_HEADER: &str = "New-Api-User";
+/// What a refusal says when the header above could not have been sent.
+const USER_ID_HINT: &str = "; this site may require options.user_id";
 /// The currency `quota_per_unit` is denominated in by NewAPI's own definition.
 const DEFAULT_CURRENCY: &str = "USD";
 
@@ -132,14 +143,16 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
     let base = base_url(account)?;
     let key = api_key(ctx)?;
-    let user_id = user_id(account, ctx)?;
+    // Optional, and deliberately not a precondition: see the module docs.
+    let user_id = user_id(account, ctx);
     let redactor = Redactor::new().with_secret(key.to_owned());
 
     let record = get(
         ctx.http,
-        &signed_get(&endpoint_url(&base, SELF_PATH), key, &user_id),
+        &signed_get(&endpoint_url(&base, SELF_PATH), key, user_id.as_deref()),
         &redactor,
-    )?;
+    )
+    .map_err(|failure| with_user_id_hint(failure, user_id.as_deref()))?;
 
     let Some(quota) = record.number(&["quota"]) else {
         return Err(unavailable(
@@ -220,26 +233,39 @@ fn api_key<'a>(ctx: &'a FetchContext<'_>) -> Result<&'a str, Failure> {
         })
 }
 
-/// The numeric user NewAPI wants in [`USER_ID_HEADER`].
+/// The numeric user NewAPI wants in [`USER_ID_HEADER`], when this account knows one.
 ///
 /// The account's own option wins: it is the value written for this site, while a
 /// credential file may be shared. A credential that records an account id is the
-/// fallback, so a file-based credential needs no second copy of the number.
-fn user_id(account: &Account, ctx: &FetchContext<'_>) -> Result<String, Failure> {
-    option_text(account, "user_id")
-        .or_else(|| {
-            ctx.credential
-                .account_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
-        })
-        .ok_or_else(|| {
-            Failure::misconfigured(format!(
-                "the newapi provider needs the site's user id (sent as {USER_ID_HEADER}); set options.user_id or a credential account_id"
-            ))
-        })
+/// fallback, so a file-based credential needs no second copy of the number. Neither is
+/// a requirement: a site that never reads the header must not cost the account its
+/// refresh.
+fn user_id(account: &Account, ctx: &FetchContext<'_>) -> Option<String> {
+    option_text(account, "user_id").or_else(|| {
+        ctx.credential
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    })
+}
+
+/// A refusal of the account record, with the hint the missing header earns.
+///
+/// Only `unauthenticated` answers the question the hint is about: a rate limit, a 5xx
+/// or a bad body would send a person to a config option that cannot fix them. The hint
+/// is appended after the message has been capped at the room it leaves, so the cap
+/// holds and the hint itself is never the part that gets cut.
+fn with_user_id_hint(mut failure: Failure, user_id: Option<&str>) -> Failure {
+    if user_id.is_some() || failure.status != Status::Unauthenticated {
+        return failure;
+    }
+
+    let room = MAX_ERROR_CHARS.saturating_sub(USER_ID_HINT.chars().count());
+    let message = truncate(&failure.message, room);
+    failure.message = format!("{message}{USER_ID_HINT}");
+    failure
 }
 
 /// One string option, accepting a TOML integer as its decimal form so `user_id = 1`
@@ -263,13 +289,18 @@ fn endpoint_url(base: &str, path: &str) -> String {
     }
 }
 
-/// The authenticated GET: the key as a bearer token and the site's user id.
-fn signed_get(url: &str, key: &str, user_id: &str) -> HttpRequest {
-    HttpRequest::get(url)
+/// The authenticated GET: the key as a bearer token, and the site's user id when one
+/// was configured. No header is sent for a site that never asked for one.
+fn signed_get(url: &str, key: &str, user_id: Option<&str>) -> HttpRequest {
+    let request = HttpRequest::get(url)
         .header("Authorization", format!("Bearer {key}"))
-        .header(USER_ID_HEADER, user_id)
         .header("Accept", "application/json")
-        .header("User-Agent", USER_AGENT)
+        .header("User-Agent", USER_AGENT);
+
+    match user_id {
+        Some(user_id) => request.header(USER_ID_HEADER, user_id),
+        None => request,
+    }
 }
 
 /// The public GET. `/api/status` needs no credential, so none travels with it: the

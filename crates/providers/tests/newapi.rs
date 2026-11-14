@@ -3,9 +3,9 @@
 //! Every fixture under `tests/fixtures/newapi-*` is synthetic: no site is configured
 //! yet and nothing here was captured from one. Each `meta.toml` says so, and a test
 //! checks the marker is still there. What these cases pin is the contract the ticket
-//! states — two endpoints, `Bearer` plus `New-Api-User`, `quota / quota_per_unit`, a
-//! refusal hidden under HTTP 200, no windows, and two sites that cannot answer for
-//! each other — not the numbers of any real account.
+//! states — two endpoints, `Bearer` plus `New-Api-User` when the account knows an id,
+//! `quota / quota_per_unit`, a refusal hidden under HTTP 200, no windows, and two sites
+//! that cannot answer for each other — not the numbers of any real account.
 //!
 //! Each case composes a refresh the way the CLI does: a resolved credential, the
 //! adapter's fetch, and the coordinator's merge reproduced with [`Snapshot::observed`]
@@ -421,20 +421,85 @@ fn a_missing_or_blank_key_is_misconfigured_before_any_request() {
 
 // NEW-05
 #[test]
-fn a_missing_user_id_is_misconfigured_before_any_request() {
+fn a_missing_user_id_still_refreshes_and_sends_no_header() {
     let wire = Site::load("newapi-ok").wire(SITE_A);
     let mut without_id = account("newapi-work", SITE_A);
     without_id.options.remove("user_id");
 
-    let failure = refresh_with(&without_id, &credential(), &wire).expect_err("no user id");
+    let observation = refresh_with(&without_id, &credential(), &wire)
+        .expect("a site that never wanted the header is not misconfigured");
 
-    assert_eq!(failure.status, Status::Misconfigured);
-    assert!(
-        failure.message.contains("New-Api-User"),
-        "the message names the header that needs the value: {}",
-        failure.message
+    assert_eq!(balance(&observation).value, 5.0);
+    assert_eq!(wire.requests().len(), 2, "both endpoints are still asked");
+
+    let requests = wire.requests();
+    assert_eq!(
+        requests[0].header_value("New-Api-User"),
+        None,
+        "no id was configured, so no id is invented"
     );
-    assert!(wire.requests().is_empty());
+    assert_eq!(
+        requests[0].header_value("Authorization"),
+        Some("Bearer synthetic-newapi-key"),
+        "the key still travels: only the optional header is gone"
+    );
+    assert_eq!(requests[1].header_value("New-Api-User"), None);
+}
+
+// NEW-23
+#[test]
+fn a_401_without_a_user_id_says_that_the_option_may_be_needed() {
+    let mut without_id = account("newapi-work", SITE_A);
+    without_id.options.remove("user_id");
+    let wire = Site::load("newapi-401").wire(SITE_A);
+
+    let refused = refresh_with(&without_id, &credential(), &wire).expect_err("401");
+
+    assert_eq!(refused.status, Status::Unauthenticated);
+    assert!(
+        refused.message.contains("options.user_id"),
+        "the one thing a person can change is named: {}",
+        refused.message
+    );
+    assert!(
+        refused.message.contains("invalid access token"),
+        "the provider's own words survive the hint: {}",
+        refused.message
+    );
+    assert!(
+        refused.message.chars().count() <= 200,
+        "{}",
+        refused.message
+    );
+    assert!(!refused.message.contains(API_KEY), "{}", refused.message);
+    assert_eq!(
+        wire.requests().len(),
+        1,
+        "the hint is added to the refusal, not to a second request"
+    );
+
+    // With an id configured the same 401 says nothing about the option: the hint would
+    // be noise, because the header did travel.
+    let (with_id, _) = failure("newapi-401");
+    assert_eq!(with_id.status, Status::Unauthenticated);
+    assert!(
+        !with_id.message.contains("options.user_id"),
+        "{}",
+        with_id.message
+    );
+
+    // A refusal that is not about the credential earns no hint either: a 5xx is not
+    // fixed by a config option.
+    let wire = Wire::new()
+        .route(self_url(SITE_A), 500, "<html>internal error</html>")
+        .route(status_url(SITE_A), 200, "{}");
+    let unavailable = refresh_with(&without_id, &credential(), &wire).expect_err("500");
+    assert_eq!(unavailable.status, Status::Unavailable);
+    assert!(
+        !unavailable.message.contains("options.user_id"),
+        "{}",
+        unavailable.message
+    );
 }
 
 // NEW-06
