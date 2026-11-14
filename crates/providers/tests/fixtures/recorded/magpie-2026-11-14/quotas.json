@@ -1,0 +1,114 @@
+{
+  "data": [
+    {
+      "provider": "minimax-cn",
+      "name": "MiniMax (China)",
+      "kind": "plan",
+      "windows": [
+        {
+          "name": "5 hours",
+          "used": 70,
+          "remaining": 30,
+          "resetsAt": "2026-11-14T04:00:00-08:00"
+        },
+        {
+          "name": "7 days",
+          "used": 51,
+          "remaining": 49,
+          "resetsAt": "2026-11-15T08:00:00-08:00"
+        }
+      ],
+      "readAt": "2026-11-14T01:43:51.021309-08:00",
+      "lastServedAt": "2026-11-14T09:43:46.354067Z"
+    },
+    {
+      "provider": "zai",
+      "name": "Z.ai",
+      "kind": "plan",
+      "plan": "lite",
+      "windows": [
+        {
+          "name": "5 hours",
+          "used": 0,
+          "remaining": 100
+        },
+        {
+          "name": "7 days",
+          "used": 18,
+          "remaining": 82,
+          "resetsAt": "2026-11-18T03:42:49.983-08:00"
+        }
+      ],
+      "readAt": "2026-11-14T01:43:52.28035-08:00",
+      "until": "2026-12-23T00:00:00+08:00",
+      "renew": "auto",
+      "resets": {
+        "count": 3,
+        "until": "2026-12-22T23:59:59+08:00",
+        "byWindow": true,
+        "weekly": 3,
+        "each": [
+          {
+            "until": "2026-12-22T23:59:59+08:00",
+            "window": "weekly"
+          },
+          {
+            "until": "2026-12-22T23:59:59+08:00",
+            "window": "weekly"
+          },
+          {
+            "until": "2026-12-22T23:59:59+08:00",
+            "window": "weekly"
+          }
+        ]
+      },
+      "lastServedAt": "2026-11-12T12:03:50.899775Z"
+    },
+    {
+      "provider": "opencode-go",
+      "name": "OpenCode Go",
+      "kind": "plan",
+      "windows": [
+        {
+          "name": "5 hours",
+          "used": 5,
+          "remaining": 95,
+          "resetsAt": "2026-11-14T10:16:56Z"
+        },
+        {
+          "name": "7 days",
+          "used": 34,
+          "remaining": 66,
+          "resetsAt": "2026-11-16T00:00:00Z"
+        },
+        {
+          "name": "Month",
+          "used": 44,
+          "remaining": 56,
+          "resetsAt": "2026-11-16T11:34:16Z"
+        }
+      ],
+      "readAt": "2026-11-14T01:43:50.528384-08:00",
+      "lastServedAt": "2026-11-14T09:43:50.186911Z",
+      "last": true
+    },
+    {
+      "provider": "deepseek",
+      "name": "DeepSeek",
+      "kind": "balance",
+      "windows": [],
+      "balance": "¥17.96 · $0.00",
+      "readAt": "2026-11-14T01:43:53.13948-08:00"
+    },
+    {
+      "provider": "relay-sample",
+      "name": "RelaySample",
+      "kind": "balance",
+      "windows": [],
+      "balance": "$-0.01",
+      "readAt": "2026-11-14T01:43:53.116059-08:00",
+      "lastServedAt": "2026-10-25T19:52:30.824213Z"
+    }
+  ],
+  "object": "list"
+}

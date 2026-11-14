@@ -1,0 +1,11 @@
+synthetic = false
+recorded = true
+recorded_on = "2026-11-14"
+source = "one live GET http://127.0.0.1:3425/v1/magpie/quotas on 2026-11-14 at 09:43:53Z from this machine, the body the adapter reads"
+http_status = 200
+upstreams_at_capture = 5
+plan_upstreams_at_capture = 3
+balance_upstreams_at_capture = 2
+redaction = "none required: the body carries provider names, window names, integer percentages, currency amounts and timestamps, and no email, account id, UUID or token. Every value is as the service sent it; only whitespace was normalised to two-space JSON"
+note = "A real capture, not a design example. resetsAt arrives with a local offset (e.g. +08:00, -08:00) and, from some upstreams, as UTC Z; one window carries no resetsAt at all. One balance entry holds two currencies joined by U+00B7; another is negative. plan is 'lite' for zai and absent for minimax-cn. The extras (until, renew, resets, last) have no place in the model and are kept here so the adapter is tested against them being ignored. Read ticket 16 before re-recording"
+referenced_by = ["MAG-01", "MAG-02", "MAG-07", "MAG-09", "MAG-10"]

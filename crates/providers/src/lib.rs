@@ -124,21 +124,6 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     }
 }
 
-/// The failure a registered-but-unimplemented adapter reports.
-///
-/// One message for every stub, so five unimplemented providers cannot drift into five
-/// different explanations. It says only what is true: the id is known, the protocol is
-/// not.
-pub(crate) fn not_implemented(account: &Account) -> Failure {
-    Failure {
-        status: Status::Unavailable,
-        message: format!(
-            "provider \"{}\" is registered but its adapter is not implemented yet",
-            account.provider
-        ),
-    }
-}
-
 pub mod codex;
 pub mod http;
 pub mod magpie;
