@@ -301,6 +301,10 @@ pub struct Snapshot {
     pub status: Status,
     pub plan: Option<String>,
     pub windows: Vec<Window>,
+    /// One account may hold balances in several currencies. Files written before
+    /// `balances` was an array have no such key; they load with an empty list
+    /// instead of being thrown away as corrupt (C32).
+    #[serde(default)]
     pub balances: Vec<Balance>,
     pub reset_cards: Option<ResetCards>,
     pub observed_at: Option<Timestamp>,

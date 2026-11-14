@@ -405,6 +405,33 @@ fn the_second_rung_drops_the_percent_sign() {
 }
 
 #[test]
+fn dropping_the_percent_sign_never_rewrites_a_label_or_a_plan() {
+    let main = codex("codex-main");
+
+    // The label has no alphanumeric word, so its short form is the label itself.
+    // "% 57%" is five columns; only the percentage's own sign may go.
+    let config = TabbarConfig {
+        format: "{account} {primary.left}".to_string(),
+        budget_cells: 4,
+        ..TabbarConfig::default()
+    };
+    assert_eq!(line(&[entry("%", &main, Some(300))], &config), "% 57");
+
+    // Same rule for a plan name: only the formatted percentage loses its sign.
+    let mut planned = codex("codex-main");
+    planned.plan = Some("50% off".to_string());
+    let config = TabbarConfig {
+        format: "{plan} {primary.left}".to_string(),
+        budget_cells: 10,
+        ..TabbarConfig::default()
+    };
+    assert_eq!(
+        line(&[entry("Codex CLI", &planned, Some(300))], &config),
+        "50% off 57"
+    );
+}
+
+#[test]
 fn the_third_rung_drops_the_lowest_priority_account_and_says_so() {
     let main = codex("codex-main");
     let glm = codex("glm-work");

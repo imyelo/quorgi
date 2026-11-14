@@ -187,6 +187,13 @@ fn a_dry_run_prints_the_plan_and_writes_nothing() {
     assert!(output.stdout.contains("timeout_seconds = 2"));
     assert!(output.stdout.contains("tab_bar_right_separator = \" · \""));
     assert!(
+        output
+            .stdout
+            .contains("accounts:\n  codex-main  Codex CLI  codex  snapshot\n  glm-work  GLM  codex  snapshot\n"),
+        "the dry run must list the accounts the preview draws from: {}",
+        output.stdout
+    );
+    assert!(
         output.stdout.contains("preview: CC 57% · GLM 95%"),
         "{}",
         output.stdout
@@ -198,6 +205,37 @@ fn a_dry_run_prints_the_plan_and_writes_nothing() {
     );
     assert!(!target.exists(), "a dry run must not create the file");
     assert!(!target.parent().expect("parent").exists());
+}
+
+#[test]
+fn the_dry_run_says_which_accounts_have_a_snapshot() {
+    let home = temp_home();
+    write_quorgi_config(home.path());
+    write_snapshot(home.path(), &snapshot("codex-main", 57.0));
+
+    let output = run_env(
+        home.path(),
+        &[
+            "setup",
+            "--config",
+            herdr_target(home.path()).to_str().expect("utf8"),
+        ],
+        &[],
+    );
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert!(
+        output.stdout.contains(
+            "accounts:\n  codex-main  Codex CLI  codex  snapshot\n  glm-work  GLM  codex  no snapshot\n"
+        ),
+        "{}",
+        output.stdout
+    );
+    assert!(
+        output.stdout.contains("preview: CC 57%"),
+        "only the stored account is on the preview: {}",
+        output.stdout
+    );
 }
 
 #[test]
@@ -406,8 +444,8 @@ fn a_failing_reload_reports_stderr_but_keeps_the_written_file() {
     );
 
     assert_eq!(
-        output.code, 1,
-        "a failed reload exits non-zero: {}",
+        output.code, 2,
+        "a failed reload is a hard error (C22), not an account failure: {}",
         output.stderr
     );
     assert!(

@@ -49,7 +49,7 @@ fn refresh_then_cached_get_reads_the_same_snapshot_without_another_request() {
     );
 
     let value = envelope(&refreshed);
-    assert_eq!(value["schema_version"], 1);
+    assert_eq!(value["schema_version"], 2);
     assert_eq!(value["accounts"][0]["status"], "ok");
     assert_eq!(
         value["accounts"][0]["windows"].as_array().map(Vec::len),

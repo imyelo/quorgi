@@ -356,6 +356,104 @@ fn each_stale_account_is_refreshed_once_per_call() {
 }
 
 #[test]
+fn only_the_accounts_the_line_shows_are_refreshed() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_config(
+        home.path(),
+        &server.base_url(),
+        &["codex-one", "codex-two", "codex-three"],
+        true,
+    );
+    list_in_tabbar(home.path(), &["codex-one", "codex-two"]);
+    let seeded_at = at(600);
+    seed(home.path(), "codex-one", 57.0, seeded_at);
+    seed(home.path(), "codex-two", 89.0, seeded_at);
+    seed(home.path(), "codex-three", 12.0, seeded_at);
+
+    let output = run(home.path(), &["tabbar"]);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "CO 57% ~ · CT 89% ~\n");
+
+    wait_for("the two shown accounts to be refreshed", || {
+        stored(home.path(), "codex-one").observed_at > Some(seeded_at)
+            && stored(home.path(), "codex-two").observed_at > Some(seeded_at)
+    });
+
+    // The third account is declared but not selected, so it is not on the line and
+    // has no business costing a refresh: two shown accounts, two children.
+    thread::sleep(GRACE);
+    assert_eq!(
+        server.path_hits(USAGE_PATH),
+        2,
+        "only the accounts the selection renders may be refreshed"
+    );
+    assert_eq!(
+        stored(home.path(), "codex-three").observed_at,
+        Some(seeded_at),
+        "an account the tab bar does not show is never refreshed by it"
+    );
+}
+
+#[test]
+fn an_account_the_line_never_reaches_is_not_refreshed() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_config(
+        home.path(),
+        &server.base_url(),
+        &["codex-one", "codex-two", "codex-three"],
+        true,
+    );
+    let seeded_at = at(600);
+    seed(home.path(), "codex-one", 57.0, seeded_at);
+    seed(home.path(), "codex-two", 89.0, seeded_at);
+    seed(home.path(), "codex-three", 12.0, seeded_at);
+
+    // The default `max_accounts = 2`: the third account is stale but never rendered.
+    let output = run(home.path(), &["tabbar"]);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "CO 57% ~ · CT 89% ~\n");
+
+    wait_for("the two rendered accounts to be refreshed", || {
+        stored(home.path(), "codex-one").observed_at > Some(seeded_at)
+            && stored(home.path(), "codex-two").observed_at > Some(seeded_at)
+    });
+
+    thread::sleep(GRACE);
+    assert_eq!(
+        server.path_hits(USAGE_PATH),
+        2,
+        "the line shows two accounts, so only two children may exist"
+    );
+    assert_eq!(
+        stored(home.path(), "codex-three").observed_at,
+        Some(seeded_at),
+        "an account behind the line limit is not refreshed"
+    );
+}
+
+#[test]
+fn an_account_with_no_snapshot_yet_is_still_refreshed() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_config(home.path(), &server.base_url(), &["codex-never"], true);
+
+    let output = run(home.path(), &["tabbar"]);
+
+    // Nothing stored means nothing to print, but the account is in the selection and
+    // has never been observed: that is precisely what the implicit query is for.
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "\n");
+
+    wait_for("the first snapshot to appear", || {
+        SnapshotStore::new(home.path().join("cache/snapshots"))
+            .load(&AccountId::new("codex-never"))
+            .is_some()
+    });
+}
+
+#[test]
 fn the_same_account_listed_twice_is_refreshed_once() {
     let home = temp_home();
     let server = Server::start(fixture_text("ok-full", "usage.json"));

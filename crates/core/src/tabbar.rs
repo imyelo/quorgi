@@ -88,7 +88,7 @@ enum Form {
     Label,
     /// The configured template, with `{account}` reduced to the short name.
     Short,
-    /// The short form without a percent sign anywhere.
+    /// The short form with the percent sign suppressed where percentages are printed.
     NoPercent,
 }
 
@@ -99,6 +99,12 @@ impl Form {
             Self::Short => Some(Self::NoPercent),
             Self::NoPercent => None,
         }
+    }
+
+    /// Whether a formatted percentage keeps its `%`. Only the sign the formatter adds
+    /// is dropped; a `%` a label or plan happens to contain is text, not a unit.
+    fn keeps_percent(self) -> bool {
+        self != Self::NoPercent
     }
 }
 
@@ -169,20 +175,16 @@ impl<'a> Account<'a> {
             reset: &self.reset,
             stale: self.stale,
             snapshot: self.snapshot,
+            keep_percent: form.keeps_percent(),
         };
 
-        let mut text = substitute(format, &tokens);
-        if form == Form::NoPercent {
-            text = text.replace('%', "");
-        }
-
-        self.finish(text)
+        self.finish(substitute(format, &tokens))
     }
 
     /// The last rung: the short name, the remaining percentage, the markers. No
     /// template, because by now the template's own shape is what does not fit.
     fn minimal(&self) -> String {
-        let left = window_field(primary_window(self.snapshot), Field::Left);
+        let left = window_field(primary_window(self.snapshot), Field::Left, true);
         let mut text = self.short.clone();
         if !left.is_empty() {
             text.push(' ');
@@ -209,6 +211,8 @@ struct Tokens<'a> {
     reset: &'a str,
     stale: &'a str,
     snapshot: &'a Snapshot,
+    /// Whether a percentage token keeps its `%`; false on the last rung that has room.
+    keep_percent: bool,
 }
 
 impl Tokens<'_> {
@@ -218,14 +222,24 @@ impl Tokens<'_> {
             "account" => self.account.to_string(),
             "short" => self.short.to_string(),
             "provider" => self.provider.to_string(),
-            "primary.left" => window_field(primary_window(self.snapshot), Field::Left),
-            "primary.used" => window_field(primary_window(self.snapshot), Field::Used),
-            "tight.left" => window_field(tight_window(self.snapshot), Field::Left),
+            "primary.left" => window_field(
+                primary_window(self.snapshot),
+                Field::Left,
+                self.keep_percent,
+            ),
+            "primary.used" => window_field(
+                primary_window(self.snapshot),
+                Field::Used,
+                self.keep_percent,
+            ),
+            "tight.left" => {
+                window_field(tight_window(self.snapshot), Field::Left, self.keep_percent)
+            }
             "balance" => self.balances.to_string(),
             "reset" => self.reset.to_string(),
             "plan" => self.plan.to_string(),
             "stale" => self.stale.to_string(),
-            other => return named_window(self.snapshot, other),
+            other => return named_window(self.snapshot, other, self.keep_percent),
         })
     }
 }
@@ -268,7 +282,7 @@ enum Field {
     Used,
 }
 
-fn window_field(window: Option<&Window>, field: Field) -> String {
+fn window_field(window: Option<&Window>, field: Field, keep_percent: bool) -> String {
     let Some(window) = window else {
         return String::new();
     };
@@ -278,7 +292,12 @@ fn window_field(window: Option<&Window>, field: Field) -> String {
         Field::Used => window.used_percent,
     };
 
-    format_percent(value).unwrap_or_default()
+    let formatted = format_percent(value).unwrap_or_default();
+    if keep_percent {
+        formatted
+    } else {
+        formatted.trim_end_matches('%').to_string()
+    }
 }
 
 /// `{win:<id>.left}` and `{win:<id>.used}`.
@@ -286,7 +305,7 @@ fn window_field(window: Option<&Window>, field: Field) -> String {
 /// An id nobody reports renders empty; a token whose suffix is not `left` or `used`
 /// is not a token at all and keeps its braces. The id is everything before the last
 /// dot, so an id may itself contain one.
-fn named_window(snapshot: &Snapshot, name: &str) -> Option<String> {
+fn named_window(snapshot: &Snapshot, name: &str, keep_percent: bool) -> Option<String> {
     let rest = name.strip_prefix("win:")?;
     let (id, suffix) = rest.rsplit_once('.')?;
     let field = match suffix {
@@ -296,7 +315,7 @@ fn named_window(snapshot: &Snapshot, name: &str) -> Option<String> {
     };
 
     let window = snapshot.windows.iter().find(|window| window.id == id);
-    Some(window_field(window, field))
+    Some(window_field(window, field, keep_percent))
 }
 
 fn primary_window(snapshot: &Snapshot) -> Option<&Window> {

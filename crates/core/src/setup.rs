@@ -127,7 +127,7 @@ pub fn plan(existing: &str, command: &str, path: &Path) -> Result<Plan, SetupErr
 /// Adds the whole `[ui]` section at the end of a file that has none.
 fn append_section(existing: &str, body: &str, newline: &str) -> Plan {
     let block = format!(
-        "[ui]{newline}tab_bar_right = [{newline}  {body},{newline}]{newline}tab_bar_right_separator = \"{SEPARATOR}\"{newline}"
+        "[ui]{newline}tab_bar_right = [{newline}  {body}, {MARKER}{newline}]{newline}tab_bar_right_separator = \"{SEPARATOR}\"{newline}"
     );
 
     let mut text = existing.to_string();
@@ -296,7 +296,14 @@ fn append_to_array(
             end: close,
             text: replacement,
         });
-        return Ok((edits, format!("{body},")));
+        // A comment cannot live inside a one-line array, so the marker follows the
+        // closing bracket instead; that is the only place a later run can read it.
+        edits.push(Edit {
+            start: close + 1,
+            end: close + 1,
+            text: format!(" {MARKER}"),
+        });
+        return Ok((edits, format!("{body}, {MARKER}")));
     }
 
     let close_line_start = existing[..close]
@@ -337,7 +344,7 @@ fn append_to_array(
         edits.push(Edit {
             start: close_line_start,
             end: close_line_start,
-            text: format!("{indent}{body},{newline}"),
+            text: format!("{indent}{body}, {MARKER}{newline}"),
         });
     } else {
         // The closing bracket shares its line with the last value; give the new
@@ -345,26 +352,39 @@ fn append_to_array(
         edits.push(Edit {
             start: close,
             end: close,
-            text: format!("{newline}{indent}{body},{newline}"),
+            text: format!("{newline}{indent}{body}, {MARKER}{newline}"),
         });
     }
 
-    Ok((edits, format!("{body},")))
+    Ok((edits, format!("{body}, {MARKER}")))
 }
 
 /// Finds the entry this command wrote earlier, by marker or by command shape.
 ///
 /// Returns the value's byte range in the document.
 fn owned_entry(existing: &str, array: &Array) -> Option<(usize, usize)> {
+    let last_start = array
+        .iter()
+        .last()
+        .and_then(|value| value.span())
+        .map(|span| span.start);
+
     for value in array.iter() {
         let Some(span) = value.span() else {
             continue;
         };
         let (_, line_end) = line_bounds(existing, span.start, span.end);
         let after = existing[span.end..line_end].trim();
-        let marker_here = (after.starts_with(", #") || after.starts_with('#'))
+        let inline_marker = (after.starts_with(", #") || after.starts_with('#'))
             && after.contains("quorgi-managed");
-        let owned = marker_here
+        // A one-line array cannot hold a comment, so its marker follows the closing
+        // bracket. Only the last value can claim a marker in that position.
+        let trailing_marker = Some(span.start) == last_start
+            && after
+                .find(']')
+                .is_some_and(|close| after[close..].contains("quorgi-managed"));
+        let owned = inline_marker
+            || trailing_marker
             || value
                 .as_inline_table()
                 .and_then(|table| table.get("command"))
@@ -681,6 +701,43 @@ mod tests {
         assert!(!second.changed, "second run reported a change");
         assert_eq!(second.text, first.text);
         assert!(second.snippet.contains("interval_seconds = 30"));
+    }
+
+    #[test]
+    fn a_second_run_from_every_starting_shape_changes_nothing() {
+        let shapes = [
+            (
+                "a file with no [ui]",
+                "onboarding = false\n\n[theme]\nname = \"tokyo-night\"\n",
+            ),
+            ("an existing empty array", "[ui]\ntab_bar_right = []\n"),
+            (
+                "an empty array written across lines",
+                "[ui]\ntab_bar_right = [\n]\n",
+            ),
+            (
+                "an array with other entries",
+                "[ui]\ntab_bar_right = [\n  { type = \"zoom\" },\n]\n",
+            ),
+            (
+                "a one-line array with another entry",
+                "[ui]\ntab_bar_right = [{ type = \"zoom\" }]\n",
+            ),
+        ];
+
+        for (shape, start) in shapes {
+            let first = planning(start);
+            assert!(first.changed, "{shape}: the first run must edit");
+            assert!(
+                first.text.contains("quorgi-managed"),
+                "{shape}: every insertion path carries the marker: {}",
+                first.text
+            );
+
+            let second = planning(&first.text);
+            assert!(!second.changed, "{shape}: the second run reported a change");
+            assert_eq!(second.text, first.text, "{shape}: the file moved");
+        }
     }
 
     #[test]

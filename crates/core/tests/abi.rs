@@ -12,7 +12,7 @@ use quorgi_core::domain::{
 };
 use quorgi_core::envelope::{SCHEMA_VERSION, render_json_at};
 
-const GOLDEN: &str = include_str!("snapshots/envelope.v1.json");
+const GOLDEN: &str = include_str!("snapshots/envelope.v2.json");
 
 const TOP_LEVEL_KEYS: [&str; 2] = ["schema_version", "accounts"];
 
@@ -151,7 +151,7 @@ fn the_envelope_bytes_are_the_checked_in_golden_file() {
         rendered,
         GOLDEN.trim_end(),
         "the envelope changed; if this is intentional, update schema_version and \
-         crates/core/tests/snapshots/envelope.v1.json together"
+         crates/core/tests/snapshots/envelope.v2.json together"
     );
 }
 
@@ -159,7 +159,7 @@ fn the_envelope_bytes_are_the_checked_in_golden_file() {
 fn the_golden_file_declares_the_one_schema_version_this_build_writes() {
     let value: serde_json::Value = serde_json::from_str(GOLDEN).expect("the golden file is JSON");
 
-    assert_eq!(SCHEMA_VERSION, 1);
+    assert_eq!(SCHEMA_VERSION, 2);
     assert_eq!(keys(&value), sorted(TOP_LEVEL_KEYS));
     assert_eq!(value["schema_version"], SCHEMA_VERSION);
 }

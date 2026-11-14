@@ -244,9 +244,23 @@ fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
     println!("{}", tabbar::render(&entries, &config.tabbar, now));
 
     // After the line, never before it: whatever a child writes to disk from here on
-    // cannot reach the bytes this command has already produced.
+    // cannot reach the bytes this command has already produced. Only the accounts the
+    // line can show are candidates: `[tabbar] accounts` picks the subset, and the
+    // renderer stops after `max_accounts`, so an account the tab bar is configured not
+    // to show — or one behind that limit — must not cost a request (C1).
+    //
+    // `snapshots` still holds one entry per candidate, never-observed included: an
+    // account without a snapshot renders nothing today, and the refresh is exactly
+    // what lets it appear tomorrow.
     if config.tabbar.trigger_refresh {
-        refresh_in_background(&environment, config, &accounts, &snapshots, now);
+        let displayed = accounts.len().min(config.tabbar.max_accounts);
+        refresh_in_background(
+            &environment,
+            config,
+            &accounts[..displayed],
+            &snapshots[..displayed],
+            now,
+        );
     }
 
     ExitCode::SUCCESS
@@ -314,7 +328,7 @@ fn setup(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(error) => return fail(&error.to_string()),
     };
 
-    print_plan(&target, &binary, &plan, &preview_line());
+    print_plan(&target, &binary, &plan, &preview());
 
     if !parsed.apply {
         return ExitCode::SUCCESS;
@@ -336,10 +350,11 @@ fn setup(arguments: impl Iterator<Item = String>) -> ExitCode {
 
     match reload() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("error: config written, but Herdr did not reload it: {message}");
-            ExitCode::from(1)
-        }
+        // C22 keeps 1 for "an account failed". Setup refreshes no account, so a
+        // reload that did not happen is a hard error like an unreadable config.
+        Err(message) => fail(&format!(
+            "config written, but Herdr did not reload it: {message}"
+        )),
     }
 }
 
@@ -405,37 +420,71 @@ fn non_empty_var(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
 
-fn print_plan(target: &Path, binary: &Path, plan: &setup::Plan, preview: &str) {
+fn print_plan(target: &Path, binary: &Path, plan: &setup::Plan, preview: &Preview) {
     println!("target: {}", target.display());
     println!("binary: {}", binary.display());
     println!("entry:");
     for line in plan.snippet.lines() {
         println!("  {line}");
     }
+    println!("accounts:");
+    if preview.accounts.is_empty() {
+        println!("  (none)");
+    }
+    for account in &preview.accounts {
+        println!(
+            "  {}  {}  {}  {}",
+            account.id,
+            account.label,
+            account.provider,
+            if account.has_snapshot {
+                "snapshot"
+            } else {
+                "no snapshot"
+            }
+        );
+    }
     println!(
         "preview: {}",
-        if preview.is_empty() {
+        if preview.line.is_empty() {
             "(empty)"
         } else {
-            preview
+            preview.line.as_str()
         }
     );
-    println!("width: {} columns", tabbar::display_width(preview));
+    println!("width: {} columns", tabbar::display_width(&preview.line));
 }
 
-/// The line Herdr would show, rendered from the snapshots on disk.
+/// What the dry run can say about the quorgi side of setup: the accounts the tab bar
+/// draws from, and the exact line they produce on disk right now.
+#[derive(Debug, Default)]
+struct Preview {
+    line: String,
+    accounts: Vec<PreviewAccount>,
+}
+
+#[derive(Debug)]
+struct PreviewAccount {
+    id: String,
+    label: String,
+    provider: String,
+    has_snapshot: bool,
+}
+
+/// The line Herdr would show, rendered from the snapshots on disk, and the accounts
+/// behind it (PRD §5.4 step 4: list, preview, width).
 ///
 /// Unlike `tabbar`, this never starts a refresh: a preview must not trigger the
 /// implicit query (C1). A quorgi config this build cannot read leaves the preview
 /// empty and says why on stderr; it does not stop the Herdr entry from being written.
-fn preview_line() -> String {
+fn preview() -> Preview {
     let paths = Paths::from_env();
     let config = match config::load(&paths.config_file(), PROVIDER_IDS) {
         Ok(Some(config)) => config,
-        Ok(None) => return String::new(),
+        Ok(None) => return Preview::default(),
         Err(error) => {
             eprintln!("hint: preview unavailable: {error}");
-            return String::new();
+            return Preview::default();
         }
     };
 
@@ -456,7 +505,19 @@ fn preview_line() -> String {
         })
         .collect();
 
-    tabbar::render(&entries, &config.tabbar, Timestamp::now())
+    Preview {
+        line: tabbar::render(&entries, &config.tabbar, Timestamp::now()),
+        accounts: accounts
+            .iter()
+            .zip(&snapshots)
+            .map(|(account, snapshot)| PreviewAccount {
+                id: account.id.as_str().to_string(),
+                label: account.label.clone(),
+                provider: account.provider.as_str().to_string(),
+                has_snapshot: snapshot.is_some(),
+            })
+            .collect(),
+    }
 }
 
 /// Asks the running Herdr server to reload `config.toml`, returning its complaint.
@@ -489,7 +550,11 @@ fn reload() -> Result<(), String> {
 
 /// Starts one detached refresh per account the printed line cannot answer for.
 ///
-/// The set of accounts comes from [`trigger::pending`], which drops fresh data, the
+/// `accounts` and `snapshots` are parallel and already limited to the accounts the
+/// line can show: the `[tabbar] accounts` selection, cut at `max_accounts`. An account
+/// the tab bar is configured not to show therefore never gets a child (C1).
+///
+/// The set then goes through [`trigger::pending`], which drops fresh data, the
 /// accounts this build has no adapter for, and any account listed twice. On top of
 /// that, nothing is started while another process holds the account lock: the lock
 /// *is* the in-flight marker (C28), and its holder is already doing the work.

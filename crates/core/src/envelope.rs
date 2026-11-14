@@ -27,9 +27,12 @@ use crate::normalise::{format_countdown, format_percent, status_marker};
 use crate::redact::redact;
 
 /// The only version number this build writes. It grows, it never changes meaning.
-pub const SCHEMA_VERSION: u32 = 1;
+///
+/// 2: `balances` became an array (`[Balance]`, C31). The version moves with that
+/// shape change even though the key set did not (C32).
+pub const SCHEMA_VERSION: u32 = 2;
 
-/// `{"schema_version":1,"accounts":[...]}`, with age measured against `now` and no
+/// `{"schema_version":2,"accounts":[...]}`, with age measured against `now` and no
 /// TTL known, so nothing is reported as stale.
 pub fn render_json_at<S: Borrow<Snapshot>>(snapshots: &[S], now: Timestamp) -> String {
     render_json_at_with(snapshots, now, |_| None)

@@ -86,6 +86,44 @@ fn a_saved_snapshot_round_trips() {
 }
 
 #[test]
+fn a_snapshot_written_before_balances_became_an_array_still_loads() {
+    let home = tempfile::TempDir::new().expect("temp dir");
+    let store = SnapshotStore::new(home.path().join("snapshots"));
+    let account = account();
+    let original = snapshot(&account, "pro", ten_oclock());
+
+    // The v1 shape had no `balances` key at all. Dropping it must not make the whole
+    // file unreadable: the stale-value rule says a cache miss is worse than empty.
+    let mut value = serde_json::to_value(&original).expect("snapshot json");
+    value
+        .as_object_mut()
+        .expect("a snapshot object")
+        .remove("balances");
+    assert!(value.get("balances").is_none());
+
+    fs::create_dir_all(store.dir()).expect("snapshots dir");
+    fs::write(
+        store.path(&account.id),
+        serde_json::to_vec(&value).expect("v1 bytes"),
+    )
+    .expect("write the older snapshot");
+
+    let loaded = store.load(&account.id).expect("a v1 file still loads");
+    assert!(loaded.balances.is_empty(), "a missing list is empty, not 0");
+    assert_eq!(loaded.account, original.account);
+    assert_eq!(loaded.provider, original.provider);
+    assert_eq!(loaded.status, original.status);
+    assert_eq!(loaded.plan, original.plan);
+    assert_eq!(loaded.observed_at, original.observed_at);
+    assert_eq!(loaded.windows.len(), original.windows.len());
+    assert_eq!(
+        loaded.windows[0].remaining_percent,
+        original.windows[0].remaining_percent
+    );
+    assert_eq!(loaded.reset_cards.map(|cards| cards.count), Some(1));
+}
+
+#[test]
 fn a_missing_snapshot_is_absent() {
     let home = tempfile::TempDir::new().expect("temp dir");
     let store = SnapshotStore::new(home.path().join("snapshots"));
