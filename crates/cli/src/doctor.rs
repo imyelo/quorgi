@@ -8,9 +8,10 @@
 //!
 //! Its value is naming the trap in one line: a `base_url` whose path is a wrong guess
 //! about where the API lives (or a redundant one worth knowing about), an `sk-` key in
-//! NewAPI's account mode, a token whose `exp` has passed while the stored status just
-//! says `unauthenticated`, a secret store every process on the machine can read. Each of
-//! those was a real afternoon; each is one check here.
+//! NewAPI's account mode or an access token in its token mode, a token whose `exp` has
+//! passed while the stored status just says `unauthenticated`, a secret store every
+//! process on the machine can read. Each of those was a real afternoon; each is one
+//! check here.
 //!
 //! # Shape
 //!
@@ -46,6 +47,7 @@ use quorgi_core::setup;
 use quorgi_core::state::{StateStore, StoredState};
 use quorgi_core::store::{SnapshotStore, StoredSnapshot};
 use quorgi_providers as providers;
+use quorgi_providers::newapi::Mode;
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -528,7 +530,13 @@ fn block(
     if let Some(check) = base_url_check(account) {
         checks.push(check);
     }
-    if let Some(check) = newapi_mode_check(account, token) {
+    if let Some(check) = newapi_mode_check(
+        account,
+        token,
+        read.as_ref()
+            .ok()
+            .and_then(|stored| stored.account_id.as_deref()),
+    ) {
         checks.push(check);
     }
     checks.push(policy_check(config, account));
@@ -857,18 +865,34 @@ fn gateway_root(provider: &str, path: &str) -> bool {
         })
 }
 
-/// NewAPI's one configuration trap: an `sk-` key asked at the account endpoint (C34).
+/// NewAPI's two configuration traps (C34): a credential aimed at the endpoint that
+/// refuses it.
 ///
-/// The mode is chosen by configuration — `options.user_id` means account mode — and an
-/// `sk-` API key is only valid in token mode. The result is a 401 that says nothing
-/// about the actual mistake, which is why it earns a sentence of its own. Only NewAPI
-/// accounts get the row: `user_id` is NewAPI's option, not a general one.
-fn newapi_mode_check(account: &Account, token: Option<&str>) -> Option<Check> {
+/// The mode is chosen by `options.mode`, with the pre-option rule as the fallback (a
+/// user id means account mode, none means token mode). Resolution is delegated to
+/// [`providers::newapi::Mode::resolve`], so this row cannot drift from what the adapter
+/// does; an unreadable `mode` value is reported here as the failure the refresh would
+/// hit. Two mismatches earn a sentence, because each one is a 401 that blames the
+/// credential: an `sk-` key in account mode, and a credential that is not an `sk-` key
+/// in token mode. Only NewAPI accounts get the row.
+fn newapi_mode_check(
+    account: &Account,
+    token: Option<&str>,
+    credential_id: Option<&str>,
+) -> Option<Check> {
     const PROVIDER: &str = "newapi";
 
     if account.provider.as_str() != PROVIDER {
         return None;
     }
+
+    let configured_mode = account.option_text("mode");
+    let user_id = providers::newapi::user_id(account, credential_id);
+    let resolved = providers::newapi::Mode::resolve(configured_mode.as_deref(), user_id.as_deref());
+    let mode = match resolved {
+        Ok(mode) => mode,
+        Err(failure) => return Some(Check::fail("account.newapi_mode", redact(&failure.message))),
+    };
 
     let Some(token) = token else {
         return Some(Check::skip(
@@ -876,27 +900,40 @@ fn newapi_mode_check(account: &Account, token: Option<&str>) -> Option<Check> {
             "no credential to judge; newapi needs an API key or an access token",
         ));
     };
-    let user_id = account.option_text("user_id");
     let api_key = token.trim().starts_with("sk-");
+    // How the mode was chosen, in the words a person edits it by. The last arm is the
+    // absent-mode, absent-id case, which can only resolve to token mode.
+    let selector = match (configured_mode.as_deref(), user_id.as_deref()) {
+        (Some(value), _) => format!("options.mode = \"{value}\""),
+        (None, Some(id)) => format!("options.user_id = {id}"),
+        (None, None) => "no user id".to_string(),
+    };
 
-    Some(match (api_key, user_id) {
-        (true, Some(user_id)) => Check::warn(
+    Some(match (api_key, mode) {
+        (true, Mode::Account) => Check::warn(
             "account.newapi_mode",
             format!(
-                "the credential is an sk- API key, but options.user_id = {user_id} selects account mode; sk- keys only work in token mode — remove options.user_id"
+                "the credential is an sk- API key, but {selector} selects account mode; sk- keys only work in token mode, so {}",
+                if configured_mode.is_some() {
+                    "set options.mode = \"token\""
+                } else {
+                    "remove options.user_id"
+                }
             ),
         ),
-        (true, None) => Check::ok(
+        (true, Mode::Token) => Check::ok(
             "account.newapi_mode",
-            "an sk- API key with no user id: token mode, which is where sk- keys work",
+            format!("an sk- API key in token mode ({selector}), which is where sk- keys work"),
         ),
-        (false, Some(user_id)) => Check::ok(
+        (false, Mode::Account) => Check::ok(
             "account.newapi_mode",
-            format!("account mode (options.user_id = {user_id}), for an account access token"),
+            format!("account mode ({selector}), for an account access token"),
         ),
-        (false, None) => Check::ok(
+        (false, Mode::Token) => Check::warn(
             "account.newapi_mode",
-            "token mode: the key alone, at /api/usage/token/",
+            format!(
+                "this credential does not look like an sk- API key, but {selector} selects token mode, which only accepts one at /api/usage/token/; set options.mode = \"account\" to read the account's balance"
+            ),
         ),
     })
 }

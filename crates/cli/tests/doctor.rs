@@ -607,6 +607,100 @@ fn an_unknown_provider_is_a_finding_not_a_parse_failure() {
     assert!(detail.contains("zaii"), "{detail}");
 }
 
+// DOC-10
+#[test]
+fn a_non_sk_credential_in_token_mode_is_told_to_use_account_mode() {
+    let home = temp_home();
+    write(
+        home.path(),
+        "config.toml",
+        concat!(
+            "[[accounts]]\n",
+            "id = \"relay-token\"\n",
+            "provider = \"newapi\"\n",
+            "credential = { kind = \"secret\", name = \"relay-token\" }\n",
+            "options = { base_url = \"https://relay.example.com\" }\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"relay-account\"\n",
+            "provider = \"newapi\"\n",
+            "credential = { kind = \"secret\", name = \"relay-account\" }\n",
+            "options = { base_url = \"https://relay.example.com\", mode = \"account\" }\n",
+        ),
+    );
+    write_secrets(
+        home.path(),
+        "relay-token = \"account-access-token\"\nrelay-account = \"account-access-token\"\n",
+    );
+
+    let output = run(home.path(), &["doctor", "--json"]);
+
+    assert_eq!(
+        output.code, 0,
+        "advice is a warning, not a failure: {}",
+        output.stderr
+    );
+    let value = envelope(&output);
+    let rows: Vec<&Value> = value["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .filter(|row| row["id"] == "account.newapi_mode")
+        .collect();
+    assert_eq!(rows.len(), 2, "one row per newapi account");
+
+    let warned = rows
+        .iter()
+        .find(|row| row["status"] == "warn")
+        .expect("an access token in token mode is warned about");
+    let detail = warned["detail"].as_str().expect("detail");
+    assert!(detail.contains("relay-token"), "{detail}");
+    assert!(detail.contains("/api/usage/token/"), "{detail}");
+    assert!(
+        detail.contains("options.mode = \"account\""),
+        "the setting that fixes it is named: {detail}"
+    );
+
+    let fine = rows
+        .iter()
+        .find(|row| row["status"] == "ok")
+        .expect("mode = account with an access token is correct");
+    let detail = fine["detail"].as_str().expect("detail");
+    assert!(detail.contains("relay-account"), "{detail}");
+    assert!(detail.contains("account mode"), "{detail}");
+}
+
+// DOC-11
+#[test]
+fn an_unknown_newapi_mode_is_reported_rather_than_guessed() {
+    let home = temp_home();
+    write(
+        home.path(),
+        "config.toml",
+        concat!(
+            "[[accounts]]\n",
+            "id = \"relay-account\"\n",
+            "provider = \"newapi\"\n",
+            "credential = { kind = \"secret\", name = \"relay-account\" }\n",
+            "options = { base_url = \"https://relay.example.com\", mode = \"jwt\" }\n",
+        ),
+    );
+    write_secrets(home.path(), "relay-account = \"sk-account-key\"\n");
+
+    let output = run(home.path(), &["doctor", "--json"]);
+
+    assert_eq!(output.code, 1, "a value the adapter refuses is a finding");
+    let value = envelope(&output);
+    assert_eq!(status(&value, "account.newapi_mode"), "fail");
+    let detail = detail(&value, "account.newapi_mode");
+    assert!(
+        detail.contains("jwt"),
+        "the value written is named: {detail}"
+    );
+    assert!(detail.contains("account"), "{detail}");
+    assert!(detail.contains("token"), "{detail}");
+}
+
 fn synthetic_jwt(exp: i64) -> String {
     format!(
         "eyJhbGciOiJub25lIn0.{}.c2lnbmF0dXJl",

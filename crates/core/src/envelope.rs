@@ -23,7 +23,9 @@ use crate::domain::{
     WindowKind,
 };
 use crate::freshness::Freshness;
-use crate::normalise::{format_age, format_countdown, format_percent, status_marker};
+use crate::normalise::{
+    format_age, format_amount, format_countdown, format_percent, status_marker,
+};
 use crate::redact::redact;
 
 /// The only version number this build writes. It grows, it never changes meaning.
@@ -77,6 +79,18 @@ pub fn render_json_at_with<S: Borrow<Snapshot>>(
 /// Each line shows the **remaining** side, because that is the question the product
 /// answers. An `Allowance` window shows its start and end instead of a countdown. A
 /// value quorgi does not have is `--`, never a made-up zero.
+///
+/// An account with no windows gets the same line with its money answer in place of the
+/// window columns, because that answer is all it has:
+///
+/// ```text
+/// AnyRouter  $42.42
+/// AnyRouter  unlimited
+/// ```
+///
+/// A window-less account that reports neither still gets its bare name. The money
+/// answer is not repeated for accounts that have windows: each of their lines is
+/// already a window row, and the pane is where a balance sits beside them.
 pub fn render_text_at_with<S: Borrow<Snapshot>>(
     snapshots: &[S],
     now: Timestamp,
@@ -101,12 +115,14 @@ pub fn render_text_at_with<S: Borrow<Snapshot>>(
 
         // An account with nothing to show still gets one line: a status marker is
         // the only thing left to say, and silence would hide the failure entirely.
-        // An uncapped account is the exception: "unlimited" is a fact, not missing
-        // data, so it is printed where a window would have been.
+        // A window-less account's money answer takes the window columns: a bare name
+        // reads as a refresh that fetched nothing, and for a prepaid site that answer
+        // is the whole snapshot.
         if snapshot.windows.is_empty() {
             out.push_str(&name);
-            if snapshot.unlimited {
-                out.push_str("  unlimited");
+            if let Some(money) = money(snapshot) {
+                out.push_str("  ");
+                out.push_str(&money);
             }
             for marker in &markers {
                 push_marker(&mut out, marker);
@@ -145,6 +161,24 @@ fn push_marker(out: &mut String, marker: &str) {
 /// Absent stays absent.
 fn percent(value: Option<f64>) -> String {
     format_percent(value).unwrap_or_else(|| "--".to_string())
+}
+
+/// What a window-less account has to say about its money: the balances it holds, in the
+/// units the provider stated, or the provider's statement that it caps nothing. `None`
+/// when it says neither, so the line stays a bare name.
+fn money(snapshot: &Snapshot) -> Option<String> {
+    let balances: Vec<String> = snapshot
+        .balances
+        .iter()
+        .filter(|balance| balance.value.is_finite())
+        .map(|balance| format_amount(balance.value, &balance.unit))
+        .collect();
+
+    if !balances.is_empty() {
+        return Some(balances.join("  "));
+    }
+
+    snapshot.unlimited.then(|| "unlimited".to_string())
 }
 
 /// The countdown for a recurring window, the span for an allowance.

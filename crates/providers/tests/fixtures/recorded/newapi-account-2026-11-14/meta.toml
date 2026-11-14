@@ -1,0 +1,12 @@
+# A real capture, not a design example. Recorded with the account owner's access token.
+synthetic = false
+recorded = true
+recorded_on = "2026-11-14"
+source = "three live GETs against https://relay.example.com on 2026-11-14 from this machine: /api/user/self with the account's access token and no New-Api-User header, answered 200; the same request with a deliberately wrong New-Api-User: 1, answered 200 with an identical body, because the site does not check that header; /api/usage/token/ with the same access token, answered 401 'Invalid token'. The public /api/status answered 200"
+http_status = 200
+status_http_status = 200
+mode_at_capture = "account"
+request_headers = ["Authorization: Bearer <the account's access token, from the newapi secret>", "User-Agent: quorgi/<version>"]
+redaction = "the site host is replaced with relay.example.com. the account body keeps only what the adapter reads and what proves the shape: id, quota, used_quota, request_count and group, with id, quota and used_quota at placeholder values of the same shape. email, username, display_name, aff_code and every third-party id field were removed. status.json keeps only quota_per_unit and quota_display_type at the values sent; every other site-configuration field was dropped"
+note = "A real capture, not a design example. This credential is an account access token, so the balance is the account's quota rather than a key's: 21212121 at 500000 per unit is 42.424242 USD, and unlimited_quota never appears because the account is not uncapped. The site ignores New-Api-User entirely, so the header is optional here. Read ticket 24 before re-recording"
+referenced_by = ["NEW-31"]

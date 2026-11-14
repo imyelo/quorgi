@@ -2,7 +2,8 @@
 
 use jiff::Timestamp;
 use quorgi_core::domain::{
-    AccountId, Amount, Anchor, ErrorInfo, ProviderId, Snapshot, Status, Unit, Window, WindowKind,
+    AccountId, Amount, Anchor, Balance, ErrorInfo, ProviderId, Snapshot, Status, Unit, Window,
+    WindowKind,
 };
 use quorgi_core::envelope::{render_json_at, render_json_at_with, render_text_at_with};
 
@@ -321,6 +322,23 @@ fn an_unlimited_account_with_no_windows_says_so_instead_of_a_bare_name() {
     // no upper bound.
     account.unlimited = false;
     assert_eq!(render(&account, now, None), "codex-work\n");
+}
+
+#[test]
+fn a_windowless_account_shows_its_balance_where_the_window_columns_would_be() {
+    let now = at("2026-11-13T00:00:00Z");
+    let mut account = snapshot(Some(now));
+    account.status = Status::Ok;
+    account.balances = vec![Balance {
+        value: 42.424242,
+        unit: Unit::Usd {
+            currency: "USD".to_string(),
+        },
+    }];
+
+    // A bare name would read as a refresh that fetched nothing, and for a prepaid site
+    // the balance is the whole snapshot.
+    assert_eq!(render(&account, now, None), "codex-work  $42.42\n");
 }
 
 #[test]

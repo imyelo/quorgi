@@ -9,23 +9,33 @@
 //! # Two modes, chosen by configuration
 //!
 //! A NewAPI site accepts two kinds of credential and exposes two endpoints for them.
-//! Which endpoint this adapter asks is decided by whether the account knows a numeric
-//! user id, never by inspecting the key: a key's prefix is not a protocol.
+//! Which endpoint this adapter asks is `options.mode`, and never a guess about the
+//! credential: a key's prefix is not a protocol, and neither is a user id.
 //!
-//! - **Account mode** — `options.user_id` is configured, or the credential resolved an
-//!   `account_id`. `{base}/api/user/self` is authenticated with `Authorization: Bearer
-//!   <key>` plus `New-Api-User: <user id>`, and carries the account's remaining
-//!   `quota`. This endpoint wants an account access token: an `sk-…` API key is refused
-//!   by it with `401 invalid access token`, whatever the user id says.
-//! - **Token mode** — neither id is configured. `{base}/api/usage/token/` is
-//!   authenticated with the bearer key alone, with no `New-Api-User` header, and
-//!   carries that key's own `total_granted` / `total_used` / `total_available`, its
-//!   `unlimited_quota` flag and `expires_at`. An `sk-…` key belongs here.
+//! - **Account mode** (`options.mode = "account"`): `{base}/api/user/self` is
+//!   authenticated with `Authorization: Bearer <key>` and carries the account's
+//!   remaining `quota`. This endpoint wants an account access token; an `sk-…` API key
+//!   is refused by it with `401 invalid access token`.
+//! - **Token mode** (`options.mode = "token"`): `{base}/api/usage/token/` is
+//!   authenticated with the bearer key alone and carries that key's own
+//!   `total_granted` / `total_used` / `total_available`, its `unlimited_quota` flag and
+//!   `expires_at`. An `sk-…` key belongs here.
 //!
-//! The user id is the account's `options.user_id` when it sets one, else the
-//! credential's `account_id` (a site's `auth.json` records it). Account mode is the
-//! shape the earlier version assumed for every account; the live 401 that prompted the
-//! split was not a bad key, it was a token-mode key asked at the account endpoint.
+//! Any other value of `options.mode` is `misconfigured`, and the message repeats both
+//! accepted spellings: a typo is fixable from the report alone. Nothing falls back to
+//! the other mode, and nothing inspects the credential to pick one.
+//!
+//! `options.user_id` is not a mode switch. It is an optional `New-Api-User` header,
+//! sent with the account endpoint only when the account configures it. The measurement
+//! below found a site that ignores the header completely: `/api/user/self` answers the
+//! same body with an access token alone and with a deliberately wrong user id. An
+//! account whose site does not check the header can therefore leave it unset. The id
+//! is the account's `options.user_id` when it sets one, else the credential's
+//! `account_id` (a site's `auth.json` records it).
+//!
+//! With no `options.mode` written, the rule this adapter has always applied stands, so
+//! existing accounts keep working unchanged: a known user id means account mode, and
+//! none means token mode.
 //!
 //! When there is a number to convert, both modes then read the public
 //! `{base}/api/status` for `quota_per_unit`, the number of quota units one US dollar
@@ -68,8 +78,9 @@
 //! configuration, so it ends with one short hint naming what the mode reads. In token
 //! mode the key is the only credential there is, so a rejection means the key is wrong
 //! for this site. In account mode the hint names the access token and
-//! `options.user_id`, the two things that endpoint reads. Any other kind of failure
-//! gets no hint: a rate limit, a 5xx or a timeout is not fixed by either.
+//! `options.user_id`, the credential and the optional header that endpoint can read.
+//! Any other kind of failure gets no hint: a rate limit, a 5xx or a timeout is not
+//! fixed by either.
 //!
 //! # What is known and what is inferred
 //!
@@ -78,18 +89,24 @@
 //! `quota_per_unit` counting quota units per US dollar, the `success: false` envelope
 //! under HTTP 200, and that a site has no windows.
 //!
-//! Measured on 2026-11-14 against one live site (see
-//! `tests/fixtures/recorded/newapi-token-2026-11-14/`): token mode's body has exactly
-//! this shape, `sk-…` keys are refused by `/api/user/self` with `401 invalid access
-//! token`, and `/api/usage/token/` accepts the same key. The account endpoint's 200
-//! shape is still uncaptured.
+//! Measured on 2026-11-14 against one live site. Token mode's body has exactly this
+//! shape (`tests/fixtures/recorded/newapi-token-2026-11-14/`), an `sk-…` key is refused
+//! by `/api/user/self` with `401 invalid access token`, `/api/usage/token/` accepts the
+//! same key, and `/api/status` reports `quota_per_unit: 500000` with
+//! `quota_display_type: USD`. A second capture from the same day
+//! (`tests/fixtures/recorded/newapi-account-2026-11-14/`) is the account endpoint's
+//! 200: `data` carries `quota`, `used_quota`, `request_count`, `group` and `id`, it
+//! answers without a `New-Api-User` header, a wrong value for that header changes
+//! nothing, and the same credential is refused by `/api/usage/token/` with `401 Invalid
+//! token`. So one site hands out two mutually exclusive credentials, and its balance is
+//! `21212121 / 500000 = 42.424242`.
 //!
 //! Inferred from public documentation and other clients rather than from a capture:
 //! whether the payload sits under `data` or at the root (both are read), which field
 //! names the currency (`currency` / `currency_code`; USD when the site sends none,
 //! which is the denomination `quota_per_unit` is defined in), how an uncapped account
 //! says so (`quota: -1`, `unlimited_quota: true`, or both; all are accepted), and the
-//! exact error wording the classifier matches beyond the two captured bodies. Every
+//! exact error wording the classifier matches beyond the captured bodies. Every
 //! fixture outside `recorded/` is synthetic and says so; the ticket lists what else a
 //! real site should confirm.
 //!
@@ -134,8 +151,8 @@ const TOKEN_PATH: &str = "/api/usage/token/";
 /// The public site status: the divisor and the currency come from here.
 const STATUS_PATH: &str = "/api/status";
 
-/// The `options` keys this adapter reads. `user_id` selects account mode.
-pub const OPTIONS: &[&str] = &["base_url", "user_id"];
+/// The `options` keys this adapter reads. `mode` chooses the endpoint.
+pub const OPTIONS: &[&str] = &["base_url", "mode", "user_id"];
 
 /// The endpoint paths this adapter asks at.
 ///
@@ -143,7 +160,7 @@ pub const OPTIONS: &[&str] = &["base_url", "user_id"];
 /// extended again. A base ending in a plain `/api` is not listed: that segment is a
 /// prefix, not an endpoint.
 pub const ENDPOINT_PATHS: &[&str] = &[SELF_PATH, TOKEN_PATH, STATUS_PATH];
-/// The header NewAPI expects the numeric user id in, in account mode.
+/// The header some deployments expect the numeric user id in, in account mode.
 const USER_ID_HEADER: &str = "New-Api-User";
 /// What an account-mode refusal adds: the endpoint reads both of these.
 const ACCOUNT_HINT: &str = "; check the access token and options.user_id";
@@ -151,25 +168,45 @@ const ACCOUNT_HINT: &str = "; check the access token and options.user_id";
 const TOKEN_HINT: &str = "; check the key belongs to this site";
 /// The currency `quota_per_unit` is denominated in by NewAPI's own definition.
 const DEFAULT_CURRENCY: &str = "USD";
+/// The two spellings `options.mode` accepts, for the failure that lists them.
+const MODES: &str = "\"account\" or \"token\"";
 
 /// Which of a site's two protocols this account's configuration selects.
 ///
-/// The choice is made from configuration alone. A user id means an account access
-/// token is expected; its absence means the credential is an API key. Inspecting the
-/// key's prefix would turn a naming convention into protocol discovery.
+/// The choice is made from configuration alone. An explicit `options.mode` is the
+/// answer; without one, a user id means an account access token is expected and its
+/// absence means the credential is an API key, the rule earlier versions applied. The
+/// credential itself is never inspected: a key's prefix would turn a naming convention
+/// into protocol discovery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    /// `{base}/api/user/self`: bearer key plus `New-Api-User`.
+pub enum Mode {
+    /// `{base}/api/user/self`: the bearer key, plus `New-Api-User` when configured.
     Account,
-    /// `{base}/api/usage/token/`: bearer key alone.
+    /// `{base}/api/usage/token/`: the bearer key alone.
     Token,
 }
 
 impl Mode {
-    fn of(user_id: Option<&str>) -> Self {
-        match user_id {
-            Some(_) => Self::Account,
-            None => Self::Token,
+    /// The mode an account's options select, or the failure that says why not.
+    ///
+    /// `options.mode` wins whenever it is written, in either case and with surrounding
+    /// whitespace ignored: it is a value a person types, not a protocol token. A value
+    /// that is neither spelling is `misconfigured` and names both, because a typo must
+    /// be fixable from the message rather than silently resolving to a default.
+    ///
+    /// With no `options.mode`, the user id decides, which is what keeps every account
+    /// configured before the option existed working unchanged.
+    pub fn resolve(mode: Option<&str>, user_id: Option<&str>) -> Result<Self, Failure> {
+        match mode {
+            Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+                "account" => Ok(Self::Account),
+                "token" => Ok(Self::Token),
+                _ => Err(Failure::misconfigured(format!(
+                    "the newapi provider's options.mode must be {MODES}, and this account declares \"{value}\""
+                ))),
+            },
+            None if user_id.is_some() => Ok(Self::Account),
+            None => Ok(Self::Token),
         }
     }
 
@@ -236,14 +273,17 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
     let base = base_url(account)?;
     let key = api_key(ctx)?;
-    // Its presence selects the mode; its value is sent in account mode only.
-    let user_id = user_id(account, ctx);
-    let mode = Mode::of(user_id.as_deref());
+    let user_id = user_id(account, ctx.credential.account_id.as_deref());
+    // A bad `options.mode` is answered here, before anything is sent: the request would
+    // ask the wrong endpoint, and its answer would blame the credential.
+    let mode = Mode::resolve(account.option_text("mode").as_deref(), user_id.as_deref())?;
     let redactor = Redactor::new().with_secret(key.to_owned());
 
+    // The header belongs to the account endpoint: token mode sends the key alone.
+    let header_id = user_id.as_deref().filter(|_| mode == Mode::Account);
     let record = get(
         ctx.http,
-        &signed_get(&endpoint_url(&base, mode.path()), key, user_id.as_deref()),
+        &signed_get(&endpoint_url(&base, mode.path()), key, header_id),
         &redactor,
         mode.subject(),
     )
@@ -416,15 +456,12 @@ fn api_key<'a>(ctx: &'a FetchContext<'_>) -> Result<&'a str, Failure> {
 /// credential file may be shared. A credential that records an account id is the
 /// fallback, so a file-based credential needs no second copy of the number.
 ///
-/// Its presence is also the mode switch: an id means this account holds an account
-/// access token, and its absence means the credential is an API key. That is why the
-/// fallback is read rather than only the option — a site an `auth.json` already names
-/// must not be asked at the wrong endpoint because the config repeats nothing.
-fn user_id(account: &Account, ctx: &FetchContext<'_>) -> Option<String> {
+/// The id is no longer a mode switch, only the optional `New-Api-User` header. It is
+/// still read here, in one place, because both the adapter and `doctor` have to agree
+/// on whether an account configures one.
+pub fn user_id(account: &Account, credential_id: Option<&str>) -> Option<String> {
     account.option_text("user_id").or_else(|| {
-        ctx.credential
-            .account_id
-            .as_deref()
+        credential_id
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .map(str::to_string)
@@ -458,8 +495,9 @@ fn api_root(base: &str) -> String {
     base.strip_suffix("/api").unwrap_or(base).to_string()
 }
 
-/// The authenticated GET: the key as a bearer token, and — in account mode — the
-/// site's user id. Token mode sends the key alone; the header means nothing there.
+/// The authenticated GET: the key as a bearer token, and the site's user id when the
+/// account configures one. Only account mode passes an id: the header is that
+/// endpoint's, and the token endpoint takes the key alone.
 fn signed_get(url: &str, key: &str, user_id: Option<&str>) -> HttpRequest {
     let request = HttpRequest::get(url)
         .header("Authorization", format!("Bearer {key}"))
@@ -676,13 +714,43 @@ fn classify_text(text: &str) -> Option<Status> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ID, api_root};
+    use super::{ID, Mode, api_root};
     use crate::common::endpoint_url;
+    use quorgi_core::domain::Status;
 
     /// The URL one endpoint of one site is asked at, through the same two steps the
     /// adapter takes: drop a redundant `/api` prefix, then join.
     fn url(base: &str, path: &str) -> String {
         endpoint_url(&api_root(base), path)
+    }
+
+    #[test]
+    fn an_explicit_mode_wins_over_the_user_id_rule() {
+        assert_eq!(Mode::resolve(Some("account"), None), Ok(Mode::Account));
+        assert_eq!(Mode::resolve(Some("token"), Some("42")), Ok(Mode::Token));
+        // A value a person types, not a protocol token: case and padding are forgiven.
+        assert_eq!(Mode::resolve(Some(" Account "), None), Ok(Mode::Account));
+        assert_eq!(Mode::resolve(Some("TOKEN"), Some("42")), Ok(Mode::Token));
+    }
+
+    #[test]
+    fn no_explicit_mode_keeps_the_user_id_rule() {
+        assert_eq!(Mode::resolve(None, Some("42")), Ok(Mode::Account));
+        assert_eq!(Mode::resolve(None, None), Ok(Mode::Token));
+    }
+
+    #[test]
+    fn an_unknown_mode_names_both_accepted_values_and_the_value_written() {
+        let failure = Mode::resolve(Some("jwt"), Some("42")).expect_err("not a mode");
+
+        assert_eq!(failure.status, Status::Misconfigured);
+        assert!(
+            failure.message.contains("\"account\""),
+            "{}",
+            failure.message
+        );
+        assert!(failure.message.contains("\"token\""), "{}", failure.message);
+        assert!(failure.message.contains("\"jwt\""), "{}", failure.message);
     }
 
     #[test]
