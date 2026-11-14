@@ -1,4 +1,4 @@
 synthetic = true
-note = "synthetic; shapes inferred from public documentation, not a live capture. Windows with no percentage, no limit, no name, no duration and no reset time"
+note = "synthetic; the measured shape with fields left out: a window with no percentage, one with no limit but with a used count, one with an unknown unit and only a type, one with only an explicit duration, and one with nothing but a percentage"
 http_status = 200
 referenced_by = ["ZAI-09", "ZAI-10", "ZAI-11", "ZAI-19"]

@@ -4,18 +4,16 @@
   "data": {
     "limits": [
       {
-        "key": "five-hour",
-        "name": "5h",
+        "type": "CREDIT_LIMIT",
+        "unit": 3,
         "percentage": 27,
-        "windowSeconds": 18000,
         "resetTime": 1794636000
       },
       {
-        "key": "weekly",
-        "name": "Weekly",
-        "used": 300000,
-        "limit": 1000000,
-        "windowSeconds": 604800,
+        "type": "CREDIT_LIMIT",
+        "unit": 6,
+        "usage": 1000000,
+        "currentValue": 300000,
         "resetAfterSeconds": 3600
       }
     ]

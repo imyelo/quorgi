@@ -1,4 +1,4 @@
-//! The Z.ai GLM adapter: one GET, provider-named quota windows, no balance.
+//! The Z.ai GLM adapter: one GET, two quota windows identified by unit, no balance.
 //!
 //! Z.ai answers `/api/monitor/usage/quota/limit` on `https://api.z.ai`, and the same
 //! path on the domestic host `https://open.bigmodel.cn`. An account may override the
@@ -9,22 +9,29 @@
 //! missing or blank key is `misconfigured` and costs no request: the adapter is the
 //! only place that knows this provider needs one.
 //!
-//! One refresh is one request. The response describes the account's quota windows in
-//! the provider's own terms — a 5-hour window, a weekly one, a monthly one — and the
-//! adapter keeps those names. A window's id is the provider's key when it sends one,
-//! else its duration, else its name slug (PRD C2); the display name stays the
-//! provider's word for it.
+//! One refresh is one request. A live capture (2026-11-14) shows the account's quota
+//! windows are identified by an enum, not by a name: `unit` 3 is the 5-hour window and
+//! `unit` 6 the week, and `number` is a multiple — both 7 and 1 have been observed for
+//! the weekly window — so it is not bound. The adapter turns that enum into a
+//! duration (18 000 s, 604 800 s), which gives the window its id (`5h`, `7d`) and the
+//! coordinator its shortest-window ordering (C30). An unknown or missing `unit`
+//! invents no duration: the id falls back to a provider key, else the name slug, else
+//! the `type` label. `type` is a category (`CREDIT_LIMIT`), never the display name
+//! when a duration identifies the window.
 //!
 //! `nextResetTime` is documented as a **millisecond** epoch, so it is converted by
 //! that meaning through [`Timestamp::from_millisecond`] — never by guessing from the
 //! number's magnitude. A seconds-typed field, when one appears, is read as seconds.
 //!
+//! Counts keep the provider's own names: `currentValue` is what the window used,
+//! `usage` is its limit and `remaining` is what is left. All three stay `Unit::Unknown` —
+//! the provider does not say what they count — and none is derived from a percentage.
 //! Percentages follow the same rule as every other number here: the provider's own
-//! percentage wins; one is derived from `used`/`limit` only when it is absent, and
-//! only from a positive limit. A limit the provider did not send stays absent — a
-//! window with usage and no limit gets no percentage rather than an invented bound.
-//! No balance is produced: the endpoint reports quota usage, not money or credits,
-//! and a figure derived from a percentage would be our arithmetic.
+//! percentage wins; one is derived from used/limit only when it is absent, and only
+//! from a positive limit. A limit the provider did not send stays absent — a window
+//! with usage and no limit gets no percentage rather than an invented bound. No
+//! balance is produced: the endpoint reports quota usage, not money or credits, and a
+//! figure derived from a percentage would be our arithmetic.
 //!
 //! Failures use the shared mapping and add no status of their own: 401 is
 //! `unauthenticated`, 429 is `rate_limited`, and everything else — 5xx, a transport
@@ -38,13 +45,14 @@
 //!
 //! # Confidence in the shape
 //!
-//! Every fixture this adapter is tested against is synthetic: no live traffic was
-//! captured, so field names beyond the documented endpoint, bare-key auth and
-//! `nextResetTime` are inferred from public documentation and neighbouring Zhipu
-//! APIs. The response is read through a permissive envelope (`data.limits`, or a
-//! top-level `limits`, with common aliases per field) and each window entry is parsed
-//! on its own, so a wrong guess about one name costs one field, not the body. The
-//! ticket carries a live-smoke box listing exactly what a capture should confirm.
+//! One real response was captured on 2026-11-14 and is replayed from
+//! `tests/fixtures/recorded/zai-2026-11-14/`: two `CREDIT_LIMIT` windows, `unit` 3 and
+//! 6, with `usage`, `currentValue`, `remaining`, `percentage` and — on the weekly one —
+//! `nextResetTime`. The rest of the fixtures are synthetic variants of that shape,
+//! covering missing fields, string numbers and seconds-typed resets. The response is
+//! still read through a permissive envelope (`data.limits`, or a top-level `limits`,
+//! with common aliases per field) and each window entry is parsed on its own, so a
+//! wrong guess about one name costs one field, not the body.
 
 use std::collections::HashSet;
 
@@ -242,10 +250,16 @@ struct LimitPayload {
         deserialize_with = "lenient_text"
     )]
     name: Option<String>,
-    /// The provider's kind label (`TOKENS_LIMIT`, `TIME_LIMIT`, ...). Used only as a
-    /// last-resort id and as a display fallback; it is not interpreted.
+    /// The provider's category label (`CREDIT_LIMIT`, `TIME_LIMIT`). It classifies the
+    /// window, it does not name it: with a duration the display name is the duration,
+    /// and this label is only a last-resort id and display fallback.
     #[serde(rename = "type", default, deserialize_with = "lenient_text")]
     kind: Option<String>,
+    /// The provider's window class: 3 is the 5-hour window, 6 the week. The `number`
+    /// field is a multiple sent alongside (7 and 1 both occur for unit 6), so it is
+    /// deliberately not read; the enum alone decides.
+    #[serde(default, deserialize_with = "lenient_integer")]
+    unit: Option<i64>,
     /// The share of the window already used, 0–100, as the provider states it.
     #[serde(
         default,
@@ -255,10 +269,25 @@ struct LimitPayload {
         deserialize_with = "lenient_number"
     )]
     percentage: Option<f64>,
-    #[serde(default, deserialize_with = "lenient_number")]
+    /// What the window has used; Z.ai calls it `currentValue`.
+    #[serde(
+        default,
+        alias = "currentValue",
+        alias = "current_value",
+        deserialize_with = "lenient_number"
+    )]
     used: Option<f64>,
-    #[serde(default, alias = "total", deserialize_with = "lenient_number")]
+    /// The window's allowance; Z.ai calls it `usage`.
+    #[serde(
+        default,
+        alias = "total",
+        alias = "usage",
+        deserialize_with = "lenient_number"
+    )]
     limit: Option<f64>,
+    /// What is left, in the same unknown unit as the counts.
+    #[serde(default, deserialize_with = "lenient_number")]
+    remaining: Option<f64>,
     /// The documented reset field: a millisecond epoch.
     #[serde(default, alias = "nextResetTime", deserialize_with = "lenient_integer")]
     next_reset_time: Option<i64>,
@@ -290,7 +319,24 @@ struct LimitPayload {
     window_seconds: Option<u64>,
 }
 
+/// The duration a window `unit` means. Anything not measured is unknown: a unit
+/// outside this map must fall back to whatever else identifies the window, never to a
+/// guessed length.
+fn unit_duration(unit: Option<i64>) -> Option<u64> {
+    match unit {
+        Some(3) => Some(18_000),
+        Some(6) => Some(604_800),
+        _ => None,
+    }
+}
+
 impl LimitPayload {
+    /// The window's length: the provider's explicit duration wins, else the `unit`
+    /// enum decides. An unknown unit adds nothing.
+    fn duration_secs(&self) -> Option<u64> {
+        self.window_seconds.or_else(|| unit_duration(self.unit))
+    }
+
     /// When this window resets: the documented millisecond field first, then a
     /// seconds-typed instant, then a relative countdown.
     fn resets_at(&self, now: Timestamp) -> Option<Timestamp> {
@@ -337,14 +383,15 @@ fn normalise(body: &QuotaResponse, now: Timestamp) -> Observation {
 }
 
 fn build_window(payload: &LimitPayload, now: Timestamp, used_ids: &mut HashSet<String>) -> Window {
+    let duration_secs = payload.duration_secs();
     let mut base_id = window_id(
         payload.key.as_deref(),
-        payload.window_seconds,
+        duration_secs,
         payload.name.as_deref(),
     );
 
     // `window_id` answers "window" only when the entry had no key, no duration and no
-    // name. The provider's own kind label is then the last stable thing it gave us.
+    // name. The provider's own category label is then the last stable thing it gave us.
     if base_id == "window" {
         base_id = payload
             .kind
@@ -354,10 +401,17 @@ fn build_window(payload: &LimitPayload, now: Timestamp, used_ids: &mut HashSet<S
             .unwrap_or(base_id);
     }
 
-    let name = window_name(
-        payload.name.as_deref().or(payload.kind.as_deref()),
-        &base_id,
-    );
+    // `type` classifies the window; it is not its name. When a duration identifies the
+    // window the display name is that duration, so a weekly window is not shown as
+    // `CREDIT_LIMIT`.
+    let display_name = payload.name.as_deref().or_else(|| {
+        if duration_secs.is_none() {
+            payload.kind.as_deref()
+        } else {
+            None
+        }
+    });
+    let name = window_name(display_name, &base_id);
     let id = dedupe_id(base_id, used_ids);
     let (used_percent, remaining_percent) =
         percentages(payload.percentage, payload.used, payload.limit);
@@ -368,7 +422,7 @@ fn build_window(payload: &LimitPayload, now: Timestamp, used_ids: &mut HashSet<S
         // Z.ai marks no window: the coordinator's fallback picks the shortest (C30).
         primary: false,
         kind: WindowKind::Recurring,
-        duration_secs: payload.window_seconds,
+        duration_secs,
         anchor: None,
         starts_at: None,
         resets_at: payload.resets_at(now),
@@ -377,8 +431,7 @@ fn build_window(payload: &LimitPayload, now: Timestamp, used_ids: &mut HashSet<S
         // count, so the unit stays unknown rather than being guessed.
         used: unknown_unit(payload.used),
         limit: unknown_unit(payload.limit),
-        // No remainder is sent, and a subtraction would be our number, not theirs.
-        remaining: None,
+        remaining: unknown_unit(payload.remaining),
         used_percent,
         remaining_percent,
     }

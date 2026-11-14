@@ -4,17 +4,15 @@
   "data": {
     "limits": [
       {
-        "key": "five-hour",
-        "name": "5h",
-        "used": 250,
-        "limit": 1000,
-        "windowSeconds": 18000
+        "type": "CREDIT_LIMIT",
+        "unit": 3,
+        "usage": 1000,
+        "currentValue": 250
       },
       {
-        "key": "weekly",
-        "name": "Weekly",
-        "used": 500,
-        "windowSeconds": 604800
+        "type": "CREDIT_LIMIT",
+        "unit": 6,
+        "currentValue": 500
       },
       {
         "type": "TIME_LIMIT",

@@ -1,4 +1,4 @@
 synthetic = true
-note = "synthetic; shapes inferred from public documentation, not a live capture"
+note = "synthetic; the measured shape (unit 3 and 6, usage/currentValue/remaining) with invented values, plus trace_id, spend_control and rate_limit_reached_type to prove they are ignored"
 http_status = 200
 referenced_by = ["ZAI-01", "ZAI-02", "ZAI-07", "ZAI-08", "ZAI-20"]

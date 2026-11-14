@@ -5,17 +5,15 @@
     "level": "max",
     "limits": [
       {
-        "key": "five-hour",
-        "name": "5h",
+        "type": "CREDIT_LIMIT",
+        "unit": "3",
         "percentage": "42.5",
-        "windowSeconds": "18000",
         "nextResetTime": "1794632400000"
       },
       {
-        "key": "weekly",
-        "name": "Weekly",
+        "type": "CREDIT_LIMIT",
+        "unit": "6",
         "percentage": "n/a",
-        "windowSeconds": "604800",
         "nextResetTime": ""
       }
     ]

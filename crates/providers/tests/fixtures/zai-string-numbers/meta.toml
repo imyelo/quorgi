@@ -1,4 +1,4 @@
 synthetic = true
-note = "synthetic; shapes inferred from public documentation, not a live capture. Every number is a JSON string, and one of them cannot be read at all"
+note = "synthetic; the measured shape with every number sent as a JSON string, and one of them unreadable"
 http_status = 200
 referenced_by = ["ZAI-21", "ZAI-22"]

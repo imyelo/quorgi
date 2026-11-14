@@ -1,4 +1,4 @@
 synthetic = true
-note = "synthetic; shapes inferred from public documentation, not a live capture. Times are seconds here: an absolute seconds epoch and a relative countdown, next to the documented millisecond field used elsewhere"
+note = "synthetic; the measured shape, but times are seconds here: an absolute seconds epoch and a relative countdown, next to the documented millisecond field used elsewhere"
 http_status = 200
 referenced_by = ["ZAI-06", "ZAI-09"]

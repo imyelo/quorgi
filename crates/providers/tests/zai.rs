@@ -1,8 +1,9 @@
-//! Z.ai adapter behaviour against synthetic fixture responses.
+//! Z.ai adapter behaviour against one recorded capture and synthetic variants.
 //!
-//! Every fixture is synthetic. No live capture exists yet, so these cases pin the
-//! mapping the ticket specifies — provider-named windows, a bare key, a millisecond
-//! reset field, lenient numbers — rather than a recorded payload.
+//! `tests/fixtures/recorded/zai-2026-11-14/` holds a real 200 from
+//! `open.bigmodel.cn`. The other fixtures are synthetic variants of that measured
+//! shape: `unit` 3 and 6, `usage` / `currentValue` / `remaining`, a millisecond reset
+//! field, lenient numbers.
 //!
 //! Each case composes a refresh the way the CLI does: core resolves the credential,
 //! the adapter fetches and normalises, and the coordinator's merge is reproduced with
@@ -25,6 +26,9 @@ use quorgi_providers::FetchContext;
 use quorgi_providers::http::{HttpClient, HttpError, HttpResponse};
 use quorgi_providers::zai;
 use support::{Replay, Scenario};
+
+/// The real capture of 2026-11-14, replayed structurally.
+const RECORDED: &str = "recorded/zai-2026-11-14";
 
 /// A secret store that never exists: these accounts use a file, so `kind = "secret"`
 /// is not in play here.
@@ -122,9 +126,27 @@ fn error_message(run: &Run) -> &str {
     &run.snapshot.error.as_ref().expect("an error").message
 }
 
+fn recorded_body() -> Vec<u8> {
+    std::fs::read(support::fixture(RECORDED, "usage.json")).expect("the recorded body")
+}
+
+fn recorded_meta() -> String {
+    std::fs::read_to_string(support::fixture(RECORDED, "meta.toml")).expect("the recorded meta")
+}
+
+/// One refresh of the real capture, with the fixture account's placeholder key.
+fn run_recorded() -> Run {
+    let scenario = Scenario::load("zai-ok");
+    let account = account(&scenario);
+    let replay = Replay::new(vec![Ok(HttpResponse::new(200, recorded_body()))]);
+    let snapshot = merged(&account, &replay, now());
+
+    Run { snapshot, replay }
+}
+
 // ZAI-01
 #[test]
-fn a_full_response_becomes_provider_named_windows() {
+fn a_full_response_becomes_a_five_hour_and_a_weekly_window() {
     let run = run("zai-ok");
     let snapshot = &run.snapshot;
 
@@ -133,39 +155,64 @@ fn a_full_response_becomes_provider_named_windows() {
     assert_eq!(snapshot.plan.as_deref(), Some("pro"));
     assert_eq!(snapshot.observed_at, Some(now()));
 
-    assert_eq!(snapshot.windows.len(), 3);
-
-    let shortest = &snapshot.windows[0];
-    assert_eq!(shortest.id, "five-hour", "the provider's key is the id");
     assert_eq!(
-        shortest.name, "5h",
-        "the provider's name is the display name"
+        snapshot.windows.len(),
+        2,
+        "the measured account reports two windows"
     );
-    assert_eq!(shortest.duration_secs, Some(18_000));
-    assert_eq!(shortest.resets_at, Some(at("2026-11-14T05:00:00Z")));
-    assert_eq!(shortest.kind, WindowKind::Recurring);
-    assert_eq!(shortest.starts_at, None);
-    assert_eq!(shortest.expires_at, None);
-    assert_eq!(shortest.used_percent, Some(12.0));
-    assert_eq!(shortest.remaining_percent, Some(88.0));
+
+    let five_hour = &snapshot.windows[0];
+    assert_eq!(five_hour.id, "5h", "unit 3 is the 5-hour window");
+    assert_eq!(
+        five_hour.name, "5h",
+        "the duration names the window; `CREDIT_LIMIT` is a category"
+    );
+    assert_eq!(five_hour.duration_secs, Some(18_000));
+    assert_eq!(
+        five_hour.resets_at, None,
+        "the 5-hour window carried no reset field"
+    );
+    assert_eq!(five_hour.kind, WindowKind::Recurring);
+    assert_eq!(five_hour.starts_at, None);
+    assert_eq!(five_hour.expires_at, None);
+    assert_eq!(five_hour.used_percent, Some(12.0));
+    assert_eq!(five_hour.remaining_percent, Some(88.0));
+    assert_eq!(
+        five_hour.used,
+        Some(Amount {
+            value: 200.0,
+            unit: Unit::Unknown,
+        }),
+        "currentValue is the used count"
+    );
+    assert_eq!(
+        five_hour.limit,
+        Some(Amount {
+            value: 1000.0,
+            unit: Unit::Unknown,
+        }),
+        "usage is the window's limit"
+    );
+    assert_eq!(
+        five_hour.remaining,
+        Some(Amount {
+            value: 800.0,
+            unit: Unit::Unknown,
+        })
+    );
 
     let weekly = &snapshot.windows[1];
-    assert_eq!(weekly.id, "weekly");
-    assert_eq!(weekly.name, "Weekly");
+    assert_eq!(weekly.id, "7d", "unit 6 is the weekly window");
+    assert_eq!(weekly.name, "7d");
     assert_eq!(weekly.duration_secs, Some(604_800));
     assert_eq!(weekly.resets_at, Some(at("2026-11-17T00:00:00Z")));
     assert_eq!(weekly.used_percent, Some(46.5));
-
-    let monthly = &snapshot.windows[2];
-    assert_eq!(monthly.id, "monthly");
-    assert_eq!(monthly.name, "Monthly");
-    assert_eq!(monthly.duration_secs, Some(2_592_000));
-    assert_eq!(monthly.resets_at, Some(at("2026-12-01T00:00:00Z")));
-    assert_eq!(monthly.used_percent, Some(71.0));
     assert_eq!(
-        monthly.remaining_percent,
-        Some(29.0),
-        "remaining is the other side of the same percentage"
+        weekly.remaining,
+        Some(Amount {
+            value: 5350.0,
+            unit: Unit::Unknown,
+        })
     );
 
     assert!(
@@ -328,13 +375,12 @@ fn the_shortest_window_is_the_primary_one() {
     let run = run("zai-ok");
     assert!(run.snapshot.windows[0].primary, "the 5-hour window leads");
     assert!(!run.snapshot.windows[1].primary);
-    assert!(!run.snapshot.windows[2].primary);
 
     // Order in the body does not decide it: the shortest duration does.
     let reordered = run_body(
         r#"{"data":{"limits":[
-            {"key":"monthly","windowSeconds":2592000},
-            {"key":"five-hour","windowSeconds":18000}
+            {"type":"CREDIT_LIMIT","unit":6,"percentage":1},
+            {"type":"CREDIT_LIMIT","unit":3,"percentage":2}
         ]}}"#,
     );
     assert!(!reordered.snapshot.windows[0].primary);
@@ -384,7 +430,7 @@ fn a_missing_limit_is_never_invented() {
     let run = run("zai-missing-fields");
     let window = &run.snapshot.windows[1];
 
-    assert_eq!(window.id, "weekly");
+    assert_eq!(window.id, "7d");
     assert_eq!(
         window.used,
         Some(Amount {
@@ -404,8 +450,15 @@ fn a_window_id_falls_back_to_duration_then_to_the_providers_type() {
     let run = run("zai-missing-fields");
     let windows = &run.snapshot.windows;
 
-    assert_eq!(windows[0].id, "five-hour", "a key is used as sent");
-    assert_eq!(windows[2].id, "time-limit", "the type label, slugged");
+    assert_eq!(windows[0].id, "5h", "unit 3, not a provider key");
+    assert_eq!(
+        windows[0].name, "5h",
+        "the duration names it, and `CREDIT_LIMIT` does not"
+    );
+    assert_eq!(
+        windows[2].id, "time-limit",
+        "no unit, so the type label is slugged"
+    );
     assert_eq!(windows[2].name, "TIME_LIMIT", "the provider's own label");
     assert_eq!(windows[3].id, "1d", "the duration, in the model's notation");
     assert_eq!(windows[3].name, "1d", "no name means the id is the name");
@@ -546,7 +599,7 @@ fn fields_outside_the_contract_do_not_become_data() {
     let run = run("zai-ok");
     let value = serde_json::to_value(&run.snapshot).expect("snapshot json");
 
-    assert_eq!(run.snapshot.windows.len(), 3);
+    assert_eq!(run.snapshot.windows.len(), 2);
     assert!(value.get("trace_id").is_none());
     assert!(value.get("spend_control").is_none());
     assert!(value.get("rate_limit_reached_type").is_none());
@@ -562,6 +615,7 @@ fn numbers_sent_as_strings_are_read_as_numbers() {
     assert_eq!(snapshot.plan.as_deref(), Some("max"));
 
     let shortest = &snapshot.windows[0];
+    assert_eq!(shortest.id, "5h", "a string unit is still the enum");
     assert_eq!(shortest.duration_secs, Some(18_000));
     assert_eq!(shortest.used_percent, Some(42.5));
     assert_eq!(shortest.remaining_percent, Some(57.5));
@@ -576,10 +630,133 @@ fn an_unreadable_number_is_unknown_not_a_failed_body() {
 
     assert_eq!(run.snapshot.status, Status::Ok);
     assert_eq!(run.snapshot.windows.len(), 2, "the window itself survives");
-    assert_eq!(window.id, "weekly");
+    assert_eq!(window.id, "7d");
     assert_eq!(window.duration_secs, Some(604_800));
     assert_eq!(window.used_percent, None, "\"n/a\" is not a percentage");
     assert_eq!(window.resets_at, None, "\"\" is not an instant");
+}
+
+// ZAI-23
+#[test]
+fn the_recorded_capture_is_the_five_hour_and_weekly_windows() {
+    let run = run_recorded();
+    let snapshot = &run.snapshot;
+
+    assert_eq!(snapshot.status, Status::Ok);
+    assert_eq!(snapshot.plan.as_deref(), Some("lite"));
+    assert_eq!(run.requests().len(), 1);
+
+    let ids: Vec<&str> = snapshot
+        .windows
+        .iter()
+        .map(|window| window.id.as_str())
+        .collect();
+    assert_eq!(ids, ["5h", "7d"], "unit 3 and 6, not CREDIT_LIMIT");
+
+    let five_hour = &snapshot.windows[0];
+    assert_eq!(five_hour.name, "5h");
+    assert_eq!(five_hour.duration_secs, Some(18_000));
+    assert_eq!(five_hour.resets_at, None);
+    assert_eq!(five_hour.used_percent, Some(0.0));
+    assert_eq!(five_hour.remaining_percent, Some(100.0));
+    assert_eq!(
+        five_hour.used,
+        Some(Amount {
+            value: 0.0,
+            unit: Unit::Unknown,
+        })
+    );
+    assert_eq!(
+        five_hour.limit,
+        Some(Amount {
+            value: 2000.0,
+            unit: Unit::Unknown,
+        })
+    );
+    assert_eq!(
+        five_hour.remaining,
+        Some(Amount {
+            value: 2000.0,
+            unit: Unit::Unknown,
+        })
+    );
+    assert!(
+        five_hour.primary,
+        "the capture marks no window; shortest wins"
+    );
+
+    let weekly = &snapshot.windows[1];
+    assert_eq!(weekly.name, "7d");
+    assert_eq!(weekly.duration_secs, Some(604_800));
+    assert_eq!(weekly.resets_at, Some(at("2026-11-18T11:42:49.983Z")));
+    assert_eq!(
+        weekly.used_percent,
+        Some(18.0),
+        "18 used, and 8181 of 10000 left"
+    );
+    assert_eq!(weekly.remaining_percent, Some(82.0));
+    assert_eq!(
+        weekly.used,
+        Some(Amount {
+            value: 1818.0,
+            unit: Unit::Unknown,
+        })
+    );
+    assert_eq!(
+        weekly.limit,
+        Some(Amount {
+            value: 10000.0,
+            unit: Unit::Unknown,
+        })
+    );
+    assert_eq!(
+        weekly.remaining,
+        Some(Amount {
+            value: 8181.0,
+            unit: Unit::Unknown,
+        })
+    );
+
+    assert!(
+        snapshot
+            .windows
+            .iter()
+            .all(|window| window.name != "CREDIT_LIMIT"),
+        "type is a category, not a display name"
+    );
+    assert!(
+        snapshot.balances.is_empty(),
+        "the endpoint reports usage, not money"
+    );
+    assert!(snapshot.reset_cards.is_none());
+    assert!(snapshot.source_time.is_none());
+}
+
+// ZAI-24
+#[test]
+fn the_recorded_fixture_says_it_is_a_real_capture_and_names_the_bare_key_header() {
+    let meta = recorded_meta();
+
+    assert!(meta.contains("synthetic = false"), "{meta}");
+    assert!(meta.contains("recorded = true"), "{meta}");
+    assert!(meta.contains("recorded_on = \"2026-11-14\""), "{meta}");
+    assert!(meta.contains("http_status = 200"), "{meta}");
+    assert!(meta.contains("redaction = "), "the redaction is recorded");
+    let header = meta
+        .lines()
+        .find(|line| line.starts_with("request_header"))
+        .expect("the header scheme is recorded");
+    assert!(
+        header.contains("bare key") && !header.contains("Bearer"),
+        "no Bearer prefix: {header}"
+    );
+
+    let body = String::from_utf8(recorded_body()).expect("the capture is UTF-8");
+    assert!(!body.contains('@'), "an email survived: {body}");
+    assert!(
+        !body.contains("Bearer") && !body.contains("Authorization"),
+        "the body carries no credential: {body}"
+    );
 }
 
 // The adapter's own defaults, observed through the registry-facing helper.
