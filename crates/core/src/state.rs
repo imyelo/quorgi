@@ -121,6 +121,22 @@ impl CoordinationState {
     }
 }
 
+/// What `state.json` holds, including the two ways it can hold nothing usable.
+///
+/// [`StateStore::load`] deliberately cannot tell these apart: scheduling only cares
+/// that the file is unusable. A diagnosis does care which it is, so the same read is
+/// exposed with the distinction kept.
+#[derive(Debug)]
+pub enum StoredState {
+    /// No file yet: nothing has been attempted.
+    Absent,
+    /// The file is there but cannot be read, with the operating system's reason.
+    Unreadable(String),
+    /// The file is readable but is not a state document.
+    Corrupt,
+    Loaded(CoordinationState),
+}
+
 /// `state.json`, read leniently and written atomically.
 #[derive(Debug, Clone)]
 pub struct StateStore {
@@ -136,12 +152,28 @@ impl StateStore {
         &self.path
     }
 
+    /// The file as it is, keeping the difference between missing and damaged.
+    pub fn inspect(&self) -> StoredState {
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return StoredState::Absent,
+            Err(error) => return StoredState::Unreadable(error.kind().to_string()),
+        };
+
+        match serde_json::from_str(&text) {
+            Ok(state) => StoredState::Loaded(state),
+            Err(_) => StoredState::Corrupt,
+        }
+    }
+
     /// The recorded state, or an empty one when the file is missing or unusable.
     pub fn load(&self) -> CoordinationState {
-        fs::read_to_string(&self.path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        match self.inspect() {
+            StoredState::Loaded(state) => state,
+            StoredState::Absent | StoredState::Unreadable(_) | StoredState::Corrupt => {
+                CoordinationState::default()
+            }
+        }
     }
 
     pub fn save(&self, state: &CoordinationState) -> io::Result<()> {
@@ -226,5 +258,22 @@ mod tests {
             entry.next_attempt_at(),
             Some("2026-11-13T00:01:00Z".parse().expect("next attempt"))
         );
+    }
+
+    #[test]
+    fn inspection_keeps_missing_and_damaged_apart() {
+        use super::StoredState;
+
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let store = StateStore::new(home.path().join("state.json"));
+        assert!(matches!(store.inspect(), StoredState::Absent));
+
+        std::fs::write(store.path(), "{\"codex-work\":").expect("write corrupt state");
+        assert!(matches!(store.inspect(), StoredState::Corrupt));
+
+        store
+            .save(&CoordinationState::default())
+            .expect("write empty state");
+        assert!(matches!(store.inspect(), StoredState::Loaded(_)));
     }
 }

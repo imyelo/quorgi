@@ -10,6 +10,11 @@
 //! lock, the minimum interval and the failure backoff. One command invocation is a
 //! sequence of independent per-account decisions: one account's lock or backoff never
 //! delays another's output.
+//!
+//! `doctor` is the exception: it diagnoses the same files without opening a socket,
+//! and `setup` installs the tab bar into Herdr's config.
+
+mod doctor;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -34,7 +39,7 @@ use quorgi_core::trigger;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch};
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi tabbar\n       quorgi setup [--apply] [--config <path>]";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi tabbar\n       quorgi setup [--apply] [--config <path>]\n       quorgi doctor [--json]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -47,6 +52,7 @@ fn main() -> ExitCode {
         "refresh" => refresh(arguments),
         "tabbar" => tabbar(arguments),
         "setup" => setup(arguments),
+        "doctor" => doctor::run(arguments),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             ExitCode::SUCCESS

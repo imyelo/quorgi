@@ -93,8 +93,9 @@ use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
 use crate::common::{
-    MAX_ERROR_CHARS, base_url_or, classify_status, failure_with_snippet, lenient_number,
-    lenient_text, number_text, parse_timestamp, truncate, unavailable, unknown_unit,
+    MAX_ERROR_CHARS, base_url_or, classify_status, endpoint_url, failure_with_snippet,
+    lenient_number, lenient_text, number_text, parse_timestamp, truncate, unavailable,
+    unknown_unit,
 };
 use crate::http::{HttpError, HttpRequest, USER_AGENT};
 
@@ -109,6 +110,12 @@ pub const QUOTAS_PATH: &str = "/v1/magpie/quotas";
 
 /// The account option naming the one upstream this account represents.
 const UPSTREAM_OPTION: &str = "upstream";
+
+/// The `options` keys this adapter reads.
+pub const OPTIONS: &[&str] = &["base_url", UPSTREAM_OPTION];
+
+/// The endpoint path this adapter asks at.
+pub const ENDPOINT_PATHS: &[&str] = &[QUOTAS_PATH];
 
 /// One refresh per two minutes at most.
 ///
@@ -135,7 +142,7 @@ const BALANCE_SEPARATOR: char = '·';
 /// One call is one refresh and one request, whatever the selection turns out to be. The
 /// adapter knows nothing about a previous snapshot; the caller merges.
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
-    let url = quotas_url(&base_url_or(account, DEFAULT_BASE_URL));
+    let url = endpoint_url(&base_url_or(account, DEFAULT_BASE_URL), QUOTAS_PATH);
     let redactor = Redactor::new();
 
     let response = match ctx.http.execute(&quotas_get(&url)) {
@@ -173,17 +180,6 @@ fn quotas_get(url: &str) -> HttpRequest {
     HttpRequest::get(url)
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT)
-}
-
-/// The quota endpoint for one base URL. A base that already names the endpoint is used
-/// as it is, so a pasted full URL does not grow a second path.
-fn quotas_url(base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if base.ends_with(QUOTAS_PATH) {
-        base.to_string()
-    } else {
-        format!("{base}{QUOTAS_PATH}")
-    }
 }
 
 // --- Envelope -----------------------------------------------------------------
@@ -544,12 +540,13 @@ fn describe_http_error(error: &HttpError, url: &str, redactor: &Redactor) -> Fai
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_BASE_URL, quotas_url};
+    use super::{DEFAULT_BASE_URL, QUOTAS_PATH};
+    use crate::common::endpoint_url;
 
     #[test]
     fn the_loopback_endpoint_is_the_default() {
         assert_eq!(
-            quotas_url(DEFAULT_BASE_URL),
+            endpoint_url(DEFAULT_BASE_URL, QUOTAS_PATH),
             "http://127.0.0.1:3425/v1/magpie/quotas"
         );
     }
@@ -557,15 +554,15 @@ mod tests {
     #[test]
     fn an_overridden_base_gains_the_path_once() {
         assert_eq!(
-            quotas_url("http://10.0.0.5:3425/"),
+            endpoint_url("http://10.0.0.5:3425/", QUOTAS_PATH),
             "http://10.0.0.5:3425/v1/magpie/quotas"
         );
         assert_eq!(
-            quotas_url("http://10.0.0.5:3425/v1/magpie/quotas/"),
+            endpoint_url("http://10.0.0.5:3425/v1/magpie/quotas/", QUOTAS_PATH),
             "http://10.0.0.5:3425/v1/magpie/quotas"
         );
         assert_eq!(
-            quotas_url("https://gateway.example.com/magpie"),
+            endpoint_url("https://gateway.example.com/magpie", QUOTAS_PATH),
             "https://gateway.example.com/magpie/v1/magpie/quotas"
         );
     }

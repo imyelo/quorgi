@@ -90,16 +90,15 @@
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use toml_edit::Value as TomlValue;
 
 use quorgi_core::domain::{Account, Balance, Failure, Observation, Status, Unit};
 use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
 use crate::common::{
-    MAX_ERROR_CHARS, base_url_override, describe_http_error, failure_with_snippet, known_status,
-    lenient_bool, lenient_number, lenient_text, number_value, refusal_message, status_location,
-    truncate, unavailable,
+    MAX_ERROR_CHARS, base_url_override, describe_http_error, endpoint_url, failure_with_snippet,
+    known_status, lenient_bool, lenient_number, lenient_text, number_value, refusal_message,
+    status_location, truncate, unavailable,
 };
 use crate::http::{HttpClient, HttpRequest, USER_AGENT};
 
@@ -126,6 +125,16 @@ const SELF_PATH: &str = "/api/user/self";
 const TOKEN_PATH: &str = "/api/usage/token/";
 /// The public site status: the divisor and the currency come from here.
 const STATUS_PATH: &str = "/api/status";
+
+/// The `options` keys this adapter reads. `user_id` selects account mode.
+pub const OPTIONS: &[&str] = &["base_url", "user_id"];
+
+/// The endpoint paths this adapter asks at.
+///
+/// A base URL that already ends with one of these is joined to the same address, not
+/// extended again. A base ending in a plain `/api` is not listed: that segment is a
+/// prefix, not an endpoint.
+pub const ENDPOINT_PATHS: &[&str] = &[SELF_PATH, TOKEN_PATH, STATUS_PATH];
 /// The header NewAPI expects the numeric user id in, in account mode.
 const USER_ID_HEADER: &str = "New-Api-User";
 /// What an account-mode refusal adds: the endpoint reads both of these.
@@ -361,7 +370,7 @@ fn base_url(account: &Account) -> Result<String, Failure> {
             "the newapi provider needs a base_url naming its site, and this account declares none",
         ));
     };
-    Ok(base.trim_end_matches('/').to_string())
+    Ok(api_root(base))
 }
 
 /// The key core resolved, or the failure that says the account declared none.
@@ -389,7 +398,7 @@ fn api_key<'a>(ctx: &'a FetchContext<'_>) -> Result<&'a str, Failure> {
 /// fallback is read rather than only the option — a site an `auth.json` already names
 /// must not be asked at the wrong endpoint because the config repeats nothing.
 fn user_id(account: &Account, ctx: &FetchContext<'_>) -> Option<String> {
-    option_text(account, "user_id").or_else(|| {
+    account.option_text("user_id").or_else(|| {
         ctx.credential
             .account_id
             .as_deref()
@@ -417,25 +426,13 @@ fn with_hint(mut failure: Failure, mode: Mode) -> Failure {
     failure
 }
 
-/// One string option, accepting a TOML integer as its decimal form so `user_id = 1`
-/// and `user_id = "1"` mean the same thing.
-fn option_text(account: &Account, name: &str) -> Option<String> {
-    let text = match account.options.get(name)?.as_value()? {
-        TomlValue::String(value) => value.value().trim().to_string(),
-        TomlValue::Integer(value) => value.value().to_string(),
-        _ => return None,
-    };
-    (!text.is_empty()).then_some(text)
-}
-
-/// One endpoint of one site. A base that already ends in `/api` names the prefix and
-/// is not extended by a second one; a trailing slash is not doubled.
-fn endpoint_url(base: &str, path: &str) -> String {
+/// The site root an account's base URL names.
+///
+/// A base that already ends in the `/api` prefix every endpoint path carries is the
+/// same site, so the segment is dropped before the shared join and not repeated.
+fn api_root(base: &str) -> String {
     let base = base.trim_end_matches('/');
-    match base.strip_suffix("/api") {
-        Some(root) => format!("{root}{path}"),
-        None => format!("{base}{path}"),
-    }
+    base.strip_suffix("/api").unwrap_or(base).to_string()
 }
 
 /// The authenticated GET: the key as a bearer token, and — in account mode — the
@@ -656,7 +653,14 @@ fn classify_text(text: &str) -> Option<Status> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ID, endpoint_url};
+    use super::{ID, api_root};
+    use crate::common::endpoint_url;
+
+    /// The URL one endpoint of one site is asked at, through the same two steps the
+    /// adapter takes: drop a redundant `/api` prefix, then join.
+    fn url(base: &str, path: &str) -> String {
+        endpoint_url(&api_root(base), path)
+    }
 
     #[test]
     fn the_adapter_defaults_apply_when_nothing_is_configured() {
@@ -673,11 +677,11 @@ mod tests {
     #[test]
     fn a_trailing_slash_is_not_doubled() {
         assert_eq!(
-            endpoint_url("https://site.example.com", "/api/user/self"),
+            url("https://site.example.com", "/api/user/self"),
             "https://site.example.com/api/user/self"
         );
         assert_eq!(
-            endpoint_url("https://site.example.com/", "/api/user/self"),
+            url("https://site.example.com/", "/api/user/self"),
             "https://site.example.com/api/user/self"
         );
     }
@@ -685,19 +689,34 @@ mod tests {
     #[test]
     fn a_base_that_already_ends_in_api_is_not_extended_twice() {
         assert_eq!(
-            endpoint_url("https://site.example.com/api", "/api/status"),
+            url("https://site.example.com/api", "/api/status"),
             "https://site.example.com/api/status"
         );
         assert_eq!(
-            endpoint_url("https://site.example.com/gateway/api/", "/api/status"),
+            url("https://site.example.com/gateway/api/", "/api/status"),
             "https://site.example.com/gateway/api/status"
+        );
+    }
+
+    #[test]
+    fn a_base_that_names_the_whole_endpoint_is_not_doubled() {
+        assert_eq!(
+            url("https://site.example.com/api/user/self", "/api/user/self"),
+            "https://site.example.com/api/user/self"
+        );
+        assert_eq!(
+            url(
+                "https://site.example.com/api/usage/token/",
+                "/api/usage/token/"
+            ),
+            "https://site.example.com/api/usage/token"
         );
     }
 
     #[test]
     fn a_site_deployed_under_a_subpath_keeps_it() {
         assert_eq!(
-            endpoint_url("https://example.com/newapi", "/api/user/self"),
+            url("https://example.com/newapi", "/api/user/self"),
             "https://example.com/newapi/api/user/self"
         );
     }

@@ -43,15 +43,17 @@ struct Registration {
     id: &'static str,
     default_min_interval_secs: u64,
     default_ttl_secs: u64,
+    options: &'static [&'static str],
+    endpoint_paths: &'static [&'static str],
     fetch: fn(&Account, &FetchContext<'_>) -> Result<Observation, Failure>,
 }
 
 /// Declares the registry from the modules that implement it.
 ///
 /// The module list is the only place a provider is named twice: once by its module
-/// and once here. Everything else — the id list, the table, the limits and the fetch
-/// entry — is read from the module's own constants, so the id a config accepts and
-/// the function that runs for it cannot drift apart.
+/// and once here. Everything else — the id list, the table, the limits, the
+/// vocabularies and the fetch entry — is read from the module's own constants, so the
+/// id a config accepts and the function that runs for it cannot drift apart.
 macro_rules! registry {
     ($($module:ident),* $(,)?) => {
         /// Provider ids this build can validate and query, in registry order.
@@ -63,6 +65,8 @@ macro_rules! registry {
                 id: $module::ID,
                 default_min_interval_secs: $module::DEFAULT_MIN_INTERVAL_SECS,
                 default_ttl_secs: $module::DEFAULT_TTL_SECS,
+                options: $module::OPTIONS,
+                endpoint_paths: $module::ENDPOINT_PATHS,
                 fetch: $module::fetch,
             }),*
         ];
@@ -88,6 +92,24 @@ pub fn limits(id: &str, overrides: Option<&ProviderConfig>) -> Option<RefreshPol
         entry.default_ttl_secs,
         overrides,
     ))
+}
+
+/// The `options` keys one provider reads.
+///
+/// The vocabulary belongs to the adapter that consumes it, which is why a diagnosis
+/// asks here rather than keeping a second list that would rot. An unregistered id has
+/// no vocabulary: every option it carries is unknown.
+pub fn known_options(id: &str) -> &'static [&'static str] {
+    registration(id).map_or(&[], |entry| entry.options)
+}
+
+/// The endpoint paths one provider asks at.
+///
+/// Used to recognise a `base_url` that already carries one: the shared
+/// [`common::endpoint_url`] join keeps such a path once, so it is redundant rather than
+/// broken. A path that is not one of these is the one that may land on a 404.
+pub fn endpoint_paths(id: &str) -> &'static [&'static str] {
+    registration(id).map_or(&[], |entry| entry.endpoint_paths)
 }
 
 /// Adapter defaults, minus any `[providers.<id>]` override of either value.
@@ -174,5 +196,29 @@ mod tests {
     #[test]
     fn an_unregistered_id_has_no_limits() {
         assert!(limits("nonexistent", None).is_none());
+    }
+
+    #[test]
+    fn every_registered_provider_declares_what_a_diagnosis_asks() {
+        for id in PROVIDER_IDS {
+            let options = super::known_options(id);
+            assert!(!options.is_empty(), "{id} reads no options?");
+            assert!(
+                options.contains(&"base_url"),
+                "{id} must say whether it reads base_url"
+            );
+
+            let paths = super::endpoint_paths(id);
+            assert!(!paths.is_empty(), "{id} appends no endpoint path");
+            for path in paths {
+                assert!(
+                    path.starts_with('/'),
+                    "{id} path \"{path}\" is not absolute"
+                );
+            }
+        }
+
+        assert!(super::known_options("nonexistent").is_empty());
+        assert!(super::endpoint_paths("nonexistent").is_empty());
     }
 }

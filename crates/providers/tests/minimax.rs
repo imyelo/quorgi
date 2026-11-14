@@ -707,10 +707,9 @@ fn a_configured_host_is_the_only_one_asked() {
 }
 
 #[test]
-fn a_configured_base_url_is_an_origin_not_the_endpoint() {
-    // `base_url` is `https://api.minimaxi.com`, not the full path. A path-shaped value
-    // doubled the path and the provider answered 404 in the field, so this test pins
-    // the origin reading for both spellings a person writes.
+fn a_bare_origin_reaches_the_endpoint_once() {
+    // `base_url` is `https://api.minimaxi.com`, not the full path, and both spellings a
+    // person writes reach the same address.
     for base in ["https://api.minimaxi.com", "https://api.minimaxi.com/"] {
         let body = Scenario::load("minimax-ok").attempts[0].1.clone();
         let replay = Replay::new(vec![Ok(HttpResponse::new(200, body))]);
@@ -724,6 +723,26 @@ fn a_configured_base_url_is_an_origin_not_the_endpoint() {
             1,
             "the path is appended once, from an origin"
         );
+    }
+}
+
+#[test]
+fn a_path_shaped_base_url_reaches_the_endpoint_once() {
+    // The field produced a 404: the base already carried the endpoint path and the
+    // adapter appended it again. The shared join keeps the path once, so the same
+    // configuration now reaches the address the provider serves.
+    let body = Scenario::load("minimax-ok").attempts[0].1.clone();
+    for base in [
+        "https://api.minimaxi.com/v1/token_plan/remains",
+        "https://api.minimaxi.com/v1/token_plan/remains/",
+    ] {
+        let replay = Replay::new(vec![Ok(HttpResponse::new(200, body.clone()))]);
+
+        refresh(&account_on(base), &replay).expect("healthy body");
+
+        let url = &replay.requests()[0].url;
+        assert_eq!(url, "https://api.minimaxi.com/v1/token_plan/remains");
+        assert_eq!(url.matches("/v1/token_plan/remains").count(), 1);
     }
 }
 

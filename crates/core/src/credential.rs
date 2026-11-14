@@ -7,6 +7,11 @@
 //! credential file, one environment variable or the project's own secret store. An
 //! adapter is handed the token it should send; it never touches the source.
 //!
+//! Reading and judging are separate: [`read`] returns what a source holds, and
+//! [`resolve`] adds the expiry rule. A refresh only needs the second; a diagnosis
+//! needs both, because "this token expired at 14:02" requires the token that
+//! resolution refuses to hand out.
+//!
 //! Every diagnostic may name the path a credential was expected at, because that is
 //! what makes a failure fixable (C24). No diagnostic quotes a value or any other part
 //! of a file's content.
@@ -31,6 +36,32 @@ pub struct ResolvedCredential {
     pub account_id: Option<String>,
 }
 
+/// What one credential source holds, before expiry is judged.
+///
+/// [`resolve`] turns this into a credential a refresh may use or into the failure that
+/// explains why it may not. `doctor` reads the same source without the expiry gate:
+/// describing *when* a token expired needs the token that an expired resolution
+/// deliberately refuses to return.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StoredCredential {
+    pub access_token: Option<String>,
+    pub account_id: Option<String>,
+}
+
+/// Reads one account's credential source without judging expiry.
+///
+/// Every error here is `misconfigured`: the source is absent, unreadable, unparseable
+/// or holds no token. That is the same set of problems [`resolve`] reports, and the
+/// same wording, so a diagnostic can name the source once and both callers agree.
+pub fn read(credential: &CredentialRef, secrets_file: &Path) -> Result<StoredCredential, Failure> {
+    match credential.kind {
+        CredentialKind::File => read_file(credential),
+        CredentialKind::Env => read_env(credential),
+        CredentialKind::Secret => read_secret(credential, secrets_file),
+        CredentialKind::None => Ok(StoredCredential::default()),
+    }
+}
+
 /// Resolves one account's credential at `now`.
 ///
 /// `secrets_file` is the path the CLI already computed; it is only opened for
@@ -40,18 +71,39 @@ pub fn resolve(
     secrets_file: &Path,
     now: Timestamp,
 ) -> Result<ResolvedCredential, Failure> {
+    let stored = read(credential, secrets_file)?;
+
+    if let Some(token) = stored.access_token.as_deref()
+        && jwt_expired(token, now)
+    {
+        return Err(Failure::unauthenticated(expired_message(
+            credential,
+            secrets_file,
+        )));
+    }
+
+    Ok(ResolvedCredential {
+        access_token: stored.access_token,
+        account_id: stored.account_id,
+    })
+}
+
+/// The one sentence an expired token earns, naming the source that holds it.
+fn expired_message(credential: &CredentialRef, secrets_file: &Path) -> String {
     match credential.kind {
-        CredentialKind::File => resolve_file(credential, now),
-        CredentialKind::Env => resolve_env(credential, now),
-        CredentialKind::Secret => resolve_secret(credential, secrets_file, now),
-        CredentialKind::None => Ok(ResolvedCredential {
-            access_token: None,
-            account_id: None,
-        }),
+        CredentialKind::File => match credential.name.as_deref() {
+            Some(path) => format!("access token in {path} is expired"),
+            None => "access token is expired".to_string(),
+        },
+        CredentialKind::Env => "access token from the environment is expired".to_string(),
+        CredentialKind::Secret => {
+            format!("access token in {} is expired", secrets_file.display())
+        }
+        CredentialKind::None => "access token is expired".to_string(),
     }
 }
 
-fn resolve_file(credential: &CredentialRef, now: Timestamp) -> Result<ResolvedCredential, Failure> {
+fn read_file(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
     let Some(path) = credential.name.as_deref() else {
         return Err(Failure::misconfigured("credential file is not configured"));
     };
@@ -74,19 +126,13 @@ fn resolve_file(credential: &CredentialRef, now: Timestamp) -> Result<ResolvedCr
             Failure::misconfigured(format!("credential file {path} has no access token"))
         })?;
 
-    if jwt_expired(&access_token, now) {
-        return Err(Failure::unauthenticated(format!(
-            "access token in {path} is expired"
-        )));
-    }
-
-    Ok(ResolvedCredential {
+    Ok(StoredCredential {
         access_token: Some(access_token),
         account_id: tokens.account_id.filter(|id| !id.trim().is_empty()),
     })
 }
 
-fn resolve_env(credential: &CredentialRef, now: Timestamp) -> Result<ResolvedCredential, Failure> {
+fn read_env(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
     let Some(name) = credential.name.as_deref() else {
         return Err(Failure::misconfigured(
             "credential environment variable is not configured",
@@ -101,13 +147,7 @@ fn resolve_env(credential: &CredentialRef, now: Timestamp) -> Result<ResolvedCre
         // this account reads.
         .ok_or_else(|| Failure::misconfigured("credential environment variable is not set"))?;
 
-    if jwt_expired(&access_token, now) {
-        return Err(Failure::unauthenticated(
-            "access token from the environment is expired",
-        ));
-    }
-
-    Ok(ResolvedCredential {
+    Ok(StoredCredential {
         access_token: Some(access_token),
         account_id: None,
     })
@@ -118,27 +158,18 @@ fn resolve_env(credential: &CredentialRef, now: Timestamp) -> Result<ResolvedCre
 /// The file is never created and never written. A missing file, a missing key or an
 /// empty value all mean the same thing to a user: this account cannot be used, and
 /// the path says where to fix it.
-fn resolve_secret(
+fn read_secret(
     credential: &CredentialRef,
     secrets_file: &Path,
-    now: Timestamp,
-) -> Result<ResolvedCredential, Failure> {
+) -> Result<StoredCredential, Failure> {
     let Some(name) = credential.name.as_deref() else {
         return Err(Failure::misconfigured(
             "credential secret name is not configured",
         ));
     };
 
-    let access_token = secret_value(secrets_file, name)?;
-    if jwt_expired(&access_token, now) {
-        return Err(Failure::unauthenticated(format!(
-            "access token in {} is expired",
-            secrets_file.display()
-        )));
-    }
-
-    Ok(ResolvedCredential {
-        access_token: Some(access_token),
+    Ok(StoredCredential {
+        access_token: Some(secret_value(secrets_file, name)?),
         account_id: None,
     })
 }
@@ -188,6 +219,15 @@ pub fn jwt_expired(token: &str, now: Timestamp) -> bool {
     jwt_expiry(token).is_some_and(|expiry| expiry <= now.as_second())
 }
 
+/// When a JWT-shaped token expires; `None` when the token is not a JWT.
+///
+/// This reads the token's own claim and nothing else: no signature is checked, no
+/// clock is compared. A diagnostic uses it to say *when* a refusal happens, while
+/// [`jwt_expired`] decides *whether* it does.
+pub fn expiry(token: &str) -> Option<Timestamp> {
+    Timestamp::from_second(jwt_expiry(token)?).ok()
+}
+
 fn jwt_expiry(token: &str) -> Option<i64> {
     let mut parts = token.split('.');
     let (header, payload, signature) = (parts.next()?, parts.next()?, parts.next()?);
@@ -229,7 +269,8 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64url_decode, jwt_expired};
+    use super::{base64url_decode, expiry, jwt_expired, read};
+    use crate::domain::{CredentialKind, CredentialRef};
     use jiff::Timestamp;
 
     fn now() -> Timestamp {
@@ -242,6 +283,37 @@ mod tests {
 
         assert!(jwt_expired(&token, now()));
         assert!(!jwt_expired("redacted-access-token", now()));
+        assert_eq!(
+            expiry(&token),
+            Some(Timestamp::from_second(1_700_000_000).expect("timestamp"))
+        );
+        assert_eq!(expiry("redacted-access-token"), None);
+    }
+
+    /// The split between reading and resolving is what lets a diagnosis name the
+    /// moment an expired token stopped working: the token is still readable, it is
+    /// only unusable.
+    #[test]
+    fn an_expired_token_can_still_be_read_for_its_expiry() {
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let secrets = home.path().join("secrets.toml");
+        let token = synthetic_jwt(1_700_000_000);
+        std::fs::write(&secrets, format!("token = \"{token}\"\n")).expect("write secrets");
+        let credential = CredentialRef {
+            kind: CredentialKind::Secret,
+            name: Some("token".to_string()),
+        };
+
+        let stored = read(&credential, &secrets).expect("the source reads");
+        assert_eq!(stored.access_token.as_deref(), Some(token.as_str()));
+
+        let resolved = super::resolve(&credential, &secrets, now()).expect_err("expired");
+        assert_eq!(resolved.status, crate::domain::Status::Unauthenticated);
+        assert!(
+            resolved.message.contains("is expired"),
+            "{}",
+            resolved.message
+        );
     }
 
     fn synthetic_jwt(exp: i64) -> String {

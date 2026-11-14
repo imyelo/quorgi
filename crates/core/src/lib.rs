@@ -10,6 +10,7 @@ pub mod clock;
 pub mod config;
 pub mod coordinator;
 pub mod credential;
+pub mod doctor;
 pub mod domain;
 pub mod envelope;
 pub mod freshness;

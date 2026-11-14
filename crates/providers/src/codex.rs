@@ -46,9 +46,9 @@ use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
 use crate::common::{
-    MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, failure_with_snippet,
-    lenient_count, lenient_integer, lenient_number, lenient_seconds, parse_timestamp,
-    refusal_message, status_location, timestamp_from_seconds, unknown_unit,
+    MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, endpoint_url,
+    failure_with_snippet, lenient_count, lenient_integer, lenient_number, lenient_seconds,
+    parse_timestamp, refusal_message, status_location, timestamp_from_seconds, unknown_unit,
 };
 use crate::http::{HttpClient, HttpRequest, USER_AGENT};
 
@@ -62,6 +62,21 @@ pub const DEFAULT_BASE_URL: &str = "https://chatgpt.com/backend-api";
 pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 60;
 /// Observed data older than five minutes is reported as stale.
 pub const DEFAULT_TTL_SECS: u64 = 300;
+
+/// The `options` keys this adapter reads.
+pub const OPTIONS: &[&str] = &["base_url"];
+
+/// The endpoint paths this adapter asks at.
+///
+/// A base URL that already ends with one is joined to the same address rather than
+/// extended again; the join is host-aware, so `backend-api` is added only when an
+/// official host names no path.
+pub const ENDPOINT_PATHS: &[&str] = &[
+    "/wham/usage",
+    "/wham/rate-limit-reset-credits",
+    "/api/codex/usage",
+    "/api/codex/rate-limit-reset-credits",
+];
 
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
@@ -169,19 +184,19 @@ fn detail_cards(
 /// The usage path for one base URL: official hosts keep `backend-api`, relays use
 /// the relay path. `backend-api` is never appended twice.
 fn usage_url(base: &str) -> String {
-    endpoint_url(base, "/wham/usage", "/api/codex/usage")
+    host_url(base, "/wham/usage", "/api/codex/usage")
 }
 
 /// The reset-card detail path, one segment further than the usage path.
 fn reset_cards_url(base: &str) -> String {
-    endpoint_url(
+    host_url(
         base,
         "/wham/rate-limit-reset-credits",
         "/api/codex/rate-limit-reset-credits",
     )
 }
 
-fn endpoint_url(base: &str, official_path: &str, relay_path: &str) -> String {
+fn host_url(base: &str, official_path: &str, relay_path: &str) -> String {
     let base = base.trim_end_matches('/');
     let after_scheme = base.split_once("://").map_or(base, |(_, rest)| rest);
     let host = after_scheme
@@ -201,12 +216,12 @@ fn endpoint_url(base: &str, official_path: &str, relay_path: &str) -> String {
             .split_once('/')
             .is_some_and(|(_, path)| !path.is_empty());
         if has_path {
-            format!("{base}{official_path}")
+            endpoint_url(base, official_path)
         } else {
-            format!("{base}/backend-api{official_path}")
+            endpoint_url(&format!("{base}/backend-api"), official_path)
         }
     } else {
-        format!("{base}{relay_path}")
+        endpoint_url(base, relay_path)
     }
 }
 
@@ -518,6 +533,18 @@ mod tests {
         assert_eq!(
             usage_url("https://chatgpt.com/backend-api/backend-api"),
             "https://chatgpt.com/backend-api/backend-api/wham/usage"
+        );
+    }
+
+    #[test]
+    fn a_base_that_names_the_endpoint_is_not_doubled() {
+        assert_eq!(
+            usage_url("https://chatgpt.com/backend-api/wham/usage"),
+            "https://chatgpt.com/backend-api/wham/usage"
+        );
+        assert_eq!(
+            usage_url("https://relay.example.com/api/codex/usage"),
+            "https://relay.example.com/api/codex/usage"
         );
     }
 }

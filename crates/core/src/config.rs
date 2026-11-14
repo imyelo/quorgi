@@ -126,6 +126,113 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// A field the config carries that this build never reads, at the line it was written.
+///
+/// This is not a validation failure: what the parser rejects is already an error.
+/// What remains is text no code consumes — a misspelled `enabled`, an option from
+/// another version — which is otherwise silent, and silence is what makes a typo cost
+/// an afternoon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownField {
+    pub line: usize,
+    pub field: String,
+}
+
+/// Lists the fields this build ignores in a config [`parse`] already accepted.
+///
+/// `known_options` answers which `options` keys one provider reads; the provider crate
+/// owns that vocabulary, so this crate never has to know which adapters exist.
+/// Text the parser rejects yields an empty list: there is nothing to enumerate in a
+/// document that does not parse, and the caller has already reported why.
+pub fn unknown_fields(
+    text: &str,
+    known_providers: &[&str],
+    known_options: impl Fn(&str) -> &'static [&'static str],
+) -> Vec<UnknownField> {
+    let Ok(document) = Document::<String>::parse(text.to_owned()) else {
+        return Vec::new();
+    };
+
+    let mut unknown = Vec::new();
+    let table = document.as_table();
+
+    for (key, item) in table.iter() {
+        if !matches!(key, "accounts" | "providers" | "tabbar") {
+            push(&mut unknown, text, key, item_span(item));
+        }
+    }
+
+    if let Some(providers) = table.get("providers").and_then(to_table) {
+        for (id, value) in providers.iter() {
+            if !known_providers.contains(&id) {
+                push(
+                    &mut unknown,
+                    text,
+                    &format!("providers.{id}"),
+                    item_span(value),
+                );
+            }
+        }
+    }
+
+    let Some(accounts) = table.get("accounts").and_then(Item::as_array_of_tables) else {
+        return unknown;
+    };
+
+    for (index, account) in accounts.iter().enumerate() {
+        for (key, item) in account.iter() {
+            if !matches!(
+                key,
+                "id" | "provider" | "label" | "enabled" | "options" | "credential"
+            ) {
+                push(
+                    &mut unknown,
+                    text,
+                    &format!("accounts[{index}].{key}"),
+                    item_span(item),
+                );
+            }
+        }
+
+        let provider = account.get("provider").and_then(Item::as_str).unwrap_or("");
+        let known = known_options(provider);
+        if let Some(options) = account.get("options").and_then(to_table) {
+            for (key, item) in options.iter() {
+                if !known.contains(&key) {
+                    push(
+                        &mut unknown,
+                        text,
+                        &format!("accounts[{index}].options.{key}"),
+                        item_span(item),
+                    );
+                }
+            }
+        }
+
+        if let Some(credential) = account.get("credential").and_then(to_table) {
+            for (key, item) in credential.iter() {
+                if !matches!(key, "kind" | "name") {
+                    push(
+                        &mut unknown,
+                        text,
+                        &format!("accounts[{index}].credential.{key}"),
+                        item_span(item),
+                    );
+                }
+            }
+        }
+    }
+
+    unknown
+}
+
+fn push(unknown: &mut Vec<UnknownField>, text: &str, field: &str, span: Span) {
+    unknown.push(UnknownField {
+        line: span.map_or(1, |span| line_of(text, span.0)),
+        field: field.to_string(),
+    });
+}
+
 /// Reads `config.toml`.
 ///
 /// `Ok(None)` means there is no config at all, which is not an error: quorgi still
@@ -1050,5 +1157,71 @@ provider = "codex"
 
         assert_eq!(error.field, "tabbar");
         assert_eq!(error.line, 1);
+    }
+
+    fn options_of(provider: &str) -> &'static [&'static str] {
+        match provider {
+            "codex" => &["base_url"],
+            _ => &[],
+        }
+    }
+
+    #[test]
+    fn unknown_fields_are_named_with_their_line() {
+        let text = concat!(
+            "[history]\n",
+            "enabled = true\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"codex-work\"\n",
+            "provider = \"codex\"\n",
+            "enabeld = false\n",
+            "options = { base_url = \"https://relay.example.com\", region = \"eu\" }\n",
+            "credential = { kind = \"env\", name = \"CODEX\", scope = \"user\" }\n",
+        );
+
+        let unknown = super::unknown_fields(text, PROVIDERS, options_of);
+        let fields: Vec<(&str, usize)> = unknown
+            .iter()
+            .map(|field| (field.field.as_str(), field.line))
+            .collect();
+
+        assert_eq!(
+            fields,
+            [
+                ("history", 1),
+                ("accounts[0].enabeld", 7),
+                ("accounts[0].options.region", 8),
+                ("accounts[0].credential.scope", 9),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unknown_provider_section_is_reported_but_a_known_one_is_not() {
+        let text = "[providers.codex]\nttl_secs = 60\n\n[providers.codexx]\nttl_secs = 60\n";
+
+        let unknown = super::unknown_fields(text, PROVIDERS, options_of);
+
+        assert_eq!(unknown.len(), 1);
+        assert_eq!(unknown[0].field, "providers.codexx");
+    }
+
+    #[test]
+    fn a_known_config_has_no_unknown_fields() {
+        let text = concat!(
+            "[[accounts]]\n",
+            "id = \"codex-work\"\n",
+            "provider = \"codex\"\n",
+            "options = { base_url = \"https://relay.example.com\" }\n",
+            "credential = { kind = \"env\", name = \"CODEX\" }\n",
+        );
+
+        assert!(super::unknown_fields(text, PROVIDERS, options_of).is_empty());
+    }
+
+    #[test]
+    fn text_that_does_not_parse_has_nothing_to_enumerate() {
+        assert!(super::unknown_fields("[[accounts]", PROVIDERS, options_of).is_empty());
     }
 }

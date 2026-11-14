@@ -9,10 +9,9 @@
 //! sets `options.base_url` names its own host: that host is asked once and the
 //! fallback is off, because a caller who names a host is not asking for a guess.
 //!
-//! `base_url` is an **origin**, such as `https://api.minimaxi.com`, not the full
-//! endpoint: this adapter appends the path. A value that already carries the path
-//! doubles it and the provider answers 404, which is what the field produced before
-//! the capture made the difference plain.
+//! `base_url` names a host, such as `https://api.minimaxi.com`, and the adapter adds
+//! the endpoint path. A value that already carries that path is accepted as well: the
+//! join recognises it instead of doubling it.
 //!
 //! # The measured shape
 //!
@@ -72,9 +71,9 @@ use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
 use crate::common::{
-    base_url_override, classify_status, describe_http_error, failure_with_snippet, integer_value,
-    lenient_integer, lenient_number, lenient_text, redacted_snippet, refusal_message,
-    status_location, timestamp_from_milliseconds, truncate, unavailable,
+    base_url_override, classify_status, describe_http_error, endpoint_url, failure_with_snippet,
+    integer_value, lenient_integer, lenient_number, lenient_text, redacted_snippet,
+    refusal_message, status_location, timestamp_from_milliseconds, truncate, unavailable,
 };
 use crate::http::{HttpRequest, USER_AGENT};
 
@@ -95,6 +94,12 @@ pub const DEFAULT_TTL_SECS: u64 = 300;
 
 /// The path both hosts serve the token plan at.
 const REMAINS_PATH: &str = "/v1/token_plan/remains";
+
+/// The `options` keys this adapter reads.
+pub const OPTIONS: &[&str] = &["base_url"];
+
+/// The endpoint path this adapter asks at, on either host.
+pub const ENDPOINT_PATHS: &[&str] = &[REMAINS_PATH];
 
 /// The whole failure message, which must leave room for both attempts.
 const MAX_ERROR_CHARS: usize = 400;
@@ -146,12 +151,6 @@ fn base_urls(account: &Account) -> Vec<&str> {
     }
 }
 
-/// The token-plan URL for one base URL. A trailing slash is not doubled, and the base
-/// is an origin: the path is always appended, never expected to be part of the base.
-fn remains_url(base: &str) -> String {
-    format!("{}{REMAINS_PATH}", base.trim_end_matches('/'))
-}
-
 /// One attempt against one host: data, or the failure that host answered with.
 fn refresh_from(
     base: &str,
@@ -159,7 +158,7 @@ fn refresh_from(
     ctx: &FetchContext<'_>,
     redactor: &Redactor,
 ) -> Result<Observation, Failure> {
-    let request = HttpRequest::get(remains_url(base))
+    let request = HttpRequest::get(endpoint_url(base, REMAINS_PATH))
         .header("Authorization", format!("Bearer {token}"))
         .header("User-Agent", USER_AGENT);
 
@@ -501,9 +500,10 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{
-        DOMESTIC_BASE_URL, FIVE_HOUR_SECS, INTERNATIONAL_BASE_URL, ModelRemains, WEEK_SECS,
-        base_urls, host_of, host_role, model_windows, remains_url,
+        DOMESTIC_BASE_URL, FIVE_HOUR_SECS, INTERNATIONAL_BASE_URL, ModelRemains, REMAINS_PATH,
+        WEEK_SECS, base_urls, host_of, host_role, model_windows,
     };
+    use crate::common::endpoint_url;
     use quorgi_core::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
     use toml_edit::Table;
 
@@ -551,11 +551,29 @@ mod tests {
     #[test]
     fn the_path_is_appended_once_to_an_origin() {
         assert_eq!(
-            remains_url("https://api.minimax.io"),
+            endpoint_url("https://api.minimax.io", REMAINS_PATH),
             "https://api.minimax.io/v1/token_plan/remains"
         );
         assert_eq!(
-            remains_url("https://api.minimaxi.com//"),
+            endpoint_url("https://api.minimaxi.com//", REMAINS_PATH),
+            "https://api.minimaxi.com/v1/token_plan/remains"
+        );
+    }
+
+    #[test]
+    fn a_base_that_already_names_the_endpoint_is_not_doubled() {
+        assert_eq!(
+            endpoint_url(
+                "https://api.minimaxi.com/v1/token_plan/remains",
+                REMAINS_PATH
+            ),
+            "https://api.minimaxi.com/v1/token_plan/remains"
+        );
+        assert_eq!(
+            endpoint_url(
+                "https://api.minimaxi.com/v1/token_plan/remains/",
+                REMAINS_PATH
+            ),
             "https://api.minimaxi.com/v1/token_plan/remains"
         );
     }

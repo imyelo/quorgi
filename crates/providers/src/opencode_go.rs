@@ -61,8 +61,9 @@ use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
 use crate::common::{
-    MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, failure_with_snippet,
-    lenient_number, lenient_seconds, parse_timestamp, refusal_message, status_location,
+    MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, endpoint_url,
+    failure_with_snippet, lenient_number, lenient_seconds, parse_timestamp, refusal_message,
+    status_location,
 };
 use crate::http::{HttpRequest, USER_AGENT};
 
@@ -85,6 +86,16 @@ pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 60;
 pub const DEFAULT_TTL_SECS: u64 = 300;
 
 const USAGE_PATH: &str = "/v1/usage";
+
+/// The `options` keys this adapter reads.
+pub const OPTIONS: &[&str] = &["base_url"];
+
+/// The endpoint path this adapter asks at.
+///
+/// A base URL that already ends with it is joined to the same address. A base ending in
+/// `/v1` is not listed: the adapter strips that segment before appending, so the
+/// `/v1/usage` a configured root already implies is not repeated.
+pub const ENDPOINT_PATHS: &[&str] = &[USAGE_PATH];
 /// The scheme the endpoint accepts. The console-session header it once seemed to want
 /// answers 401, so it is never sent.
 const AUTH_SCHEME: &str = "Bearer";
@@ -155,12 +166,11 @@ fn bearer_get(url: &str, token: &str) -> HttpRequest {
 /// The usage path for one base URL.
 ///
 /// A configured base often already names the API root (`.../zen/go/v1`), so a trailing
-/// `/v1` is not repeated. Any other prefix is kept as given, because a gateway may
-/// serve the endpoint under its own path.
+/// `/v1` is dropped before the join and not repeated. Any other prefix is kept as
+/// given, because a gateway may serve the endpoint under its own path.
 fn usage_url(base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    let base = base.strip_suffix("/v1").unwrap_or(base);
-    format!("{base}{USAGE_PATH}")
+    let root = base.trim_end_matches('/');
+    endpoint_url(root.strip_suffix("/v1").unwrap_or(root), USAGE_PATH)
 }
 
 /// The usage body: the windows either wrapped in `usage` or at the top level.
@@ -409,6 +419,10 @@ mod tests {
         assert_eq!(
             usage_url("https://gateway.example.com/opencode"),
             "https://gateway.example.com/opencode/v1/usage"
+        );
+        assert_eq!(
+            usage_url("https://opencode.ai/zen/go/v1/usage"),
+            "https://opencode.ai/zen/go/v1/usage"
         );
     }
 

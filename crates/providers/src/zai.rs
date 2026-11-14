@@ -65,9 +65,10 @@ use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
 use crate::common::{
-    MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, failure_with_snippet,
-    lenient_bool, lenient_integer, lenient_number, lenient_seconds, lenient_text, refusal_message,
-    status_location, timestamp_from_milliseconds, timestamp_from_seconds, unknown_unit,
+    MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, endpoint_url,
+    failure_with_snippet, lenient_bool, lenient_integer, lenient_number, lenient_seconds,
+    lenient_text, refusal_message, status_location, timestamp_from_milliseconds,
+    timestamp_from_seconds, unknown_unit,
 };
 use crate::http::{HttpRequest, USER_AGENT};
 
@@ -99,6 +100,12 @@ pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 60;
 /// re-fetching data that has not moved.
 pub const DEFAULT_TTL_SECS: u64 = 300;
 
+/// The `options` keys this adapter reads.
+pub const OPTIONS: &[&str] = &["base_url"];
+
+/// The endpoint path this adapter asks at, on either host.
+pub const ENDPOINT_PATHS: &[&str] = &[QUOTA_PATH];
+
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
 /// One call is one refresh and one request. The adapter knows nothing about a
@@ -120,7 +127,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     };
 
     let redactor = Redactor::new().with_secret(key.to_owned());
-    let url = quota_url(&base_url_or(account, DEFAULT_BASE_URL));
+    let url = endpoint_url(&base_url_or(account, DEFAULT_BASE_URL), QUOTA_PATH);
 
     let response = match ctx.http.execute(&signed_get(&url, key)) {
         Ok(response) => response,
@@ -167,17 +174,6 @@ fn signed_get(url: &str, key: &str) -> HttpRequest {
         .header("Authorization", key)
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT)
-}
-
-/// The quota endpoint for one base URL. A base that already names the endpoint is
-/// used as it is, so a pasted full URL does not grow a second path.
-fn quota_url(base: &str) -> String {
-    let base = base.trim_end_matches('/');
-    if base.ends_with(QUOTA_PATH) {
-        base.to_string()
-    } else {
-        format!("{base}{QUOTA_PATH}")
-    }
 }
 
 // --- Envelope -----------------------------------------------------------------
@@ -504,16 +500,17 @@ fn raw_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{DOMESTIC_BASE_URL, quota_url};
+    use super::{DOMESTIC_BASE_URL, QUOTA_PATH};
+    use crate::common::endpoint_url;
 
     #[test]
     fn both_hosts_carry_the_quota_path() {
         assert_eq!(
-            quota_url("https://api.z.ai"),
+            endpoint_url("https://api.z.ai", QUOTA_PATH),
             "https://api.z.ai/api/monitor/usage/quota/limit"
         );
         assert_eq!(
-            quota_url(DOMESTIC_BASE_URL),
+            endpoint_url(DOMESTIC_BASE_URL, QUOTA_PATH),
             "https://open.bigmodel.cn/api/monitor/usage/quota/limit"
         );
     }
@@ -521,11 +518,14 @@ mod tests {
     #[test]
     fn a_base_url_naming_the_endpoint_is_not_extended_again() {
         assert_eq!(
-            quota_url("https://api.z.ai/api/monitor/usage/quota/limit/"),
+            endpoint_url(
+                "https://api.z.ai/api/monitor/usage/quota/limit/",
+                QUOTA_PATH
+            ),
             "https://api.z.ai/api/monitor/usage/quota/limit"
         );
         assert_eq!(
-            quota_url("https://gateway.example.com/zai/"),
+            endpoint_url("https://gateway.example.com/zai/", QUOTA_PATH),
             "https://gateway.example.com/zai/api/monitor/usage/quota/limit"
         );
     }

@@ -63,6 +63,22 @@ pub struct Account {
     pub enabled: bool,
 }
 
+impl Account {
+    /// One `options` value as text: a string (trimmed) or an integer in decimal form.
+    ///
+    /// Reading both spellings here keeps `user_id = 1` and `user_id = "1"` the same
+    /// setting. An empty string is absent, because a blank value would only be sent as
+    /// an empty header.
+    pub fn option_text(&self, name: &str) -> Option<String> {
+        let text = match self.options.get(name)?.as_value()? {
+            toml_edit::Value::String(value) => value.value().trim().to_string(),
+            toml_edit::Value::Integer(value) => value.value().to_string(),
+            _ => return None,
+        };
+        (!text.is_empty()).then_some(text)
+    }
+}
+
 /// Where an account's secret is read from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialKind {

@@ -201,6 +201,24 @@ pub(crate) fn base_url_or(account: &Account, default: &str) -> String {
         .to_string()
 }
 
+// --- URLs ---------------------------------------------------------------------
+
+/// One endpoint URL: a configured base joined with the fixed `path` an adapter asks at.
+///
+/// A trailing slash is not doubled, and a base that already names the endpoint keeps
+/// the path once: pasting the full URL and naming the host alone reach the same address.
+pub(crate) fn endpoint_url(base: &str, path: &str) -> String {
+    let base = base.trim_end_matches('/');
+    // A path may itself end in a slash (`/api/usage/token/`); the base never does after
+    // the trim above, so the comparison uses the path without it.
+    let named = path.trim_end_matches('/');
+    if base.ends_with(named) {
+        base.to_string()
+    } else {
+        format!("{base}{path}")
+    }
+}
+
 // --- Failures -----------------------------------------------------------------
 
 /// The statuses that say something beyond "the provider did not answer", with 403
