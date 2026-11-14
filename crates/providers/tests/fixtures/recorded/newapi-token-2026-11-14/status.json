@@ -1,0 +1,8 @@
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "quota_per_unit": 500000,
+    "quota_display_type": "USD"
+  }
+}

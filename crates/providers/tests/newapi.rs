@@ -1,11 +1,13 @@
-//! NewAPI adapter behaviour against synthetic fixture responses.
+//! NewAPI adapter behaviour against synthetic fixture responses and one live capture.
 //!
-//! Every fixture under `tests/fixtures/newapi-*` is synthetic: no site is configured
-//! yet and nothing here was captured from one. Each `meta.toml` says so, and a test
-//! checks the marker is still there. What these cases pin is the contract the ticket
-//! states — two endpoints, `Bearer` plus `New-Api-User` when the account knows an id,
-//! `quota / quota_per_unit`, a refusal hidden under HTTP 200, no windows, and two sites
-//! that cannot answer for each other — not the numbers of any real account.
+//! Every fixture under `tests/fixtures/newapi-*` is synthetic: each `meta.toml` says so,
+//! and a test checks the marker is still there. What these cases pin is the contract the
+//! ticket states — the two modes selected by configuration, `Bearer` plus `New-Api-User`
+//! only in account mode, `quota / quota_per_unit` or `total_available /
+//! quota_per_unit`, a refusal hidden under HTTP 200, no windows, and two sites that
+//! cannot answer for each other — not the numbers of any real account.
+//! `tests/fixtures/recorded/newapi-token-2026-11-14/` is the one real capture: a
+//! token-mode answer from 2026-11-14, kept as the live smoke and checked for structure.
 //!
 //! Each case composes a refresh the way the CLI does: a resolved credential, the
 //! adapter's fetch, and the coordinator's merge reproduced with [`Snapshot::observed`]
@@ -14,24 +16,32 @@
 //! through [`SnapshotStore`], because "one file per account" is where isolation has to
 //! hold.
 //!
-//! # Live smoke — waiting for the owner to name a site
+//! # Live smoke — what the 2026-11-14 capture settled, and what remains
 //!
-//! **Not run, and not runnable from here: no instance is configured and no call is
-//! authorised.** When the owner provides a site URL, a key and its numeric user id,
-//! one refresh should confirm, in order of how much would change:
+//! Measured on the owner's site: `GET {base}/api/usage/token/` accepts the `sk-` key
+//! with `Authorization: Bearer` and no `New-Api-User`, and answers `data` with
+//! `object: token_usage`, `total_granted`, `total_used`, `total_available`,
+//! `unlimited_quota`, `expires_at` and a `model_limits` map. The same key at
+//! `GET {base}/api/user/self` is refused with HTTP 401 `invalid access token`, whatever
+//! the user-id header says. `GET {base}/api/status` is public and reports
+//! `quota_per_unit: 500000`, `quota_display_type: USD`, `price: 2`,
+//! `usd_exchange_rate: 7.3`. That key is unlimited, so its `total_available` is
+//! `-5000` and no balance is reported.
 //!
-//! - that `GET {base}/api/user/self` answers `data.quota` with `Authorization: Bearer
-//!   <key>` plus `New-Api-User: <id>`, and whether either header alone is enough;
-//! - that `GET {base}/api/status` is public and names `quota_per_unit`, and whether it
-//!   also carries a currency code — this adapter reads `currency` / `currency_code`
-//!   and otherwise says USD;
-//! - that `quota / quota_per_unit` equals the amount the site's own dashboard shows;
+//! Still unconfirmed, in order of how much would change:
+//!
+//! - the account endpoint's 200 shape (`data.quota`), and whether a deployment needs
+//!   `New-Api-User` at all;
 //! - the wording of a refusal delivered under HTTP 200, so the classifier's markers
 //!   can be corrected against real text;
-//! - what a key with no quota left answers, which decides whether "额度已用尽" should
-//!   stay `unavailable`;
+//! - what a token with `unlimited_quota: false` and no quota left answers, which decides
+//!   whether exhausted wording stays `unavailable`;
 //! - whether a wrong `New-Api-User` really answers 403, which is why 403 is read as a
-//!   credential fault rather than a site fault.
+//!   credential fault rather than a site fault;
+//! - whether any site names a currency other than USD: `/api/status` carries
+//!   `quota_display_type` and `custom_currency_symbol`, while this adapter reads
+//!   `currency` / `currency_code` and otherwise says USD, the denomination
+//!   `quota_per_unit` is defined in.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -63,6 +73,10 @@ fn self_url(base: &str) -> String {
 
 fn status_url(base: &str) -> String {
     format!("{base}/api/status")
+}
+
+fn token_url(base: &str) -> String {
+    format!("{base}/api/usage/token/")
 }
 
 // ---------------------------------------------------------------- fixtures
@@ -252,6 +266,13 @@ fn account(id: &str, base: &str) -> Account {
     }
 }
 
+/// The same site without a user id: the configuration that selects token mode.
+fn token_account(id: &str, base: &str) -> Account {
+    let mut account = account(id, base);
+    account.options.remove("user_id");
+    account
+}
+
 fn credential() -> ResolvedCredential {
     ResolvedCredential {
         access_token: Some(API_KEY.to_string()),
@@ -421,49 +442,100 @@ fn a_missing_or_blank_key_is_misconfigured_before_any_request() {
 
 // NEW-05
 #[test]
-fn a_missing_user_id_still_refreshes_and_sends_no_header() {
-    let wire = Site::load("newapi-ok").wire(SITE_A);
-    let mut without_id = account("newapi-work", SITE_A);
-    without_id.options.remove("user_id");
+fn no_user_id_selects_token_mode_and_sends_no_user_id_header() {
+    let wire = Site::load("newapi-token-ok").wire(SITE_A);
+    let account = token_account("newapi-work", SITE_A);
 
-    let observation = refresh_with(&without_id, &credential(), &wire)
-        .expect("a site that never wanted the header is not misconfigured");
+    let observation = refresh_with(&account, &credential(), &wire)
+        .expect("a key without a user id is a complete configuration, not a fault");
 
-    assert_eq!(balance(&observation).value, 5.0);
+    assert_eq!(
+        balance(&observation),
+        &Balance {
+            value: 3.0,
+            unit: Unit::Usd {
+                currency: "USD".to_string()
+            },
+        },
+        "1500000 available at 500000 per unit is three dollars"
+    );
+    assert!(
+        observation.windows.is_empty(),
+        "a balance is still not a window"
+    );
     assert_eq!(wire.requests().len(), 2, "both endpoints are still asked");
 
     let requests = wire.requests();
     assert_eq!(
+        requests[0].url,
+        token_url(SITE_A),
+        "no user id means the key's own quota is the question"
+    );
+    assert_eq!(
         requests[0].header_value("New-Api-User"),
         None,
-        "no id was configured, so no id is invented"
+        "the header belongs to the account endpoint, which this mode never asks"
     );
     assert_eq!(
         requests[0].header_value("Authorization"),
         Some("Bearer synthetic-newapi-key"),
-        "the key still travels: only the optional header is gone"
+        "the key is the whole credential in this mode"
     );
-    assert_eq!(requests[1].header_value("New-Api-User"), None);
+    assert_eq!(requests[1].url, status_url(SITE_A));
 }
 
 // NEW-23
 #[test]
-fn a_401_without_a_user_id_says_that_the_option_may_be_needed() {
-    let mut without_id = account("newapi-work", SITE_A);
-    without_id.options.remove("user_id");
-    let wire = Site::load("newapi-401").wire(SITE_A);
+fn a_401_hint_names_what_the_mode_actually_reads() {
+    // Account mode: the endpoint reads an access token and a user id.
+    let (with_id, wire) = failure("newapi-401");
+    assert_eq!(with_id.status, Status::Unauthenticated);
+    assert!(
+        with_id.message.contains("options.user_id"),
+        "the setting a person can change is named: {}",
+        with_id.message
+    );
+    assert!(
+        with_id.message.contains("invalid access token"),
+        "the provider's own words survive the hint: {}",
+        with_id.message
+    );
+    assert!(
+        with_id.message.chars().count() <= 200,
+        "{}",
+        with_id.message
+    );
+    assert!(!with_id.message.contains(API_KEY), "{}", with_id.message);
+    assert_eq!(
+        wire.requests().len(),
+        1,
+        "the hint is added to the refusal, not to a second request"
+    );
 
-    let refused = refresh_with(&without_id, &credential(), &wire).expect_err("401");
-
+    // Token mode: the key is the whole credential, so a rejection can only mean the
+    // key is wrong for this site. Naming options.user_id would send a person to a
+    // setting this mode never sends.
+    let wire = Wire::new().route(
+        token_url(SITE_A),
+        401,
+        r#"{"message":"Invalid token","success":false}"#,
+    );
+    let refused =
+        refresh_with(&token_account("newapi-work", SITE_A), &credential(), &wire).expect_err("401");
     assert_eq!(refused.status, Status::Unauthenticated);
     assert!(
-        refused.message.contains("options.user_id"),
-        "the one thing a person can change is named: {}",
+        refused.message.contains("API key"),
+        "the only credential in this mode is named: {}",
         refused.message
     );
     assert!(
-        refused.message.contains("invalid access token"),
-        "the provider's own words survive the hint: {}",
+        refused.message.contains("Invalid token"),
+        "{}",
+        refused.message
+    );
+    assert!(
+        !refused.message.contains("options.user_id"),
+        "there is no user id in this mode to configure: {}",
         refused.message
     );
     assert!(
@@ -471,29 +543,13 @@ fn a_401_without_a_user_id_says_that_the_option_may_be_needed() {
         "{}",
         refused.message
     );
-    assert!(!refused.message.contains(API_KEY), "{}", refused.message);
-    assert_eq!(
-        wire.requests().len(),
-        1,
-        "the hint is added to the refusal, not to a second request"
-    );
-
-    // With an id configured the same 401 says nothing about the option: the hint would
-    // be noise, because the header did travel.
-    let (with_id, _) = failure("newapi-401");
-    assert_eq!(with_id.status, Status::Unauthenticated);
-    assert!(
-        !with_id.message.contains("options.user_id"),
-        "{}",
-        with_id.message
-    );
+    assert_eq!(wire.requests().len(), 1);
 
     // A refusal that is not about the credential earns no hint either: a 5xx is not
-    // fixed by a config option.
-    let wire = Wire::new()
-        .route(self_url(SITE_A), 500, "<html>internal error</html>")
-        .route(status_url(SITE_A), 200, "{}");
-    let unavailable = refresh_with(&without_id, &credential(), &wire).expect_err("500");
+    // fixed by a configuration setting.
+    let wire = Wire::new().route(self_url(SITE_A), 500, "<html>internal error</html>");
+    let unavailable =
+        refresh_with(&account("newapi-work", SITE_A), &credential(), &wire).expect_err("500");
     assert_eq!(unavailable.status, Status::Unavailable);
     assert!(
         !unavailable.message.contains("options.user_id"),
@@ -992,6 +1048,235 @@ fn a_balance_that_would_not_serialise_is_refused() {
         error_message(&snapshot)
     );
     assert!(snapshot.balances.is_empty());
+}
+
+// NEW-24
+#[test]
+fn a_user_id_in_either_place_selects_account_mode() {
+    // The account's own option.
+    let wire = Site::load("newapi-ok").wire(SITE_A);
+    refresh_with(&account("newapi-work", SITE_A), &credential(), &wire).expect("account body");
+    assert_eq!(wire.urls(), vec![self_url(SITE_A), status_url(SITE_A)]);
+    assert_eq!(
+        wire.requests()[0].header_value("New-Api-User"),
+        Some(USER_ID)
+    );
+
+    // The credential's account id, with no option written: the same mode, so a site
+    // named by an auth file is not asked at the token endpoint.
+    let mut from_credential = credential();
+    from_credential.account_id = Some(USER_ID.to_string());
+    let wire = Site::load("newapi-ok").wire(SITE_A);
+    refresh_with(
+        &token_account("newapi-work", SITE_A),
+        &from_credential,
+        &wire,
+    )
+    .expect("account body");
+    assert_eq!(wire.urls(), vec![self_url(SITE_A), status_url(SITE_A)]);
+    assert_eq!(
+        wire.requests()[0].header_value("New-Api-User"),
+        Some(USER_ID)
+    );
+
+    // Neither: token mode, and no header to send.
+    let wire = Site::load("newapi-token-ok").wire(SITE_A);
+    refresh_with(&token_account("newapi-work", SITE_A), &credential(), &wire).expect("token body");
+    assert_eq!(wire.urls(), vec![token_url(SITE_A), status_url(SITE_A)]);
+    assert_eq!(wire.requests()[0].header_value("New-Api-User"), None);
+}
+
+// NEW-25
+#[test]
+fn an_unlimited_token_reports_no_balance_and_costs_one_request() {
+    // The measured shape: unlimited_quota true, and a negative remainder left over
+    // from the grant accounting. Neither is a currency amount.
+    let wire = Wire::new()
+        .route(
+            token_url(SITE_A),
+            200,
+            r#"{"code":true,"message":"ok","data":{"object":"token_usage","total_granted":0,"total_used":5000,"total_available":-5000,"unlimited_quota":true,"expires_at":0}}"#,
+        )
+        .route(status_url(SITE_A), 200, "{}");
+
+    let snapshot = merged(&token_account("newapi-work", SITE_A), &credential(), &wire);
+
+    assert_eq!(snapshot.status, Status::Ok, "{:?}", snapshot.error);
+    assert!(
+        snapshot.balances.is_empty(),
+        "unlimited is not a number, so no balance is invented"
+    );
+    assert!(
+        snapshot.windows.is_empty(),
+        "an unlimited key has no window either"
+    );
+    assert_eq!(
+        wire.urls(),
+        vec![token_url(SITE_A)],
+        "there is no number to convert, so the divisor is not fetched"
+    );
+}
+
+// NEW-26
+#[test]
+fn a_negative_token_remainder_is_clamped_to_zero() {
+    let wire = Wire::new()
+        .route(
+            token_url(SITE_A),
+            200,
+            r#"{"data":{"total_available":-250000,"unlimited_quota":false}}"#,
+        )
+        .route(
+            status_url(SITE_A),
+            200,
+            r#"{"success":true,"data":{"quota_per_unit":100000}}"#,
+        );
+
+    let observation = refresh_with(&token_account("newapi-work", SITE_A), &credential(), &wire)
+        .expect("a remainder below zero is still an answer");
+
+    assert_eq!(
+        balance(&observation),
+        &Balance {
+            value: 0.0,
+            unit: Unit::Usd {
+                currency: "USD".to_string()
+            },
+        },
+        "a debt is not something the site reports, so the artefact does not travel"
+    );
+    assert_eq!(wire.requests().len(), 2);
+}
+
+// NEW-27
+#[test]
+fn a_token_body_without_total_available_is_unknown_not_zero() {
+    let wire = Wire::new()
+        .route(
+            token_url(SITE_A),
+            200,
+            r#"{"data":{"total_granted":1000000,"unlimited_quota":false}}"#,
+        )
+        .route(status_url(SITE_A), 200, "{}");
+
+    let snapshot = merged(&token_account("newapi-work", SITE_A), &credential(), &wire);
+
+    assert_eq!(snapshot.status, Status::Unavailable);
+    assert!(
+        error_message(&snapshot).contains("total_available"),
+        "the missing field is named: {}",
+        error_message(&snapshot)
+    );
+    assert!(snapshot.balances.is_empty());
+    assert_eq!(
+        wire.requests().len(),
+        1,
+        "the divisor is not asked for a balance that cannot exist"
+    );
+}
+
+// NEW-28
+#[test]
+fn a_token_balance_reads_the_same_currency_source_as_account_mode() {
+    let wire = Wire::new()
+        .route(
+            token_url(SITE_A),
+            200,
+            r#"{"data":{"total_available":250000,"unlimited_quota":false}}"#,
+        )
+        .route(
+            status_url(SITE_A),
+            200,
+            r#"{"success":true,"data":{"quota_per_unit":100000,"currency":"CNY"}}"#,
+        );
+
+    let observation = refresh_with(&token_account("newapi-work", SITE_A), &credential(), &wire)
+        .expect("token body");
+
+    assert_eq!(
+        balance(&observation),
+        &Balance {
+            value: 2.5,
+            unit: Unit::Usd {
+                currency: "CNY".to_string()
+            },
+        }
+    );
+}
+
+const RECORDED_TOKEN: &str = "recorded/newapi-token-2026-11-14";
+
+// NEW-29
+#[test]
+fn the_recorded_token_capture_is_an_unlimited_key_and_reports_no_balance() {
+    let directory = Path::new(FIXTURES).join(RECORDED_TOKEN);
+    let meta = std::fs::read_to_string(directory.join("meta.toml")).expect("meta");
+    assert!(meta.contains("synthetic = false"), "{meta}");
+    assert!(meta.contains("recorded = true"), "{meta}");
+    assert!(meta.contains("recorded_on = \"2026-11-14\""), "{meta}");
+    assert!(meta.contains("mode_at_capture = \"token\""), "{meta}");
+    assert!(
+        meta.contains("Authorization: Bearer"),
+        "the header scheme is recorded: {meta}"
+    );
+    assert!(
+        meta.contains("name and model_limits keys were removed"),
+        "the scrub is recorded: {meta}"
+    );
+
+    let body = std::fs::read(directory.join("token.json")).expect("token body");
+    let text = String::from_utf8(body.clone()).expect("utf-8");
+    assert!(
+        !text.contains("\"name\":"),
+        "the key's name is account-specific: {text}"
+    );
+    assert!(
+        !text.contains("\"model_limits\":"),
+        "the key's model limits are account-specific: {text}"
+    );
+    assert!(
+        !text.contains("Bearer") && !text.contains("sk-"),
+        "the body carries no credential: {text}"
+    );
+
+    // The shape the adapter reads, field by field, from the real bytes.
+    let captured: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(captured["code"], serde_json::json!(true));
+    assert_eq!(captured["data"]["object"], "token_usage");
+    assert_eq!(captured["data"]["total_granted"], serde_json::json!(0));
+    assert_eq!(captured["data"]["total_used"], serde_json::json!(5000));
+    assert_eq!(
+        captured["data"]["total_available"],
+        serde_json::json!(-5000)
+    );
+    assert_eq!(captured["data"]["unlimited_quota"], serde_json::json!(true));
+    assert_eq!(captured["data"]["expires_at"], serde_json::json!(0));
+
+    let status = std::fs::read(directory.join("status.json")).expect("status body");
+    let captured_status: serde_json::Value = serde_json::from_slice(&status).expect("json");
+    assert_eq!(
+        captured_status["data"]["quota_per_unit"],
+        serde_json::json!(500000),
+        "the site's real divisor"
+    );
+
+    let wire =
+        Wire::new()
+            .route(token_url(SITE_A), 200, body)
+            .route(status_url(SITE_A), 200, status);
+    let observation = refresh_with(&token_account("newapi-work", SITE_A), &credential(), &wire)
+        .expect("the real unlimited body is not a failure");
+
+    assert!(
+        observation.balances.is_empty(),
+        "the live key is unlimited, so it reports no amount"
+    );
+    assert_eq!(
+        wire.urls(),
+        vec![token_url(SITE_A)],
+        "the live capture answers in one request"
+    );
+    assert_eq!(wire.requests()[0].header_value("New-Api-User"), None);
 }
 
 // The adapter's own defaults, observed through the registry-facing helper.

@@ -1,0 +1,12 @@
+# A real capture, not a design example. Recorded with the account owner's key.
+synthetic = false
+recorded = true
+recorded_on = "2026-11-14"
+source = "two live GETs against https://relay.example.com on 2026-11-14 from this machine: /api/usage/token/ with the account's sk- key, answered 200, and the public /api/status, answered 200. The same key at /api/user/self answered 401 'Unauthorized, invalid access token'"
+http_status = 200
+status_http_status = 200
+mode_at_capture = "token"
+request_headers = ["Authorization: Bearer <the account's sk- API key, from the newapi secret>", "User-Agent: quorgi/<version>"]
+redaction = "the site host is replaced with relay.example.com. the token body's account-specific name and model_limits keys were removed; object, model_limits_enabled and expires_at are as sent, and the three integer totals are placeholders of the same shape. status.json keeps only quota_per_unit and quota_display_type at the values sent; every other site-configuration field (announcements, OAuth client ids, contact links) was dropped"
+note = "A real capture, not a design example. The key is an API key, so total_available/total_used/total_granted describe the key rather than an account. Here granted is 0, used 5000 and available -5000, with unlimited_quota true: the negative remainder is an artefact of an unlimited key, so the adapter reports no balance for this body. Read ticket 15 before re-recording"
+referenced_by = ["NEW-29"]

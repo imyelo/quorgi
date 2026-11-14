@@ -1,4 +1,4 @@
-//! The NewAPI adapter: two GETs per refresh, one prepaid balance, no windows.
+//! The NewAPI adapter: two modes, one prepaid balance or none, no windows.
 //!
 //! NewAPI (`QuantumNous/new-api`) is a self-hosted gateway, so one provider has as
 //! many accounts as the owner runs sites. Each account names its own site in
@@ -6,23 +6,41 @@
 //! accounts share the code path and nothing else, which is what keeps two sites from
 //! answering for each other.
 //!
-//! One refresh issues two GETs. `{base}/api/user/self` is authenticated and carries
-//! the account's remaining `quota`; `{base}/api/status` is public and carries
-//! `quota_per_unit`, the number of quota units one unit of money buys, plus the
-//! currency where the site names one. The balance is the quotient. The second call is
-//! not optional while a money figure is what the refresh exists to produce: without a
-//! divisor the quota is a count of nothing in particular, and reporting it as a
-//! balance would be an invented conversion. Either call failing fails this account's
-//! refresh and no other — nothing is shared between accounts here.
+//! # Two modes, chosen by configuration
 //!
-//! Authorisation is `Authorization: Bearer <key>`, plus `New-Api-User: <user id>` when
-//! this account knows one. The key is the credential core resolved; the user id is the
-//! account's `options.user_id` when it sets one, else the credential's `account_id` (a
-//! site's `auth.json` records it). The header stays optional because its necessity is
-//! not established in either direction: upstream NewAPI reads it on `/api/user/self`,
-//! some deployments do not, and a site can refuse a valid key identically with or
-//! without it. So the adapter sends the header when it has an id and asks anyway when
-//! it does not — a missing key alone is `misconfigured` and costs no request.
+//! A NewAPI site accepts two kinds of credential and exposes two endpoints for them.
+//! Which endpoint this adapter asks is decided by whether the account knows a numeric
+//! user id, never by inspecting the key: a key's prefix is not a protocol.
+//!
+//! - **Account mode** — `options.user_id` is configured, or the credential resolved an
+//!   `account_id`. `{base}/api/user/self` is authenticated with `Authorization: Bearer
+//!   <key>` plus `New-Api-User: <user id>`, and carries the account's remaining
+//!   `quota`. This endpoint wants an account access token: an `sk-…` API key is refused
+//!   by it with `401 invalid access token`, whatever the user id says.
+//! - **Token mode** — neither id is configured. `{base}/api/usage/token/` is
+//!   authenticated with the bearer key alone, with no `New-Api-User` header, and
+//!   carries that key's own `total_granted` / `total_used` / `total_available`, its
+//!   `unlimited_quota` flag and `expires_at`. An `sk-…` key belongs here.
+//!
+//! The user id is the account's `options.user_id` when it sets one, else the
+//! credential's `account_id` (a site's `auth.json` records it). Account mode is the
+//! shape the earlier version assumed for every account; the live 401 that prompted the
+//! split was not a bad key, it was a token-mode key asked at the account endpoint.
+//!
+//! When there is a number to convert, both modes then read the public
+//! `{base}/api/status` for `quota_per_unit`, the number of quota units one US dollar
+//! buys, plus the currency where the site names one. That call is not optional while a
+//! money figure is what the refresh exists to produce: without a divisor the quota is a
+//! count of nothing in particular, and reporting it as a balance would be an invented
+//! conversion. Either call failing fails this account's refresh and no other — nothing
+//! is shared between accounts here.
+//!
+//! Account mode's balance is `quota / quota_per_unit`. Token mode's is
+//! `total_available / quota_per_unit`, clamped at zero — a negative remainder is an
+//! artefact of an unlimited key, not a debt — and omitted entirely when
+//! `unlimited_quota` is true: "unlimited" is not a number, and no quotient of it would
+//! mean anything. A token that reports itself unlimited therefore answers in one GET,
+//! because there is no number to convert.
 //!
 //! NewAPI reports usage as a balance and nothing else, so `windows` is always empty.
 //! A window derived from a quota would be quorgi's arithmetic, not the provider's
@@ -39,25 +57,33 @@
 //! everything else — 5xx, a transport error, a timeout, a malformed success body — is
 //! `unavailable`.
 //!
-//! An `unauthenticated` refusal is the one case the header can explain, so when no user
-//! id was configured the message ends with a hint that the site may require
-//! `options.user_id`. With an id configured the refusal says nothing about the header,
-//! and with any other kind of failure the hint would misdirect: only the auth family
-//! gets it.
+//! An `unauthenticated` refusal is the one case a person can fix by changing
+//! configuration, so it ends with one short hint naming what the mode reads. In token
+//! mode the key is the only credential there is, so a rejection means the key is wrong
+//! for this site. In account mode the hint names the access token and
+//! `options.user_id`, the two things that endpoint reads. Any other kind of failure
+//! gets no hint: a rate limit, a 5xx or a timeout is not fixed by either.
 //!
 //! # What is known and what is inferred
 //!
 //! Confident, from the PRD and NewAPI's public protocol: the two paths, the `Bearer`
-//! key, `quota / quota_per_unit`, `quota_per_unit` counting quota units per US dollar,
-//! the `success: false` envelope under HTTP 200, and that a site has no windows.
+//! key, `quota / quota_per_unit` and `total_available / quota_per_unit`,
+//! `quota_per_unit` counting quota units per US dollar, the `success: false` envelope
+//! under HTTP 200, and that a site has no windows.
+//!
+//! Measured on 2026-11-14 against one live site (see
+//! `tests/fixtures/recorded/newapi-token-2026-11-14/`): token mode's body has exactly
+//! this shape, `sk-…` keys are refused by `/api/user/self` with `401 invalid access
+//! token`, and `/api/usage/token/` accepts the same key. The account endpoint's 200
+//! shape is still uncaptured.
 //!
 //! Inferred from public documentation and other clients rather than from a capture:
 //! whether the payload sits under `data` or at the root (both are read), which field
 //! names the currency (`currency` / `currency_code`; USD when the site sends none,
-//! which is the denomination `quota_per_unit` is defined in), whether a site wants
-//! `New-Api-User` at all (so it is optional), and the exact error wording the
-//! classifier matches. Every fixture is synthetic and says so; the ticket's live-smoke
-//! item lists what a real site should confirm.
+//! which is the denomination `quota_per_unit` is defined in), and the exact error
+//! wording the classifier matches beyond the two captured bodies. Every fixture outside
+//! `recorded/` is synthetic and says so; the ticket lists what else a real site should
+//! confirm.
 //!
 //! Numeric fields are read leniently (PRD C26): a JSON string holding a number is a
 //! number, and one unreadable value becomes unknown rather than failing the body.
@@ -94,16 +120,66 @@ pub const DEFAULT_MIN_INTERVAL_SECS: u64 = 600;
 /// appearing after a manual refresh.
 pub const DEFAULT_TTL_SECS: u64 = 1_800;
 
-/// The authenticated account record: the balance lives here.
+/// The authenticated account record: the balance lives here in account mode.
 const SELF_PATH: &str = "/api/user/self";
+/// The authenticated key record: the balance lives here in token mode.
+const TOKEN_PATH: &str = "/api/usage/token/";
 /// The public site status: the divisor and the currency come from here.
 const STATUS_PATH: &str = "/api/status";
-/// The header NewAPI expects the numeric user id in, when the account has one.
+/// The header NewAPI expects the numeric user id in, in account mode.
 const USER_ID_HEADER: &str = "New-Api-User";
-/// What a refusal says when the header above could not have been sent.
-const USER_ID_HINT: &str = "; this site may require options.user_id";
+/// What an account-mode refusal adds: the endpoint reads both of these.
+const ACCOUNT_HINT: &str = "; check the access token and options.user_id";
+/// What a token-mode refusal adds: the key is the only credential in that mode.
+const TOKEN_HINT: &str = "; check the key belongs to this site";
 /// The currency `quota_per_unit` is denominated in by NewAPI's own definition.
 const DEFAULT_CURRENCY: &str = "USD";
+
+/// Which of a site's two protocols this account's configuration selects.
+///
+/// The choice is made from configuration alone. A user id means an account access
+/// token is expected; its absence means the credential is an API key. Inspecting the
+/// key's prefix would turn a naming convention into protocol discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// `{base}/api/user/self`: bearer key plus `New-Api-User`.
+    Account,
+    /// `{base}/api/usage/token/`: bearer key alone.
+    Token,
+}
+
+impl Mode {
+    fn of(user_id: Option<&str>) -> Self {
+        match user_id {
+            Some(_) => Self::Account,
+            None => Self::Token,
+        }
+    }
+
+    /// The authenticated endpoint this mode reads its answer from.
+    fn path(self) -> &'static str {
+        match self {
+            Self::Account => SELF_PATH,
+            Self::Token => TOKEN_PATH,
+        }
+    }
+
+    /// What a refusal of that endpoint blames.
+    fn subject(self) -> &'static str {
+        match self {
+            Self::Account => "the credential or the user id",
+            Self::Token => "the API key",
+        }
+    }
+
+    /// The one thing a person can change when this mode is refused.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Account => ACCOUNT_HINT,
+            Self::Token => TOKEN_HINT,
+        }
+    }
+}
 
 /// The wording that means the credential or the user id was not accepted.
 const UNAUTHENTICATED_MARKERS: &[&str] = &[
@@ -137,33 +213,50 @@ const RATE_LIMIT_MARKERS: &[&str] = &[
 
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
-/// This is the refresh unit: it issues exactly two requests when it succeeds, one
-/// when the account record already refused. The adapter knows nothing about a
-/// previous snapshot; the caller merges.
+/// This is the refresh unit: it issues two requests when it succeeds, one when the
+/// account record already refused or when a token reports itself unlimited. The adapter
+/// knows nothing about a previous snapshot; the caller merges.
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
     let base = base_url(account)?;
     let key = api_key(ctx)?;
-    // Optional, and deliberately not a precondition: see the module docs.
+    // Its presence selects the mode; its value is sent in account mode only.
     let user_id = user_id(account, ctx);
+    let mode = Mode::of(user_id.as_deref());
     let redactor = Redactor::new().with_secret(key.to_owned());
 
     let record = get(
         ctx.http,
-        &signed_get(&endpoint_url(&base, SELF_PATH), key, user_id.as_deref()),
+        &signed_get(&endpoint_url(&base, mode.path()), key, user_id.as_deref()),
         &redactor,
+        mode.subject(),
     )
-    .map_err(|failure| with_user_id_hint(failure, user_id.as_deref()))?;
+    .map_err(|failure| with_hint(failure, mode))?;
 
-    let Some(quota) = record.number(&["quota"]) else {
-        return Err(unavailable(
-            "the provider's account endpoint reported no quota, so there is no balance",
-        ));
+    let reading = reading(&record, mode)?;
+
+    // "Unlimited" is an answer with no number in it, so no divisor is needed and no
+    // second request is spent looking for one.
+    let Reading::Balance {
+        value: numerator,
+        field,
+    } = reading
+    else {
+        return Ok(Observation {
+            plan: None,
+            windows: Vec::new(),
+            // Unlimited is not a currency amount; an empty list says "not reported"
+            // rather than inventing a zero the site never claimed.
+            balances: Vec::new(),
+            reset_cards: None,
+            source_time: None,
+        });
     };
 
     let site = get(
         ctx.http,
         &public_get(&endpoint_url(&base, STATUS_PATH)),
         &redactor,
+        "the site status request",
     )?;
 
     // A divisor that is absent, zero or negative cannot turn quota into money. The
@@ -178,15 +271,23 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         ));
     };
 
-    let value = quota / per_unit;
+    let value = numerator / per_unit;
     // `f64` can overflow into infinity, and a snapshot holding one is a snapshot
     // serde_json refuses to write. The site's numbers are nonsense at that magnitude;
     // say so instead of storing a value no reader could use.
     if !value.is_finite() {
         return Err(unavailable(format!(
-            "the provider's quota of {quota} is not convertible to a finite balance at {per_unit} per unit"
+            "the provider's {field} of {numerator} is not convertible to a finite balance at {per_unit} per unit"
         )));
     }
+
+    // A token's remainder can be negative only as the artefact of an unlimited key;
+    // a debt is not something this site reports. Clamping keeps the number a person
+    // acts on from being a subtraction artefact.
+    let value = match mode {
+        Mode::Account => value,
+        Mode::Token => value.max(0.0),
+    };
 
     let currency = site
         .text(&["currency", "currency_code", "currencyCode"])
@@ -206,6 +307,50 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         // quorgi read the answer.
         source_time: None,
     })
+}
+
+/// What the authenticated record says there is to convert into money.
+enum Reading {
+    /// A number of quota units, under the provider's own field name.
+    Balance { value: f64, field: &'static str },
+    /// An unlimited key: no number exists to report.
+    Unlimited,
+}
+
+/// Reads the balance field the selected mode's endpoint carries.
+///
+/// The failure names the field that was missing, so a person can tell a shape change
+/// from a refusal. An unreadable field is unknown, never zero (PRD C26).
+fn reading(record: &Envelope, mode: Mode) -> Result<Reading, Failure> {
+    match mode {
+        Mode::Account => record
+            .number(&["quota"])
+            .map(|value| Reading::Balance {
+                value,
+                field: "quota",
+            })
+            .ok_or_else(|| {
+                unavailable(
+                    "the provider's account endpoint reported no quota, so there is no balance",
+                )
+            }),
+        Mode::Token => {
+            if record.boolean(&["unlimited_quota"]) == Some(true) {
+                return Ok(Reading::Unlimited);
+            }
+            record
+                .number(&["total_available"])
+                .map(|value| Reading::Balance {
+                    value,
+                    field: "total_available",
+                })
+                .ok_or_else(|| {
+                    unavailable(
+                        "the provider's token endpoint reported no total_available, so there is no balance",
+                    )
+                })
+        }
+    }
 }
 
 /// The base URL an account names. Unlike other providers there is no default: a
@@ -233,13 +378,16 @@ fn api_key<'a>(ctx: &'a FetchContext<'_>) -> Result<&'a str, Failure> {
         })
 }
 
-/// The numeric user NewAPI wants in [`USER_ID_HEADER`], when this account knows one.
+/// The numeric user id this account knows, if any.
 ///
 /// The account's own option wins: it is the value written for this site, while a
 /// credential file may be shared. A credential that records an account id is the
-/// fallback, so a file-based credential needs no second copy of the number. Neither is
-/// a requirement: a site that never reads the header must not cost the account its
-/// refresh.
+/// fallback, so a file-based credential needs no second copy of the number.
+///
+/// Its presence is also the mode switch: an id means this account holds an account
+/// access token, and its absence means the credential is an API key. That is why the
+/// fallback is read rather than only the option — a site an `auth.json` already names
+/// must not be asked at the wrong endpoint because the config repeats nothing.
 fn user_id(account: &Account, ctx: &FetchContext<'_>) -> Option<String> {
     option_text(account, "user_id").or_else(|| {
         ctx.credential
@@ -251,20 +399,21 @@ fn user_id(account: &Account, ctx: &FetchContext<'_>) -> Option<String> {
     })
 }
 
-/// A refusal of the account record, with the hint the missing header earns.
+/// A refusal of the authenticated endpoint, with the hint its mode earns.
 ///
 /// Only `unauthenticated` answers the question the hint is about: a rate limit, a 5xx
-/// or a bad body would send a person to a config option that cannot fix them. The hint
-/// is appended after the message has been capped at the room it leaves, so the cap
-/// holds and the hint itself is never the part that gets cut.
-fn with_user_id_hint(mut failure: Failure, user_id: Option<&str>) -> Failure {
-    if user_id.is_some() || failure.status != Status::Unauthenticated {
+/// or a bad body would send a person to a setting that cannot fix them. The hint is
+/// appended after the message has been capped at the room it leaves, so the cap holds
+/// and the hint itself is never the part that gets cut.
+fn with_hint(mut failure: Failure, mode: Mode) -> Failure {
+    if failure.status != Status::Unauthenticated {
         return failure;
     }
 
-    let room = MAX_ERROR_CHARS.saturating_sub(USER_ID_HINT.chars().count());
+    let hint = mode.hint();
+    let room = MAX_ERROR_CHARS.saturating_sub(hint.chars().count());
     let message = truncate(&failure.message, room);
-    failure.message = format!("{message}{USER_ID_HINT}");
+    failure.message = format!("{message}{hint}");
     failure
 }
 
@@ -289,8 +438,8 @@ fn endpoint_url(base: &str, path: &str) -> String {
     }
 }
 
-/// The authenticated GET: the key as a bearer token, and the site's user id when one
-/// was configured. No header is sent for a site that never asked for one.
+/// The authenticated GET: the key as a bearer token, and — in account mode — the
+/// site's user id. Token mode sends the key alone; the header means nothing there.
 fn signed_get(url: &str, key: &str, user_id: Option<&str>) -> HttpRequest {
     let request = HttpRequest::get(url)
         .header("Authorization", format!("Bearer {key}"))
@@ -312,10 +461,14 @@ fn public_get(url: &str) -> HttpRequest {
 }
 
 /// One GET, parsed: the provider's answer, or the failure it contains.
+///
+/// `subject` is what a refusal blames, which differs by endpoint: an account record
+/// rejection is about the credential or the user id, a token record's about the key.
 fn get(
     http: &dyn HttpClient,
     request: &HttpRequest,
     redactor: &Redactor,
+    subject: &str,
 ) -> Result<Envelope, Failure> {
     let response = match http.execute(request) {
         Ok(response) => response,
@@ -329,7 +482,13 @@ fn get(
     };
 
     let parsed = serde_json::from_slice::<Envelope>(&response.body).ok();
-    if let Some(failure) = refusal(response.status, parsed.as_ref(), &response.body, redactor) {
+    if let Some(failure) = refusal(
+        response.status,
+        parsed.as_ref(),
+        &response.body,
+        redactor,
+        subject,
+    ) {
         return Err(failure);
     }
 
@@ -391,6 +550,20 @@ impl Envelope {
         self.field(names).and_then(number_value)
     }
 
+    /// A field as a bool, read with the same leniency as the adapter's envelope.
+    fn boolean(&self, names: &[&str]) -> Option<bool> {
+        self.field(names).and_then(|value| match value {
+            Value::Bool(flag) => Some(*flag),
+            Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            },
+            Value::Number(number) => number.as_f64().map(|number| number != 0.0),
+            _ => None,
+        })
+    }
+
     /// A field as text. A wrong type here costs the field, not the body.
     fn text(&self, names: &[&str]) -> Option<String> {
         self.field(names).and_then(|value| match value {
@@ -418,6 +591,7 @@ fn refusal(
     parsed: Option<&Envelope>,
     body: &[u8],
     redactor: &Redactor,
+    subject: &str,
 ) -> Option<Failure> {
     let body_code = parsed
         .and_then(Envelope::code)
@@ -450,11 +624,7 @@ fn refusal(
         })
         .unwrap_or(Status::Unavailable);
 
-    let message = refusal_message(
-        kind,
-        "the credential or the user id",
-        &status_location(status, body_code),
-    );
+    let message = refusal_message(kind, subject, &status_location(status, body_code));
 
     Some(failure_with_snippet(
         kind,

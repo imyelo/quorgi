@@ -1,7 +1,7 @@
 synthetic = true
 shape = "shapes inferred from public documentation, not a live capture"
 note = "the account record is refused with HTTP 401; the message is the body's own wording"
-referenced_by = ["NEW-10"]
+referenced_by = ["NEW-10", "NEW-23"]
 
 [[response]]
 path = "/api/user/self"

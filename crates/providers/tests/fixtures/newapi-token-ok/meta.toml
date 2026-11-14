@@ -1,0 +1,14 @@
+synthetic = true
+shape = "shapes inferred from public documentation and other clients, not a live capture"
+note = "a healthy API-key record: 2000000 granted, 500000 used, 1500000 available, not unlimited. The site's divisor is 500000 per dollar, so the balance is three dollars"
+referenced_by = ["NEW-05", "NEW-24"]
+
+[[response]]
+path = "/api/usage/token/"
+status = 200
+body = "token.json"
+
+[[response]]
+path = "/api/status"
+status = 200
+body = "status.json"
