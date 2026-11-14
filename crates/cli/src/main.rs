@@ -11,6 +11,7 @@
 //! sequence of independent per-account decisions: one account's lock or backoff never
 //! delays another's output.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -25,6 +26,7 @@ use quorgi_core::envelope;
 use quorgi_core::lock::AccountLock;
 use quorgi_core::paths::Paths;
 use quorgi_core::redact::redact;
+use quorgi_core::setup;
 use quorgi_core::state::StateStore;
 use quorgi_core::store::SnapshotStore;
 use quorgi_core::tabbar;
@@ -32,7 +34,7 @@ use quorgi_core::trigger;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch};
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi tabbar";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi tabbar\n       quorgi setup [--apply] [--config <path>]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -44,6 +46,7 @@ fn main() -> ExitCode {
         "get" => get(arguments),
         "refresh" => refresh(arguments),
         "tabbar" => tabbar(arguments),
+        "setup" => setup(arguments),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -215,25 +218,7 @@ fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
     };
     let config = &environment.config;
 
-    // `[tabbar] accounts` is a subset in its own order; without it, every enabled
-    // account in declaration order. Disabled accounts are never shown.
-    let accounts: Vec<&Account> = match &config.tabbar.accounts {
-        Some(ids) => ids
-            .iter()
-            .filter_map(|id| {
-                config
-                    .accounts
-                    .iter()
-                    .find(|account| account.id.as_str() == id)
-            })
-            .filter(|account| account.enabled)
-            .collect(),
-        None => config
-            .accounts
-            .iter()
-            .filter(|account| account.enabled)
-            .collect(),
-    };
+    let accounts = tabbar_accounts(config);
 
     // One read per account, and nothing else: a snapshot that is not there stays
     // absent, so the renderer can skip the account instead of inventing a value.
@@ -265,6 +250,241 @@ fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// The accounts the tab bar shows: `[tabbar] accounts` when set, else every enabled
+/// account in declaration order. Disabled accounts are never shown.
+fn tabbar_accounts(config: &Config) -> Vec<&Account> {
+    match &config.tabbar.accounts {
+        Some(ids) => ids
+            .iter()
+            .filter_map(|id| {
+                config
+                    .accounts
+                    .iter()
+                    .find(|account| account.id.as_str() == id)
+            })
+            .filter(|account| account.enabled)
+            .collect(),
+        None => config
+            .accounts
+            .iter()
+            .filter(|account| account.enabled)
+            .collect(),
+    }
+}
+
+/// Installs the tab bar command into Herdr's `config.toml`.
+///
+/// Without `--apply` this is a dry run: it prints the target, the resolved binary,
+/// the entry and a preview rendered by the tab bar itself, and touches nothing. With
+/// `--apply` it backs the file up, replaces the entry in place (never appending a
+/// second copy), writes atomically and asks the running server to reload.
+///
+/// The reload runs only after a write: a run that changes nothing is finished. When
+/// it fails its stderr is reported and the exit code is non-zero, but the file stays
+/// written — a server that is not running must not undo a correct config.
+fn setup(arguments: impl Iterator<Item = String>) -> ExitCode {
+    let parsed = match parse_setup(arguments) {
+        Ok(parsed) => parsed,
+        Err(code) => return code,
+    };
+
+    // The entry names this binary by absolute path on purpose: Herdr runs custom
+    // commands with a minimal environment, so PATH cannot be trusted to find quorgi.
+    let binary = match std::env::current_exe() {
+        Ok(binary) => binary,
+        Err(error) => return fail(&format!("cannot resolve the quorgi binary: {error}")),
+    };
+    let command = format!("{} tabbar", binary.display());
+
+    let target = match herdr_target(parsed.config) {
+        Ok(target) => target,
+        Err(code) => return code,
+    };
+
+    let existing = match std::fs::read_to_string(&target) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return fail(&format!("cannot read {}: {error}", target.display())),
+    };
+
+    let plan = match setup::plan(&existing, &command, &target) {
+        Ok(plan) => plan,
+        Err(error) => return fail(&error.to_string()),
+    };
+
+    print_plan(&target, &binary, &plan, &preview_line());
+
+    if !parsed.apply {
+        return ExitCode::SUCCESS;
+    }
+    if !plan.changed {
+        println!("unchanged: {}", target.display());
+        return ExitCode::SUCCESS;
+    }
+
+    match setup::apply(&target, &plan.text, Timestamp::now()) {
+        Ok(backup) => {
+            println!("wrote: {}", target.display());
+            if let Some(backup) = backup {
+                println!("backup: {}", backup.display());
+            }
+        }
+        Err(error) => return fail(&format!("cannot write {}: {error}", target.display())),
+    }
+
+    match reload() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("error: config written, but Herdr did not reload it: {message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SetupArgs {
+    apply: bool,
+    config: Option<PathBuf>,
+}
+
+fn parse_setup(arguments: impl Iterator<Item = String>) -> Result<SetupArgs, ExitCode> {
+    let mut arguments = arguments;
+    let mut parsed = SetupArgs::default();
+
+    while let Some(argument) = arguments.next() {
+        match argument.as_str() {
+            "--apply" => parsed.apply = true,
+            "--config" => match arguments.next() {
+                Some(path) => parsed.config = Some(PathBuf::from(path)),
+                None => return Err(usage_error("--config needs a path")),
+            },
+            flag if flag.starts_with("--config=") && flag.len() > "--config=".len() => {
+                parsed.config = Some(PathBuf::from(&flag["--config=".len()..]));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(usage_error(&format!("unknown option \"{flag}\"")));
+            }
+            other => {
+                return Err(usage_error(&format!(
+                    "setup takes no arguments (got \"{other}\")"
+                )));
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+/// The Herdr config this run edits: `--config`, then Herdr's own override, then XDG.
+///
+/// Herdr calls the override `HERDR_CONFIG_PATH` (there is no `HERDR_CONFIG`); without
+/// it the server reads `$XDG_CONFIG_HOME/herdr/config.toml`, falling back to
+/// `~/.config/herdr/config.toml`.
+fn herdr_target(explicit: Option<PathBuf>) -> Result<PathBuf, ExitCode> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    if let Some(path) = non_empty_var("HERDR_CONFIG_PATH") {
+        return Ok(PathBuf::from(path));
+    }
+    if let Some(root) = non_empty_var("XDG_CONFIG_HOME") {
+        return Ok(PathBuf::from(root).join("herdr").join("config.toml"));
+    }
+    match non_empty_var("HOME") {
+        Some(home) => Ok(PathBuf::from(home)
+            .join(".config")
+            .join("herdr")
+            .join("config.toml")),
+        None => Err(fail("cannot locate the Herdr config; pass --config <path>")),
+    }
+}
+
+fn non_empty_var(name: &str) -> Option<OsString> {
+    std::env::var_os(name).filter(|value| !value.is_empty())
+}
+
+fn print_plan(target: &Path, binary: &Path, plan: &setup::Plan, preview: &str) {
+    println!("target: {}", target.display());
+    println!("binary: {}", binary.display());
+    println!("entry:");
+    for line in plan.snippet.lines() {
+        println!("  {line}");
+    }
+    println!(
+        "preview: {}",
+        if preview.is_empty() {
+            "(empty)"
+        } else {
+            preview
+        }
+    );
+    println!("width: {} columns", tabbar::display_width(preview));
+}
+
+/// The line Herdr would show, rendered from the snapshots on disk.
+///
+/// Unlike `tabbar`, this never starts a refresh: a preview must not trigger the
+/// implicit query (C1). A quorgi config this build cannot read leaves the preview
+/// empty and says why on stderr; it does not stop the Herdr entry from being written.
+fn preview_line() -> String {
+    let paths = Paths::from_env();
+    let config = match config::load(&paths.config_file(), PROVIDER_IDS) {
+        Ok(Some(config)) => config,
+        Ok(None) => return String::new(),
+        Err(error) => {
+            eprintln!("hint: preview unavailable: {error}");
+            return String::new();
+        }
+    };
+
+    let store = SnapshotStore::new(paths.snapshots_dir());
+    let accounts = tabbar_accounts(&config);
+    let snapshots: Vec<Option<Snapshot>> = accounts
+        .iter()
+        .map(|account| store.load(&account.id))
+        .collect();
+    let entries: Vec<tabbar::Entry<'_>> = accounts
+        .iter()
+        .zip(&snapshots)
+        .map(|(account, snapshot)| tabbar::Entry {
+            label: &account.label,
+            provider: account.provider.as_str(),
+            snapshot: snapshot.as_ref(),
+            ttl_secs: policy(&config, account).map(|policy| policy.ttl_secs),
+        })
+        .collect();
+
+    tabbar::render(&entries, &config.tabbar, Timestamp::now())
+}
+
+/// Asks the running Herdr server to reload `config.toml`, returning its complaint.
+///
+/// `QUORGI_HERDR` names the executable to invoke, which lets tests observe the call
+/// without a live server; it defaults to `herdr` from PATH.
+fn reload() -> Result<(), String> {
+    let program = non_empty_var("QUORGI_HERDR").unwrap_or_else(|| OsString::from("herdr"));
+    let output = std::process::Command::new(&program)
+        .args(["server", "reload-config"])
+        .output()
+        .map_err(|error| format!("cannot run {}: {error}", program.to_string_lossy()))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        Err(format!(
+            "{} exited with {}",
+            program.to_string_lossy(),
+            output.status
+        ))
+    } else {
+        Err(detail.to_string())
+    }
 }
 
 /// Starts one detached refresh per account the printed line cannot answer for.

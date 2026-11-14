@@ -419,6 +419,11 @@ fn column_width(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
+/// The display columns `text` occupies, in the same units [`render`] budgets.
+pub fn display_width(text: &str) -> usize {
+    column_width(text)
+}
+
 /// The final guarantee: never wider than the budget, in display columns.
 ///
 /// Only a legal line can reach here, so only a pathological short name — one wider

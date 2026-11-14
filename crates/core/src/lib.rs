@@ -17,6 +17,7 @@ pub mod lock;
 pub mod normalise;
 pub mod paths;
 pub mod redact;
+pub mod setup;
 pub mod state;
 pub mod store;
 pub mod tabbar;
