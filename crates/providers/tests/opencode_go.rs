@@ -326,7 +326,7 @@ fn fields_outside_the_contract_do_not_become_windows_or_values() {
         "the extra daily window is not part of the documented contract"
     );
     assert!(observation.plan.is_none(), "no plan name is invented");
-    assert!(observation.balance.is_none());
+    assert!(observation.balances.is_empty());
     assert!(observation.reset_cards.is_none());
     assert!(observation.source_time.is_none());
 }

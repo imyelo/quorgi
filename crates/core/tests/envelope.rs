@@ -13,7 +13,7 @@ fn snapshot(observed_at: Option<Timestamp>) -> Snapshot {
         status: Status::Unavailable,
         plan: None,
         windows: Vec::new(),
-        balance: None,
+        balances: Vec::new(),
         reset_cards: None,
         observed_at,
         source_time: None,

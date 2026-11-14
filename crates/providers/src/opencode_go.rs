@@ -317,7 +317,7 @@ fn normalise(response: UsageResponse) -> Observation {
         // The endpoint is not known to report these, so nothing is invented for them.
         plan: None,
         windows,
-        balance: None,
+        balances: Vec::new(),
         reset_cards: None,
         source_time: None,
     }

@@ -1,0 +1,20 @@
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "id": 7,
+    "username": "operator",
+    "display_name": "operator",
+    "role": 1,
+    "status": 1,
+    "email": "",
+    "group": "default",
+    "quota": 2500000,
+    "used_quota": 1200000,
+    "request_count": 812,
+    "aff_code": "synthetic",
+    "aff_count": 0,
+    "aff_quota": 0,
+    "inviter_id": 1
+  }
+}

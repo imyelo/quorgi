@@ -135,7 +135,7 @@ fn a_full_response_becomes_windows_balance_and_cards() {
     assert_eq!(secondary.duration_secs, Some(604_800));
     assert_eq!(secondary.resets_at, Some(at("2026-11-13T12:00:00Z")));
 
-    let balance = snapshot.balance.as_ref().expect("balance");
+    let balance = snapshot.balances.first().expect("balance");
     assert_eq!(balance.value, 12.5);
     assert_eq!(balance.unit, Unit::Credits);
 
@@ -224,7 +224,7 @@ fn a_null_plan_leaves_plan_empty_and_data_intact() {
     assert_eq!(run.snapshot.status, Status::Ok);
     assert!(run.snapshot.plan.is_none());
     assert_eq!(run.snapshot.windows.len(), 2);
-    assert!(run.snapshot.balance.is_some());
+    assert!(!run.snapshot.balances.is_empty());
 }
 
 // ADP-05
@@ -243,7 +243,7 @@ fn a_null_rate_limit_means_no_windows_but_keeps_the_rest() {
     let run = run("ok-null-rate-limit");
 
     assert!(run.snapshot.windows.is_empty());
-    assert!(run.snapshot.balance.is_some());
+    assert!(!run.snapshot.balances.is_empty());
     assert_eq!(
         run.snapshot.reset_cards.as_ref().map(|cards| cards.count),
         Some(2)
@@ -303,7 +303,7 @@ fn unlimited_credits_suppress_the_balance() {
     let run = run("ok-unlimited");
 
     assert_eq!(run.snapshot.status, Status::Ok);
-    assert!(run.snapshot.balance.is_none());
+    assert!(run.snapshot.balances.is_empty());
 }
 
 // ADP-12
@@ -311,7 +311,7 @@ fn unlimited_credits_suppress_the_balance() {
 fn null_credits_leave_no_balance() {
     let run = run("ok-null-credits");
 
-    assert!(run.snapshot.balance.is_none());
+    assert!(run.snapshot.balances.is_empty());
     assert_eq!(run.snapshot.windows.len(), 2);
 }
 
@@ -320,17 +320,17 @@ fn null_credits_leave_no_balance() {
 fn credit_values_are_kept_exactly() {
     let small = run("ok-unit-small");
     assert_eq!(
-        small.snapshot.balance.as_ref().map(|balance| balance.value),
+        small.snapshot.balances.first().map(|balance| balance.value),
         Some(0.001)
     );
 
     let large = run("ok-unit-large");
     assert_eq!(
-        large.snapshot.balance.as_ref().map(|balance| balance.value),
+        large.snapshot.balances.first().map(|balance| balance.value),
         Some(1_500_000_000.0)
     );
     assert_eq!(
-        large.snapshot.balance.as_ref().map(|balance| &balance.unit),
+        large.snapshot.balances.first().map(|balance| &balance.unit),
         Some(&Unit::Credits)
     );
 }
@@ -539,7 +539,7 @@ fn an_empty_response_is_a_successful_empty_snapshot() {
 
     assert_eq!(run.snapshot.status, Status::Ok);
     assert!(run.snapshot.windows.is_empty());
-    assert!(run.snapshot.balance.is_none());
+    assert!(run.snapshot.balances.is_empty());
     assert!(run.snapshot.reset_cards.is_none());
     assert_eq!(run.replay.requests().len(), 1);
 }
@@ -571,7 +571,7 @@ fn numeric_fields_sent_as_strings_are_read_as_numbers() {
     assert_eq!(secondary.used_percent, Some(71.0));
 
     assert_eq!(
-        snapshot.balance.as_ref().map(|balance| balance.value),
+        snapshot.balances.first().map(|balance| balance.value),
         Some(12.5),
         "a string balance is the balance"
     );

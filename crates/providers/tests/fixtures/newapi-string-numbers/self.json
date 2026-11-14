@@ -1,0 +1,11 @@
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "id": 9,
+    "username": "operator",
+    "group": "default",
+    "quota": "1500000",
+    "used_quota": "0"
+  }
+}

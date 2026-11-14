@@ -1,0 +1,9 @@
+synthetic = true
+shape = "shapes inferred from public documentation, not a live capture"
+note = "HTTP 403 with the provider's missing-user-id wording; NewAPI answers this for a wrong or absent New-Api-User"
+referenced_by = ["NEW-11"]
+
+[[response]]
+path = "/api/user/self"
+status = 403
+body = "self.json"

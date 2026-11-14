@@ -1,0 +1,14 @@
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "version": "v0.9.0",
+    "start_time": 1731000000,
+    "email_verification": false,
+    "github_oauth": false,
+    "quota_per_unit": 500000,
+    "display_in_currency": true,
+    "top_up_link": "",
+    "docs_link": ""
+  }
+}

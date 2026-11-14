@@ -1,0 +1,9 @@
+synthetic = true
+shape = "shapes inferred from public documentation, not a live capture"
+note = "the account record is refused with HTTP 401; the message is the body's own wording"
+referenced_by = ["NEW-10"]
+
+[[response]]
+path = "/api/user/self"
+status = 401
+body = "self.json"

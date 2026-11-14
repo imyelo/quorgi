@@ -24,7 +24,7 @@ const NO_SECRETS: &str = "/nonexistent/quorgi-test-secrets.toml";
 const CONFIG: &str = "/nonexistent/quorgi-test/config.toml";
 
 /// The providers this slice still registers without implementing.
-const UNIMPLEMENTED: &[&str] = &["newapi", "magpie"];
+const UNIMPLEMENTED: &[&str] = &["magpie"];
 
 fn now() -> Timestamp {
     "2026-11-14T00:00:00Z".parse().expect("timestamp")
@@ -107,7 +107,10 @@ fn an_unregistered_id_is_still_rejected_and_the_error_names_the_known_ones() {
     let message = error.to_string();
 
     assert!(message.contains("nonexistent"), "message: {message}");
-    for id in UNIMPLEMENTED {
+    // Every id this build accepts is named, not just the stubbed ones: once the last
+    // stub is implemented this assertion must still mean something.
+    for id in PROVIDER_IDS {
+        let id = *id;
         assert!(message.contains(id), "{id} missing from: {message}");
     }
 }
@@ -153,7 +156,7 @@ fn an_unimplemented_provider_shows_unavailable_and_asks_for_nothing() {
 #[test]
 fn the_registry_hands_a_stub_account_to_its_own_module() {
     let scenario = Scenario::load("ok-full");
-    let account = with_provider(&scenario.account(), "newapi");
+    let account = with_provider(&scenario.account(), "magpie");
     let replay = Replay::new(Vec::new());
 
     let outcome = registry_fetch(&account, &replay);

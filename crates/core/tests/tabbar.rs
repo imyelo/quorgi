@@ -42,7 +42,7 @@ fn snapshot(account: &str, status: Status, windows: Vec<Window>) -> Snapshot {
         status,
         plan: None,
         windows,
-        balance: None,
+        balances: Vec::new(),
         reset_cards: None,
         observed_at: Some(at("2026-11-13T00:10:00Z")),
         source_time: None,
@@ -228,17 +228,17 @@ fn the_plan_token_is_the_provider_plan_name_and_absent_is_empty() {
 #[test]
 fn the_balance_token_keeps_the_original_unit() {
     let mut credits = codex("codex-main");
-    credits.balance = Some(Balance {
+    credits.balances = vec![Balance {
         value: 12.5,
         unit: Unit::Credits,
-    });
+    }];
     let mut money = codex("relay");
-    money.balance = Some(Balance {
+    money.balances = vec![Balance {
         value: 12.4,
         unit: Unit::Usd {
             currency: "USD".to_string(),
         },
-    });
+    }];
 
     assert_eq!(
         line(
@@ -532,10 +532,10 @@ fn a_snapshot_error_never_reaches_the_line() {
 #[test]
 fn an_amount_that_is_not_finite_does_not_become_a_number() {
     let mut main = codex("codex-main");
-    main.balance = Some(Balance {
+    main.balances = vec![Balance {
         value: f64::INFINITY,
         unit: Unit::Credits,
-    });
+    }];
 
     assert_eq!(
         line(
@@ -549,17 +549,17 @@ fn an_amount_that_is_not_finite_does_not_become_a_number() {
 #[test]
 fn the_balance_uses_its_own_unit_and_never_invents_one() {
     let mut unknown = codex("codex-main");
-    unknown.balance = Some(Balance {
+    unknown.balances = vec![Balance {
         value: 7.0,
         unit: Unit::Unknown,
-    });
+    }];
     let mut other_money = codex("relay");
-    other_money.balance = Some(Balance {
+    other_money.balances = vec![Balance {
         value: 3.5,
         unit: Unit::Usd {
             currency: "CHF".to_string(),
         },
-    });
+    }];
 
     assert_eq!(
         line(

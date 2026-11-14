@@ -1,0 +1,14 @@
+synthetic = true
+shape = "shapes inferred from public documentation, not a live capture"
+note = "a status answer with no divisor at all, which is the one number the balance needs"
+referenced_by = ["NEW-08"]
+
+[[response]]
+path = "/api/user/self"
+status = 200
+body = "self.json"
+
+[[response]]
+path = "/api/status"
+status = 200
+body = "status.json"

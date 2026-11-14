@@ -88,7 +88,7 @@ fn an_unrefreshed_account_has_exactly_the_contract_shape() {
             "\"status\":\"unavailable\",",
             "\"plan\":null,",
             "\"windows\":[],",
-            "\"balance\":null,",
+            "\"balances\":[],",
             "\"reset_cards\":null,",
             "\"observed_at\":null,",
             "\"source_time\":null,",

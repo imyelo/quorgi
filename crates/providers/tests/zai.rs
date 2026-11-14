@@ -163,7 +163,7 @@ fn a_full_response_becomes_provider_named_windows() {
     );
 
     assert!(
-        snapshot.balance.is_none(),
+        snapshot.balances.is_empty(),
         "the quota endpoint reports no balance, so none is invented"
     );
     assert!(snapshot.reset_cards.is_none());
@@ -527,7 +527,7 @@ fn an_empty_or_missing_window_list_is_an_ok_empty_observation() {
 
         assert_eq!(run.snapshot.status, Status::Ok, "{body}");
         assert!(run.snapshot.windows.is_empty(), "{body}");
-        assert!(run.snapshot.balance.is_none(), "{body}");
+        assert!(run.snapshot.balances.is_empty(), "{body}");
         assert!(run.snapshot.reset_cards.is_none(), "{body}");
         assert!(run.snapshot.plan.is_none(), "{body}");
         assert_eq!(run.requests().len(), 1, "{body}");

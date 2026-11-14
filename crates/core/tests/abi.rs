@@ -22,7 +22,7 @@ const ACCOUNT_KEYS: [&str; 12] = [
     "status",
     "plan",
     "windows",
-    "balance",
+    "balances",
     "reset_cards",
     "observed_at",
     "source_time",
@@ -101,10 +101,10 @@ fn snapshot() -> Snapshot {
                 remaining_percent: None,
             },
         ],
-        balance: Some(Balance {
+        balances: vec![Balance {
             value: 12.5,
             unit: Unit::Credits,
-        }),
+        }],
         reset_cards: Some(ResetCards {
             count: 2,
             cards: Some(vec![

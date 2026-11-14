@@ -436,7 +436,7 @@ fn normalise(usage: UsageResponse, now: Timestamp) -> Observation {
     Observation {
         plan: usage.plan_type,
         windows,
-        balance: balance(usage.credits.as_ref()),
+        balances: balances(usage.credits.as_ref()),
         reset_cards: reset_cards(usage.rate_limit_reset_credits.as_ref()),
         source_time: usage.as_of.as_deref().and_then(parse_timestamp),
     }
@@ -501,15 +501,21 @@ fn unknown_unit(value: Option<f64>) -> Option<Amount> {
     })
 }
 
-fn balance(credits: Option<&Credits>) -> Option<Balance> {
-    let credits = credits?;
+fn balances(credits: Option<&Credits>) -> Vec<Balance> {
+    let Some(credits) = credits else {
+        return Vec::new();
+    };
     if credits.unlimited == Some(true) {
-        return None;
+        return Vec::new();
     }
-    credits.balance.map(|value| Balance {
-        value,
-        unit: Unit::Credits,
-    })
+    credits
+        .balance
+        .map(|value| Balance {
+            value,
+            unit: Unit::Credits,
+        })
+        .into_iter()
+        .collect()
 }
 
 fn reset_cards(reset_credits: Option<&ResetCredits>) -> Option<ResetCards> {

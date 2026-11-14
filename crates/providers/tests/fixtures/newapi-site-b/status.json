@@ -1,0 +1,10 @@
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "version": "v0.8.7",
+    "quota_per_unit": 100000,
+    "currency": "CNY",
+    "display_in_currency": true
+  }
+}

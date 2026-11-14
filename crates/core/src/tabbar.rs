@@ -110,7 +110,7 @@ struct Account<'a> {
     short: String,
     provider: &'a str,
     plan: String,
-    balance: String,
+    balances: String,
     reset: String,
     /// `~` when the snapshot is stale and `show_stale` allows it, else empty.
     stale: &'static str,
@@ -148,7 +148,7 @@ impl<'a> Account<'a> {
             short: short_name(entry.label),
             provider: entry.provider,
             plan: snapshot.plan.as_deref().map(redact).unwrap_or_default(),
-            balance: balance(snapshot.balance.as_ref()),
+            balances: balances(&snapshot.balances),
             reset: reset(snapshot, now),
             stale,
             suffix,
@@ -165,7 +165,7 @@ impl<'a> Account<'a> {
             short: &self.short,
             provider: self.provider,
             plan: &self.plan,
-            balance: &self.balance,
+            balances: &self.balances,
             reset: &self.reset,
             stale: self.stale,
             snapshot: self.snapshot,
@@ -205,7 +205,7 @@ struct Tokens<'a> {
     short: &'a str,
     provider: &'a str,
     plan: &'a str,
-    balance: &'a str,
+    balances: &'a str,
     reset: &'a str,
     stale: &'a str,
     snapshot: &'a Snapshot,
@@ -221,7 +221,7 @@ impl Tokens<'_> {
             "primary.left" => window_field(primary_window(self.snapshot), Field::Left),
             "primary.used" => window_field(primary_window(self.snapshot), Field::Used),
             "tight.left" => window_field(tight_window(self.snapshot), Field::Left),
-            "balance" => self.balance.to_string(),
+            "balance" => self.balances.to_string(),
             "reset" => self.reset.to_string(),
             "plan" => self.plan.to_string(),
             "stale" => self.stale.to_string(),
@@ -330,27 +330,26 @@ fn reset(snapshot: &Snapshot, now: Timestamp) -> String {
     }
 }
 
-/// The balance in the unit the provider stated. A currency is a unit, so it is
-/// printed with its own sign; an unknown unit keeps the number and nothing else.
-fn balance(balance: Option<&Balance>) -> String {
-    let Some(balance) = balance else {
-        return String::new();
-    };
-    if !balance.value.is_finite() {
-        return String::new();
-    }
-
-    match &balance.unit {
-        Unit::Usd { currency } => match symbol(currency) {
-            Some(symbol) => format!("{symbol}{:.2}", balance.value),
-            None => format!("{:.2} {currency}", balance.value),
-        },
-        Unit::Credits => format!("{} credits", plain(balance.value)),
-        Unit::Tokens => format!("{} tokens", plain(balance.value)),
-        Unit::Requests => format!("{} requests", plain(balance.value)),
-        Unit::Searches => format!("{} searches", plain(balance.value)),
-        Unit::Unknown => plain(balance.value),
-    }
+/// The balances in the units the provider stated, one per currency, joined in the
+/// order the provider gave them. A currency is a unit, so it prints with its own sign;
+/// an unknown unit keeps the number and nothing else.
+fn balances(balances: &[Balance]) -> String {
+    balances
+        .iter()
+        .filter(|balance| balance.value.is_finite())
+        .map(|balance| match &balance.unit {
+            Unit::Usd { currency } => match symbol(currency) {
+                Some(symbol) => format!("{symbol}{:.2}", balance.value),
+                None => format!("{:.2} {currency}", balance.value),
+            },
+            Unit::Credits => format!("{} credits", plain(balance.value)),
+            Unit::Tokens => format!("{} tokens", plain(balance.value)),
+            Unit::Requests => format!("{} requests", plain(balance.value)),
+            Unit::Searches => format!("{} searches", plain(balance.value)),
+            Unit::Unknown => plain(balance.value),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// The sign of the currencies one is likely to meet; anything else keeps its code.

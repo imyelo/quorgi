@@ -165,7 +165,7 @@ fn observed(now: Timestamp) -> Observation {
             used_percent: Some(42.0),
             remaining_percent: Some(58.0),
         }],
-        balance: None,
+        balances: Vec::new(),
         reset_cards: None,
         source_time: None,
     }

@@ -48,10 +48,10 @@ fn snapshot(account: &Account, plan: &str, observed_epoch: i64) -> Snapshot {
             used_percent: Some(42.0),
             remaining_percent: Some(58.0),
         }],
-        balance: Some(Balance {
+        balances: vec![Balance {
             value: 12.5,
             unit: Unit::Credits,
-        }),
+        }],
         reset_cards: Some(ResetCards {
             count: 1,
             cards: Some(vec![ResetCard {

@@ -1,0 +1,12 @@
+{
+  "success": true,
+  "message": "",
+  "data": {
+    "id": 12,
+    "username": "site-a-owner",
+    "display_name": "site-a-owner",
+    "group": "default",
+    "quota": 750000,
+    "used_quota": 250000
+  }
+}
