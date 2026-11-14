@@ -5,9 +5,10 @@
 //! mention credential paths, and those must not reach a terminal or a log.
 
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use toml_edit::{Document, Item, Table, Value};
+use toml_edit::{ArrayOfTables, Document, DocumentMut, InlineTable, Item, Table, Value, value};
 
 use crate::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
 
@@ -298,6 +299,130 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
         accounts,
         providers: parse_providers(text, path, &document)?,
     })
+}
+
+/// A validated account to append, in the flat terms a command has after it has
+/// checked the provider, the credential shape and the option vocabulary.
+///
+/// It carries plain values rather than a `toml_edit::Table` so the caller does not
+/// need the editor dependency, and so there is exactly one place where an account
+/// becomes TOML.
+#[derive(Debug, Clone)]
+pub struct NewAccount<'a> {
+    pub id: &'a str,
+    pub provider: &'a str,
+    pub label: &'a str,
+    pub credential: CredentialRef,
+    /// `options` keys and values, in the order the user gave them.
+    pub options: &'a [(String, String)],
+    pub enabled: bool,
+}
+
+/// Appends one account to config text, leaving every existing byte alone.
+///
+/// `toml_edit` rewrites only the syntax tree it was asked to change, so comments,
+/// blank lines and the user's own key order outside the insertion survive a
+/// roundtrip. The returned text still has to be parsed and validated by the caller:
+/// this function guarantees structure, not that the provider exists or that an id is
+/// unique.
+pub fn append_account(
+    text: &str,
+    path: &Path,
+    account: &NewAccount<'_>,
+) -> Result<String, ConfigError> {
+    let mut document: DocumentMut = text.parse().map_err(|error: toml_edit::TomlError| {
+        let offset = error.span().map(|span| span.start).unwrap_or(0);
+        ConfigError {
+            path: path.to_path_buf(),
+            line: line_of(text, offset),
+            field: "<toml syntax>".to_string(),
+            detail: error.message().to_string(),
+        }
+    })?;
+
+    if document.get("accounts").is_none() {
+        document.insert("accounts", Item::ArrayOfTables(ArrayOfTables::new()));
+    }
+
+    let span = document.get("accounts").and_then(item_span);
+    let Some(tables) = document
+        .get_mut("accounts")
+        .and_then(Item::as_array_of_tables_mut)
+    else {
+        return Err(invalid(
+            text,
+            path,
+            "accounts",
+            span,
+            "expected an array of tables (`[[accounts]]`)",
+        ));
+    };
+
+    let mut table = account_table(account);
+    if !text.trim().is_empty() {
+        // Keep the insertion readable and make it provable in a test: every byte of
+        // the old document is still a prefix, and the new block starts on a fresh line.
+        table.decor_mut().set_prefix("\n");
+    }
+    tables.push(table);
+
+    Ok(document.to_string())
+}
+
+/// Replaces `path` with `text` through a temporary sibling and a rename.
+///
+/// A reader sees either the previous document or the complete new one. The parent
+/// directory is created when it does not exist; the secret store is never touched.
+pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the config path has no valid file name",
+        ));
+    };
+
+    crate::atomic::write(directory, name, text.as_bytes())
+}
+
+fn account_table(account: &NewAccount<'_>) -> Table {
+    let mut table = Table::new();
+    table.insert("id", value(account.id));
+    table.insert("provider", value(account.provider));
+    table.insert("label", value(account.label));
+
+    let mut credential = InlineTable::new();
+    credential.insert("kind", Value::from(kind_name(account.credential.kind)));
+    if let Some(name) = account.credential.name.as_deref() {
+        credential.insert("name", Value::from(name));
+    }
+    table.insert("credential", Item::Value(Value::InlineTable(credential)));
+
+    if !account.options.is_empty() {
+        let mut options = InlineTable::new();
+        for (key, setting) in account.options {
+            options.insert(key, Value::from(setting.as_str()));
+        }
+        table.insert("options", Item::Value(Value::InlineTable(options)));
+    }
+
+    if !account.enabled {
+        table.insert("enabled", value(false));
+    }
+
+    table
+}
+
+fn kind_name(kind: CredentialKind) -> &'static str {
+    match kind {
+        CredentialKind::Env => "env",
+        CredentialKind::Secret => "secret",
+        CredentialKind::File => "file",
+        CredentialKind::None => "none",
+    }
 }
 
 /// Parses `[providers.<id>]` sections. Absent sections, and absent fields inside
@@ -1223,5 +1348,126 @@ provider = "codex"
     #[test]
     fn text_that_does_not_parse_has_nothing_to_enumerate() {
         assert!(super::unknown_fields("[[accounts]", PROVIDERS, options_of).is_empty());
+    }
+
+    fn new_account(id: &str) -> (String, String, Vec<(String, String)>) {
+        (
+            id.to_string(),
+            "codex".to_string(),
+            vec![(
+                "base_url".to_string(),
+                "https://relay.example.com".to_string(),
+            )],
+        )
+    }
+
+    #[test]
+    fn appending_an_account_keeps_every_existing_byte() {
+        let text = concat!(
+            "# written by hand\n",
+            "\n",
+            "[tabbar]\n",
+            "trigger_refresh = false\n",
+            "\n",
+            "[[accounts]]\n",
+            "provider = \"codex\" # provider first, deliberately\n",
+            "id = \"codex-work\"\n",
+        );
+        let (id, provider, options) = new_account("codex-new");
+
+        let updated = super::append_account(
+            text,
+            config_path(),
+            &super::NewAccount {
+                id: &id,
+                provider: &provider,
+                label: "Codex New",
+                credential: crate::domain::CredentialRef {
+                    kind: CredentialKind::File,
+                    name: Some("/tmp/auth.json".to_string()),
+                },
+                options: &options,
+                enabled: true,
+            },
+        )
+        .expect("appended");
+
+        assert!(
+            updated.starts_with(text),
+            "the original document must survive byte for byte:\n{updated}"
+        );
+
+        let config = parse(&updated, config_path(), PROVIDERS).expect("valid config");
+        let ids: Vec<&str> = config
+            .accounts
+            .iter()
+            .map(|account| account.id.as_str())
+            .collect();
+        assert_eq!(ids, ["codex-work", "codex-new"]);
+        assert_eq!(config.accounts[0].provider.as_str(), "codex");
+        assert_eq!(config.accounts[1].label, "Codex New");
+        assert_eq!(
+            config.accounts[1].credential.name.as_deref(),
+            Some("/tmp/auth.json")
+        );
+        assert_eq!(
+            config.accounts[1].option_text("base_url").as_deref(),
+            Some("https://relay.example.com")
+        );
+    }
+
+    #[test]
+    fn appending_to_an_empty_file_creates_the_first_account() {
+        let (id, provider, options) = new_account("codex-new");
+
+        let updated = super::append_account(
+            "",
+            config_path(),
+            &super::NewAccount {
+                id: &id,
+                provider: &provider,
+                label: &id,
+                credential: crate::domain::CredentialRef {
+                    kind: CredentialKind::None,
+                    name: None,
+                },
+                options: &options,
+                enabled: true,
+            },
+        )
+        .expect("appended");
+
+        assert!(updated.starts_with("[[accounts]]\n"), "{updated}");
+        let config = parse(&updated, config_path(), PROVIDERS).expect("valid config");
+        assert_eq!(config.accounts.len(), 1);
+        assert_eq!(config.accounts[0].credential.kind, CredentialKind::None);
+    }
+
+    #[test]
+    fn appending_after_other_sections_leaves_their_order_alone() {
+        let text = "[tabbar]\nformat = \"{short}\"\n";
+        let (id, provider, options) = new_account("codex-new");
+
+        let updated = super::append_account(
+            text,
+            config_path(),
+            &super::NewAccount {
+                id: &id,
+                provider: &provider,
+                label: &id,
+                credential: crate::domain::CredentialRef {
+                    kind: CredentialKind::None,
+                    name: None,
+                },
+                options: &options,
+                enabled: true,
+            },
+        )
+        .expect("appended");
+
+        assert!(updated.starts_with(text), "{updated}");
+        let config = parse(&updated, config_path(), PROVIDERS).expect("valid config");
+        assert_eq!(config.tabbar.format, "{short}");
+        assert_eq!(config.accounts.len(), 1);
     }
 }

@@ -6,6 +6,7 @@
 //! one OS lock per account, a minimum interval, a TTL and a failure backoff. It also
 //! holds the tab bar's one implicit query: a stale line starts a detached refresh.
 
+pub mod accounts;
 pub mod clock;
 pub mod config;
 pub mod coordinator;
