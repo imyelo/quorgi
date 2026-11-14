@@ -41,7 +41,8 @@ pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
 pub enum Trigger {
     /// `get`: refresh only when the data is old enough and the interval allows it.
     Implicit,
-    /// `refresh`: always attempt, unless the minimum interval says otherwise.
+    /// `refresh`: a person saying "now". Bypasses both the interval and the backoff;
+    /// only the account lock can stop it.
     Explicit,
 }
 
@@ -211,10 +212,20 @@ fn gates_open(
         return true;
     };
 
+    // After a failure, a person asking again is asking "did my fix work": waiting out the
+    // interval (ten minutes for NewAPI) to find out is the wrong trade, so a failed last
+    // attempt lets an explicit refresh through. After a success the interval still holds,
+    // which is what keeps two people refreshing from doubling the load. The lock still
+    // serialises both cases.
+    if trigger == Trigger::Explicit {
+        return recorded.last_failure_at.is_some()
+            || recorded.interval_elapsed(now, policy.min_interval_secs);
+    }
+
     if !recorded.interval_elapsed(now, policy.min_interval_secs) {
         return false;
     }
-    if trigger == Trigger::Implicit && recorded.is_backing_off(now) {
+    if recorded.is_backing_off(now) {
         return false;
     }
 

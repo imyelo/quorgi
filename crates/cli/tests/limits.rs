@@ -121,16 +121,14 @@ fn min_interval_secs_override_decides_whether_a_second_refresh_requests() {
     assert_eq!(first.code, 0, "stderr: {}", first.stderr);
     let hits_after_first = server.hits();
 
+    // After a success the interval holds for explicit refreshes too (C33), so it does
+    // not request again; an implicit get in the same window is suppressed as well.
     let second = run(throttled.path(), &["refresh", "--json"]);
-    assert_eq!(
-        second.code, 0,
-        "a refresh suppressed by the interval is not a failure: {}",
-        second.stderr
-    );
+    assert_eq!(second.code, 0, "stderr: {}", second.stderr);
     assert_eq!(
         server.hits(),
         hits_after_first,
-        "the default interval suppresses the second refresh"
+        "a successful recent refresh holds the interval"
     );
     assert_eq!(envelope(&second)["accounts"][0]["status"], "ok");
 }

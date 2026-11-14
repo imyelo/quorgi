@@ -303,7 +303,11 @@ fn crd_05_an_explicit_refresh_inside_the_interval_is_not_a_failure() {
     let outcome = harness.run(&account, Trigger::Explicit, limits, Response::Ok);
 
     assert!(matches!(outcome, Outcome::Reused(_)));
-    assert_eq!(harness.calls(), 1, "the interval suppresses the request");
+    assert_eq!(
+        harness.calls(),
+        1,
+        "after a success the interval still holds, even for an explicit refresh"
+    );
     assert_eq!(snapshot_of(&outcome).status, Status::Ok);
 }
 
@@ -491,4 +495,26 @@ fn crd_08_backoff_stops_growing_at_thirty_minutes() {
         next.as_second() - recorded.last_attempt_at.unwrap().as_second(),
         1_800
     );
+}
+
+// C33: after a failure, a person asking again should not wait out the interval.
+#[test]
+fn crd_05b_an_explicit_refresh_after_a_failure_ignores_the_interval() {
+    let harness = Harness::new(T0);
+    let account = account();
+    let limits = RefreshPolicy::new(600, 1800);
+
+    harness.run(
+        &account,
+        Trigger::Implicit,
+        limits,
+        Response::Failed(Status::Unauthenticated),
+    );
+    harness.at("2026-11-13T00:00:05Z");
+
+    let outcome = harness.run(&account, Trigger::Explicit, limits, Response::Ok);
+
+    assert!(matches!(outcome, Outcome::Refreshed(_)));
+    assert_eq!(harness.calls(), 2, "a failed last attempt lets it through");
+    assert_eq!(snapshot_of(&outcome).status, Status::Ok);
 }
