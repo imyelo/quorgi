@@ -41,7 +41,9 @@ fn window(name: &str, left: f64) -> Window {
         duration_secs: Some(18_000),
         anchor: None,
         starts_at: None,
-        resets_at: Some(Timestamp::now() + jiff::SignedDuration::from_secs(3_600)),
+        // Not an exact minute: the pane and the `get` comparison run a moment apart,
+        // and a countdown that lands on 1h0m in one run becomes 59m59s in the other.
+        resets_at: Some(Timestamp::now() + jiff::SignedDuration::from_secs(4_537)),
         expires_at: None,
         used: None,
         limit: None,
