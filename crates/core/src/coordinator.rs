@@ -39,10 +39,12 @@ pub const REFRESH_TIMEOUT: Duration = Duration::from_secs(8);
 /// What asked for the refresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Trigger {
-    /// `get`: refresh only when the data is old enough and the interval allows it.
+    /// `get`, the tab bar and opening the pane: refresh only when the data is old
+    /// enough and the interval and backoff allow it.
     Implicit,
-    /// `refresh`: a person saying "now". Bypasses both the interval and the backoff;
-    /// only the account lock can stop it.
+    /// `refresh` and the pane's `r`: a person saying "now". A successful last attempt
+    /// still holds the minimum interval; after a failure both the interval and the
+    /// backoff are bypassed. Only the account lock can stop it then.
     Explicit,
 }
 

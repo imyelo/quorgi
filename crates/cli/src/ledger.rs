@@ -24,8 +24,8 @@ use quorgi_core::normalise::{format_age, format_countdown, format_percent, statu
 use quorgi_core::redact::redact;
 
 use crate::pane::{
-    Entry, View, balance_text, dim, empty_note, fit_cells, groups, plural, provider_name, tier,
-    width_of,
+    Entry, View, balance_text, dim, empty_note, fit_cells, groups, provider_name, reset_cards_text,
+    tier, width_of,
 };
 
 // --- the table ---------------------------------------------------------------
@@ -160,10 +160,9 @@ enum Body {
     Bare,
     /// `no windows reported`, `no data: <status>` or `not refreshed yet`.
     Note(String),
-    /// `resets  2 cards`.
+    /// `resets  3 cards · expires 12-22`: the count and the day the cards lapse on,
+    /// on the one line the label already opens.
     Cards(String),
-    /// `expires  11-16, 11-13`, the value aligned with the count above it.
-    Expires(String),
 }
 
 /// A word in the state row. The marker is the account's state; the age is how old
@@ -274,7 +273,6 @@ fn table_row(body: &Body, entry: &Entry<'_>, identity: bool, starred: bool) -> V
             lines.push(row.line());
         }
         Body::Cards(text) => lines.push(note_row("resets", text)),
-        Body::Expires(text) => lines.push(note_row("expires", text)),
     }
 
     lines
@@ -399,17 +397,7 @@ fn bodies(entry: &Entry<'_>, now: Timestamp, display: &DisplayConfig) -> Vec<Bod
                 .as_ref()
                 .filter(|cards| cards.count > 0)
             {
-                bodies.push(Body::Cards(plural(cards.count as usize, "card")));
-                let expires: Vec<String> = cards
-                    .cards
-                    .iter()
-                    .flatten()
-                    .filter_map(|card| card.expires_at)
-                    .map(|at| at.strftime("%m-%d").to_string())
-                    .collect();
-                if !expires.is_empty() {
-                    bodies.push(Body::Expires(expires.join(", ")));
-                }
+                bodies.push(Body::Cards(reset_cards_text(cards)));
             }
         }
     }
@@ -576,8 +564,10 @@ fn stacked_row(body: &Body) -> Vec<Line<'static>> {
             vec![row.line()]
         }
         Body::Note(text) => vec![indented(text)],
-        Body::Cards(text) => vec![indented_note("resets", text)],
-        Body::Expires(text) => vec![indented_note("expires", text)],
+        // One line, as in the table: the label runs into its words rather than holding
+        // the name column open, which is the difference between a date list that fits
+        // and one cut in half.
+        Body::Cards(text) => vec![indented(&format!("resets  {text}"))],
     }
 }
 
@@ -594,14 +584,6 @@ fn indented_state(marks: &[Mark]) -> Line<'static> {
         row.write(&mark.text, mark_style(mark));
     }
 
-    row.line()
-}
-
-fn indented_note(label: &str, value: &str) -> Line<'static> {
-    let mut row = Row::new();
-    row.cell(STACK_INDENT, STACK_NAME_CELLS, label, dim());
-    row.pad(STACK_VALUE_AT);
-    row.write(value, dim());
     row.line()
 }
 
@@ -847,6 +829,23 @@ mod tests {
             snapshot: Some(snapshot),
             ttl_secs: Some(300),
             refreshing: false,
+        }
+    }
+
+    /// The reset cards of a snapshot: `count` cards, each lapsing that many seconds
+    /// after [`NOW`], or undated. `None` is a detail list the loop never got.
+    fn reset_cards(count: u32, offsets: Option<&[Option<i64>]>) -> ResetCards {
+        ResetCards {
+            count,
+            cards: offsets.map(|offsets| {
+                offsets
+                    .iter()
+                    .map(|offset| ResetCard {
+                        expires_at: offset.and_then(|at| Timestamp::from_second(NOW + at).ok()),
+                        status: "available".to_string(),
+                    })
+                    .collect()
+            }),
         }
     }
 
@@ -1252,30 +1251,107 @@ mod tests {
     }
 
     #[test]
-    fn reset_cards_count_and_dates_hang_under_the_label_column() {
+    fn reset_cards_count_and_dates_share_one_line() {
         let mut snapshot = snapshot("codex-main", "codex");
         snapshot.windows.clear();
-        snapshot.reset_cards = Some(ResetCards {
-            count: 2,
-            cards: Some(vec![
-                ResetCard {
-                    expires_at: Timestamp::from_second(NOW + 86_400).ok(),
-                    status: "available".to_string(),
-                },
-                ResetCard {
-                    expires_at: Timestamp::from_second(NOW + 7 * 86_400).ok(),
-                    status: "available".to_string(),
-                },
-            ]),
-        });
+        snapshot.reset_cards = Some(reset_cards(2, Some(&[Some(86_400), Some(7 * 86_400)])));
         let entries = [entry("main", "codex", &snapshot)];
         let display = display();
         let lines = report(&view(&entries, &display), 64);
         let rows = rows(&view(&entries, &display), 64);
 
-        assert_eq!(start(&rows[4], "resets  2 cards"), ACCOUNT_AT);
-        assert_eq!(start(&rows[5], "expires  11-14, 11-20"), ACCOUNT_AT);
-        assert_eq!(style_at(&lines[5], ACCOUNT_AT), dim());
+        assert_eq!(
+            start(&rows[4], "resets  2 cards · expires 11-14, 11-20"),
+            ACCOUNT_AT
+        );
+        assert_eq!(style_at(&lines[4], ACCOUNT_AT), dim());
+        // The plan follows on the next line: the dates cost no row of their own.
+        assert_eq!(start(&rows[5], "plan plus"), ACCOUNT_AT);
+    }
+
+    #[test]
+    fn one_card_says_the_day_it_lapses() {
+        let mut snapshot = snapshot("codex-main", "codex");
+        snapshot.windows.clear();
+        snapshot.reset_cards = Some(reset_cards(1, Some(&[Some(86_400)])));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = display();
+        let rows = rows(&view(&entries, &display), 64);
+
+        assert_eq!(
+            start(&rows[4], "resets  1 card · expires 11-14"),
+            ACCOUNT_AT
+        );
+    }
+
+    #[test]
+    fn cards_that_lapse_on_the_same_day_say_that_day_once() {
+        let mut snapshot = snapshot("codex-main", "codex");
+        snapshot.windows.clear();
+        snapshot.reset_cards = Some(reset_cards(3, Some(&[Some(7 * 86_400); 3])));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = display();
+        let rows = rows(&view(&entries, &display), 64);
+
+        assert_eq!(
+            start(&rows[4], "resets  3 cards · expires 11-20"),
+            ACCOUNT_AT
+        );
+        assert_eq!(rows[4].matches("11-20").count(), 1, "{}", rows[4]);
+    }
+
+    #[test]
+    fn a_count_with_no_day_to_show_stands_alone() {
+        let mut snapshot = snapshot("codex-main", "codex");
+        snapshot.windows.clear();
+        snapshot.reset_cards = Some(reset_cards(2, Some(&[None, None])));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = display();
+        let undated = rows(&view(&entries, &display), 64);
+
+        assert_eq!(start(&undated[4], "resets  2 cards"), ACCOUNT_AT);
+        assert!(!undated[4].contains("expires"), "{}", undated[4]);
+
+        // A detail list the loop never got is the same line: the count is enough.
+        let mut unlisted_snapshot = snapshot.clone();
+        unlisted_snapshot.reset_cards = Some(reset_cards(2, None));
+        let unlisted_entries = [entry("main", "codex", &unlisted_snapshot)];
+        let unlisted = rows(&view(&unlisted_entries, &display), 64);
+
+        assert_eq!(start(&unlisted[4], "resets  2 cards"), ACCOUNT_AT);
+        assert!(!unlisted[4].contains("expires"), "{}", unlisted[4]);
+        assert_eq!(undated.len(), unlisted.len());
+    }
+
+    #[test]
+    fn a_count_of_zero_costs_no_row_at_all() {
+        let mut snapshot = snapshot("codex-main", "codex");
+        snapshot.windows.clear();
+        snapshot.reset_cards = Some(reset_cards(0, Some(&[])));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = display();
+        let rows = rows(&view(&entries, &display), 64);
+        let text = rows.join("\n");
+
+        assert!(!text.contains("resets"), "{text}");
+        assert!(!text.contains("expires"), "{text}");
+        assert_eq!(start(&rows[4], "plan plus"), ACCOUNT_AT);
+    }
+
+    #[test]
+    fn the_stacked_form_writes_the_cards_on_one_line_under_the_title() {
+        let mut snapshot = snapshot("codex-main", "codex");
+        snapshot.windows.clear();
+        snapshot.reset_cards = Some(reset_cards(3, Some(&[Some(7 * 86_400); 3])));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = display();
+        let rows = rows(&view(&entries, &display), 40);
+
+        assert_eq!(start(&rows[1], "no windows reported"), STACK_INDENT);
+        assert_eq!(
+            start(&rows[2], "resets  3 cards · expires 11-20"),
+            STACK_INDENT
+        );
     }
 
     #[test]

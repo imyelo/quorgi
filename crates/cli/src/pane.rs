@@ -12,16 +12,17 @@
 //!   read line by line. Narrower than that the table stops being a table and each
 //!   account gets a card with its own border.
 //! - [`run`] is the event loop. It loads the snapshots, draws the first frame from
-//!   what is on disk, starts one refresh through the same coordinator `refresh` uses,
-//!   and redraws when that finishes. The pane itself never writes a snapshot: the
-//!   coordinator does, exactly as it does for the other commands.
+//!   what is on disk, asks the coordinator to refresh anything stale, and redraws when
+//!   that finishes. The pane itself never writes a snapshot: the coordinator does,
+//!   exactly as it does for the other commands.
 //!
 //! The first frame comes from the cache on purpose — opening the pane is not a reason
-//! to wait for a socket. The refresh it then asks for is explicit, because a person
-//! opened the pane: it may run inside the TTL, but it still takes the account lock and
-//! still respects the coordinator's gates. One of those gates is the minimum interval,
-//! and while it holds the footer drops the `r refresh` hint: the pane offers a key
-//! only while it would work, and a press it would refuse is ignored without a word.
+//! to wait for a socket. The refresh it then asks for is implicit, like `get` and the
+//! tab bar: fresh data costs no request, and stale data still waits for the interval
+//! and any backoff. Opening the pane is not a person overriding freshness; pressing
+//! `r` is, and that one is explicit. While the interval holds the footer drops the
+//! `r refresh` hint: the pane offers a key only while it would work, and a press it
+//! would refuse is ignored without a word.
 //!
 //! When stdout is not a terminal there is nothing to draw on, so the command degrades
 //! to the same text `get` prints and exits 0: a pipe gets bytes, not escape codes.
@@ -48,7 +49,9 @@ use ratatui::backend::TestBackend;
 use quorgi_core::clock::SystemClock;
 use quorgi_core::config::{Config, DisplayConfig};
 use quorgi_core::coordinator::{Coordinator, Trigger, explicit_allowed};
-use quorgi_core::domain::{Account, Balance, Snapshot, Status, Unit, Window, WindowKind};
+use quorgi_core::domain::{
+    Account, Balance, ResetCards, Snapshot, Status, Unit, Window, WindowKind,
+};
 use quorgi_core::freshness::Freshness;
 use quorgi_core::normalise::{self, format_age, format_countdown, format_percent, status_marker};
 use quorgi_core::redact::redact;
@@ -1006,9 +1009,9 @@ pub(crate) fn balance_text(balance: &Balance, display: &DisplayConfig) -> String
     }
 }
 
-/// `resets  2 cards` and, below it, `expires 11-06, 11-13`. The details are read-only
-/// (D5), so a card list that is missing only ever costs the dates, never the count;
-/// a count of zero costs no row at all.
+/// `resets  3 cards · expires 12-22`, one line: how many resets are held and when
+/// they lapse. The details are read-only (D5), so a card list that is missing only
+/// ever costs the dates, never the count; a count of zero costs no row at all.
 fn reset_card_lines(snapshot: &Snapshot, style: &CardStyle) -> Vec<Line<'static>> {
     let Some(cards) = snapshot.reset_cards.as_ref() else {
         return Vec::new();
@@ -1017,26 +1020,42 @@ fn reset_card_lines(snapshot: &Snapshot, style: &CardStyle) -> Vec<Line<'static>
         return Vec::new();
     }
 
-    let mut lines = vec![framed(
+    vec![framed(
         style,
-        labelled("resets", &plural(cards.count as usize, "card"), style),
-    )];
+        labelled("resets", &reset_cards_text(cards), style),
+    )]
+}
 
-    let expires: Vec<String> = cards
-        .cards
-        .iter()
-        .flatten()
-        .filter_map(|card| card.expires_at)
-        .map(|at| at.strftime("%m-%d").to_string())
-        .collect();
-    if !expires.is_empty() {
-        lines.push(framed(
-            style,
-            labelled("expires", &expires.join(", "), style),
-        ));
+/// `3 cards · expires 12-22`: the count, and the days the cards lapse on, in one value.
+///
+/// The count says how many cards there are, so cards that lapse on the same day say
+/// that day once — three weekly cards of one account are the usual case. Days that
+/// differ are listed in the order the provider sent them. A count with no detail list,
+/// or with no dated card, stands alone.
+pub(crate) fn reset_cards_text(cards: &ResetCards) -> String {
+    let count = plural(cards.count as usize, "card");
+    let days = expiry_days(cards);
+    if days.is_empty() {
+        return count;
+    }
+    format!("{count} · expires {}", days.join(", "))
+}
+
+/// The days the cards lapse on, `mm-dd`, each day once and first seen first.
+fn expiry_days(cards: &ResetCards) -> Vec<String> {
+    let mut days: Vec<String> = Vec::new();
+
+    for card in cards.cards.iter().flatten() {
+        let Some(at) = card.expires_at else {
+            continue;
+        };
+        let day = at.strftime("%m-%d").to_string();
+        if !days.contains(&day) {
+            days.push(day);
+        }
     }
 
-    lines
+    days
 }
 
 pub(crate) fn plural(count: usize, noun: &str) -> String {
@@ -1410,7 +1429,7 @@ fn ledger_balance_rows(snapshot: &Snapshot, display: &DisplayConfig) -> Vec<Vec<
     }
 }
 
-/// `resets 2 cards` and, below it, `expires 11-06, 11-13`, as a card writes them.
+/// `resets 3 cards · expires 12-22`, as a card writes them, in one row.
 fn ledger_reset_rows(snapshot: &Snapshot) -> Vec<Vec<Span<'static>>> {
     let Some(cards) = snapshot.reset_cards.as_ref() else {
         return Vec::new();
@@ -1419,23 +1438,7 @@ fn ledger_reset_rows(snapshot: &Snapshot) -> Vec<Vec<Span<'static>>> {
         return Vec::new();
     }
 
-    let mut rows = vec![ledger_labelled_row(
-        "resets",
-        &plural(cards.count as usize, "card"),
-    )];
-
-    let expires: Vec<String> = cards
-        .cards
-        .iter()
-        .flatten()
-        .filter_map(|card| card.expires_at)
-        .map(|date| date.strftime("%m-%d").to_string())
-        .collect();
-    if !expires.is_empty() {
-        rows.push(ledger_labelled_row("expires", &expires.join(", ")));
-    }
-
-    rows
+    vec![ledger_labelled_row("resets", &reset_cards_text(cards))]
 }
 
 /// Closes a composed cell with the blanks that make it exactly `cells` wide.
@@ -1774,14 +1777,15 @@ fn interactive(environment: &Environment) -> io::Result<()> {
 
         screen.terminal.draw(|frame| draw(frame, &view))?;
 
-        // Opening the pane is a person asking: one refresh starts behind the first
-        // frame, so the cache is on screen before the socket is opened. The worker
-        // takes the account lock and the coordinator's gates decide the rest.
+        // Opening the pane asks only for what the cache cannot answer: one implicit
+        // refresh starts behind the first frame, so fresh data costs no request and
+        // stale data opens the socket after the cache is on screen. The worker takes
+        // the account lock and the coordinator's gates decide the rest.
         if !opened {
             opened = true;
             if !refreshing {
                 refreshing = true;
-                worker.start(sender.clone());
+                worker.start(sender.clone(), Trigger::Implicit);
             }
         }
 
@@ -1814,7 +1818,7 @@ fn interactive(environment: &Environment) -> io::Result<()> {
                     {
                         notice = None;
                         refreshing = true;
-                        worker.start(sender.clone());
+                        worker.start(sender.clone(), Trigger::Explicit);
                     }
                     _ => {}
                 },
@@ -1859,7 +1863,8 @@ impl Worker {
 
     /// Starts one background refresh. Its result travels back through `sender`; the
     /// thread is detached, and the pane's store is the only thing it leaves behind.
-    fn start(&self, sender: mpsc::Sender<Option<String>>) {
+    /// The trigger is the caller's: opening the pane is implicit, `r` is explicit.
+    fn start(&self, sender: mpsc::Sender<Option<String>>, trigger: Trigger) {
         let job = Job {
             config: self.config.clone(),
             accounts: self.accounts.clone(),
@@ -1870,7 +1875,7 @@ impl Worker {
         };
 
         std::thread::spawn(move || {
-            let result = job.run().map_err(|error| error.to_string());
+            let result = job.run(trigger).map_err(|error| error.to_string());
             let _ = sender.send(result.err());
         });
     }
@@ -1887,7 +1892,7 @@ struct Job {
 }
 
 impl Job {
-    fn run(self) -> io::Result<()> {
+    fn run(self, trigger: Trigger) -> io::Result<()> {
         let client = ReqwestClient::new().map_err(io::Error::other)?;
         let clock = SystemClock;
         let coordinator = Coordinator::new(&self.store, &self.state, &self.locks, &clock);
@@ -1896,7 +1901,7 @@ impl Job {
             let Some(policy) = crate::policy(&self.config, account) else {
                 continue;
             };
-            coordinator.run(account, Trigger::Explicit, policy, |now| {
+            coordinator.run(account, trigger, policy, |now| {
                 crate::attempt(account, &client, &self.secrets, now)
             })?;
         }
@@ -1992,6 +1997,23 @@ mod tests {
             snapshot: Some(snapshot),
             ttl_secs: Some(300),
             refreshing: false,
+        }
+    }
+
+    /// The reset cards of a snapshot: `count` cards, each lapsing that many seconds
+    /// after [`NOW`], or undated. `None` is a detail list the loop never got.
+    fn reset_cards(count: u32, offsets: Option<&[Option<i64>]>) -> ResetCards {
+        ResetCards {
+            count,
+            cards: offsets.map(|offsets| {
+                offsets
+                    .iter()
+                    .map(|offset| ResetCard {
+                        expires_at: offset.and_then(|at| Timestamp::from_second(NOW + at).ok()),
+                        status: "available".to_string(),
+                    })
+                    .collect()
+            }),
         }
     }
 
@@ -2937,35 +2959,84 @@ mod tests {
     }
 
     #[test]
-    fn reset_cards_are_read_only_and_show_their_expiry_dates() {
+    fn reset_cards_count_and_days_read_on_one_row() {
         let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
-        snapshot.reset_cards = Some(ResetCards {
-            count: 2,
-            cards: Some(vec![
-                ResetCard {
-                    expires_at: Timestamp::from_second(NOW + 86_400).ok(),
-                    status: "available".to_string(),
-                },
-                ResetCard {
-                    expires_at: Timestamp::from_second(NOW + 7 * 86_400).ok(),
-                    status: "available".to_string(),
-                },
-            ]),
-        });
+        snapshot.reset_cards = Some(reset_cards(2, Some(&[Some(86_400), Some(7 * 86_400)])));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 64, 10);
+        let card_rows = |needle: &str| rows.iter().filter(|row| row.contains(needle)).count();
+
+        // `resets in` names the countdown column, so only the card row counts here.
+        assert_eq!(card_rows("cards ·"), 1, "{rows:#?}");
+        assert_eq!(card_rows("expires"), 1, "{rows:#?}");
+        assert!(
+            rows[3].contains("resets      2 cards · expires 11-14, 11-20"),
+            "{}",
+            rows[3]
+        );
+    }
+
+    #[test]
+    fn cards_that_lapse_on_the_same_day_are_dated_once() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.reset_cards = Some(reset_cards(3, Some(&[Some(7 * 86_400); 3])));
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
         let rows = grid(&pane(&entries, &display), 64, 10);
 
         assert!(
-            rows[3].contains("resets") && rows[3].contains("2 cards"),
+            rows[3].contains("resets      3 cards · expires 11-20"),
             "{}",
             rows[3]
         );
+        assert_eq!(rows[3].matches("11-20").count(), 1, "{}", rows[3]);
+    }
+
+    #[test]
+    fn a_count_with_no_day_to_show_keeps_its_row_and_drops_the_dates() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.reset_cards = Some(reset_cards(2, None));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 64, 10);
+
+        assert!(rows[3].contains("resets      2 cards"), "{}", rows[3]);
+        assert!(!rows[3].contains("expires"), "{}", rows[3]);
+    }
+
+    #[test]
+    fn a_count_of_zero_costs_no_row() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.reset_cards = Some(reset_cards(0, Some(&[])));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let text = text(&pane(&entries, &display), 64, 10);
+
+        // `resets in` still names the countdown column; no card row is drawn.
+        assert!(!text.contains("cards"), "{text}");
+        assert!(!text.contains("expires"), "{text}");
+    }
+
+    #[test]
+    fn the_ledger_writes_the_cards_on_one_row() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.reset_cards = Some(reset_cards(3, Some(&[Some(7 * 86_400); 3])));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 110, 12);
+        let card_rows: Vec<&String> = rows.iter().filter(|row| row.contains("cards ·")).collect();
+
+        assert_eq!(card_rows.len(), 1, "{rows:#?}");
         assert!(
-            rows[4].contains("expires") && rows[4].contains("11-14") && rows[4].contains("11-20"),
+            card_rows[0].contains("3 cards · expires 11-20"),
             "{}",
-            rows[4]
+            card_rows[0]
         );
     }
 
