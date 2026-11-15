@@ -195,10 +195,36 @@ impl<'a> Account<'a> {
     }
 
     fn finish(&self, text: String) -> String {
-        let mut text = text.trim_end().to_string();
+        // A template may name tokens an account has no value for: `{short} {primary.left}
+        // {balance}` is written once and has to read well for a quota, for a prepaid
+        // balance, and for both. Each empty token leaves its space behind, so the gaps
+        // are closed here rather than in every template.
+        let mut text = collapse_spaces(&text);
+        text.truncate(text.trim_end().len());
         text.push_str(&self.suffix);
         text.trim().to_string()
     }
+}
+
+/// The text with every run of spaces reduced to one. A label with a deliberate gap is
+/// rare and would only cost a cell; a template with one token missing is the norm.
+fn collapse_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut after_space = false;
+
+    for character in text.chars() {
+        if character == ' ' {
+            if after_space {
+                continue;
+            }
+            after_space = true;
+        } else {
+            after_space = false;
+        }
+        out.push(character);
+    }
+
+    out
 }
 
 /// The values a template token can resolve to.

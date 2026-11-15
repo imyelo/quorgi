@@ -84,6 +84,34 @@ fn line(entries: &[Entry<'_>], config: &TabbarConfig) -> String {
 }
 
 #[test]
+fn one_template_reads_well_for_a_quota_and_for_a_balance() {
+    // A person writes one format for every account, and the tokens an account has no
+    // value for must not leave a hole in the line.
+    let mut quota = snapshot("glm", Status::Ok, vec![window("5h", true, 0.0, 100.0)]);
+    quota.plan = None;
+    let mut money = snapshot("anyrouter", Status::Ok, Vec::new());
+    money.plan = None;
+    money.balances = vec![Balance {
+        value: 64.991496,
+        unit: Unit::Usd {
+            currency: "USD".to_string(),
+        },
+    }];
+    let entries = [
+        entry("GLM", &quota, Some(300)),
+        entry("AnyRouter", &money, Some(300)),
+    ];
+    let config = TabbarConfig {
+        format: "{short} {primary.left} {balance}".to_string(),
+        max_accounts: 2,
+        budget_cells: MAX_CELLS,
+        ..TabbarConfig::default()
+    };
+
+    assert_eq!(line(&entries, &config), "GLM 100% · AnyRouter $64.99");
+}
+
+#[test]
 fn two_accounts_are_short_names_and_remaining_percent_joined_by_a_dot() {
     let main = codex("codex-main");
     let glm = codex("glm-work");
