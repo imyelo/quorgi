@@ -3,7 +3,8 @@
 //! `tests/fixtures/recorded/zai-2026-11-14/` holds a real 200 from
 //! `open.bigmodel.cn`. The other fixtures are synthetic variants of that measured
 //! shape: `unit` 3 and 6, `usage` / `currentValue` / `remaining`, a millisecond reset
-//! field, lenient numbers.
+//! field, lenient numbers. Its `balance.json` is the account report from the same key,
+//! captured the next day, where the account holds a real zero.
 //!
 //! Each case composes a refresh the way the CLI does: core resolves the credential,
 //! the adapter fetches and normalises, and the coordinator's merge is reproduced with
@@ -19,8 +20,8 @@ use std::path::Path;
 use jiff::Timestamp;
 use quorgi_core::credential::{self, ResolvedCredential};
 use quorgi_core::domain::{
-    Account, AccountId, Amount, CredentialKind, CredentialRef, Failure, Observation, ProviderId,
-    Snapshot, Status, Unit, WindowKind,
+    Account, AccountId, Amount, Balance, CredentialKind, CredentialRef, Failure, Observation,
+    ProviderId, Snapshot, Status, Unit, WindowKind,
 };
 use quorgi_providers::FetchContext;
 use quorgi_providers::http::{HttpClient, HttpError, HttpResponse};
@@ -29,6 +30,10 @@ use support::{Replay, Scenario};
 
 /// The real capture of 2026-11-14, replayed structurally.
 const RECORDED: &str = "recorded/zai-2026-11-14";
+
+/// An answered reset list with no cards, for cases about the account report.
+const EMPTY_RESET_LIST: &str =
+    r#"{"code":200,"success":true,"data":{"fiveHourResets":[],"weekResets":[]}}"#;
 
 /// A secret store that never exists: these accounts use a file, so `kind = "secret"`
 /// is not in play here.
@@ -134,18 +139,24 @@ fn recorded_reset_body() -> Vec<u8> {
     std::fs::read(support::fixture(RECORDED, "reset-cards.json")).expect("the recorded reset body")
 }
 
+fn recorded_balance_body() -> Vec<u8> {
+    std::fs::read(support::fixture(RECORDED, "balance.json")).expect("the recorded balance body")
+}
+
 fn recorded_meta() -> String {
     std::fs::read_to_string(support::fixture(RECORDED, "meta.toml")).expect("the recorded meta")
 }
 
-/// One refresh of the real capture — quota, then the reset list — with the fixture
-/// account's placeholder key.
+/// One refresh of the real capture — quota, the reset list, the account report — with
+/// the fixture account's placeholder key. The capture came from the mainland host, so
+/// the account names it.
 fn run_recorded() -> Run {
     let scenario = Scenario::load("zai-ok");
-    let account = account(&scenario);
+    let account = account_with_base(&scenario, "https://open.bigmodel.cn");
     let replay = Replay::new(vec![
         Ok(HttpResponse::new(200, recorded_body())),
         Ok(HttpResponse::new(200, recorded_reset_body())),
+        Ok(HttpResponse::new(200, recorded_balance_body())),
     ]);
     let snapshot = merged(&account, &replay, now());
 
@@ -167,6 +178,35 @@ fn run_with_reset(reset: Result<HttpResponse, HttpError>) -> Run {
 
 fn run_with_reset_body(body: impl Into<Vec<u8>>) -> Run {
     run_with_reset(Ok(HttpResponse::new(200, body)))
+}
+
+/// One refresh of `zai-ok`'s quota and an empty reset list, with the account report
+/// answer written here.
+fn run_with_balance(balance: Result<HttpResponse, HttpError>) -> Run {
+    let scenario = Scenario::load("zai-ok");
+    let account = account(&scenario);
+    let replay = Replay::new(vec![
+        Ok(HttpResponse::new(200, scenario.body.clone())),
+        Ok(HttpResponse::new(200, EMPTY_RESET_LIST.as_bytes())),
+        balance,
+    ]);
+    let snapshot = merged(&account, &replay, now());
+
+    Run { snapshot, replay }
+}
+
+fn run_with_balance_body(body: impl Into<Vec<u8>>) -> Run {
+    run_with_balance(Ok(HttpResponse::new(200, body)))
+}
+
+/// One refresh of a balance scenario, on a chosen base.
+fn run_balance_on(scenario_name: &str, base: &str) -> Run {
+    let scenario = Scenario::load(scenario_name);
+    let account = account_with_base(&scenario, base);
+    let replay = scenario.replay();
+    let snapshot = merged(&account, &replay, now());
+
+    Run { snapshot, replay }
 }
 
 // ZAI-01
@@ -242,14 +282,14 @@ fn a_full_response_becomes_a_five_hour_and_a_weekly_window() {
 
     assert!(
         snapshot.balances.is_empty(),
-        "the quota endpoint reports no balance, so none is invented"
+        "the queued answers carry no account report, so no balance is invented"
     );
     assert!(snapshot.reset_cards.is_none());
     assert!(snapshot.source_time.is_none());
     assert_eq!(
         run.requests().len(),
-        2,
-        "a successful quota call is followed by the reset list"
+        3,
+        "a successful quota call is followed by the reset list and the account report"
     );
 }
 
@@ -259,7 +299,7 @@ fn the_request_carries_the_bare_key_and_a_quorgi_user_agent() {
     let run = run("zai-ok");
     let requests = run.requests();
 
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     let request = &requests[0];
     assert_eq!(
         request.url,
@@ -285,26 +325,30 @@ fn the_request_carries_the_bare_key_and_a_quorgi_user_agent() {
 fn the_domestic_host_and_an_account_override_are_honoured() {
     let scenario = Scenario::load("zai-ok");
 
-    for (base, expected, expected_reset) in [
+    for (base, expected, expected_reset, expected_balance) in [
         (
             "https://open.bigmodel.cn",
             "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
             "https://open.bigmodel.cn/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            "https://open.bigmodel.cn/api/biz/account/query-customer-account-report",
         ),
         (
             "https://open.bigmodel.cn/",
             "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
             "https://open.bigmodel.cn/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            "https://open.bigmodel.cn/api/biz/account/query-customer-account-report",
         ),
         (
             "https://api.z.ai/api/monitor/usage/quota/limit",
             "https://api.z.ai/api/monitor/usage/quota/limit",
             "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            "https://api.z.ai/api/biz/account/query-customer-account-report",
         ),
         (
             "https://gateway.example.com/zai",
             "https://gateway.example.com/zai/api/monitor/usage/quota/limit",
             "https://gateway.example.com/zai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            "https://gateway.example.com/zai/api/biz/account/query-customer-account-report",
         ),
     ] {
         let account = account_with_base(&scenario, base);
@@ -313,9 +357,10 @@ fn the_domestic_host_and_an_account_override_are_honoured() {
 
         assert_eq!(snapshot.status, Status::Ok, "{base}");
         let requests = replay.requests();
-        assert_eq!(requests.len(), 2, "{base}");
+        assert_eq!(requests.len(), 3, "{base}");
         assert_eq!(requests[0].url, expected, "{base}");
         assert_eq!(requests[1].url, expected_reset, "{base}");
+        assert_eq!(requests[2].url, expected_balance, "{base}");
     }
 }
 
@@ -628,8 +673,8 @@ fn an_empty_or_missing_window_list_is_an_ok_empty_observation() {
         assert!(run.snapshot.plan.is_none(), "{body}");
         assert_eq!(
             run.requests().len(),
-            2,
-            "{body}: the quota call succeeded, so the detail was attempted"
+            3,
+            "{body}: the quota call succeeded, so both details were attempted"
         );
     }
 }
@@ -687,8 +732,8 @@ fn the_recorded_capture_is_the_five_hour_and_weekly_windows() {
     assert_eq!(snapshot.plan.as_deref(), Some("lite"));
     assert_eq!(
         run.requests().len(),
-        2,
-        "the capture is a quota call and a reset-list call"
+        3,
+        "the capture is a quota call, a reset-list call and an account report"
     );
 
     let ids: Vec<&str> = snapshot
@@ -769,9 +814,17 @@ fn the_recorded_capture_is_the_five_hour_and_weekly_windows() {
             .all(|window| window.name != "CREDIT_LIMIT"),
         "type is a category, not a display name"
     );
-    assert!(
-        snapshot.balances.is_empty(),
-        "the endpoint reports usage, not money"
+    // The account report captured from the same key says the account holds a real zero,
+    // written 0E-9: a balance row with nothing in it, not an absent one.
+    assert_eq!(
+        snapshot.balances,
+        vec![Balance {
+            value: 0.0,
+            unit: Unit::Usd {
+                currency: "CNY".to_string(),
+            },
+        }],
+        "the domestic host bills in yuan, and zero is a balance"
     );
     assert!(
         snapshot.source_time.is_none(),
@@ -809,6 +862,11 @@ fn the_recorded_fixture_says_it_is_a_real_capture_and_names_the_bare_key_header(
         meta.contains("reset_cards_status = 200"),
         "the detail endpoint's status is recorded"
     );
+    assert!(
+        meta.contains("balance_status = 200")
+            && meta.contains("balance_recorded_on = \"2026-11-15\""),
+        "the account report is recorded too"
+    );
     assert!(meta.contains("redaction = "), "the redaction is recorded");
     let header = meta
         .lines()
@@ -819,12 +877,14 @@ fn the_recorded_fixture_says_it_is_a_real_capture_and_names_the_bare_key_header(
         "no Bearer prefix: {header}"
     );
 
-    let body = String::from_utf8(recorded_body()).expect("the capture is UTF-8");
-    assert!(!body.contains('@'), "an email survived: {body}");
-    assert!(
-        !body.contains("Bearer") && !body.contains("Authorization"),
-        "the body carries no credential: {body}"
-    );
+    for body in [recorded_body(), recorded_balance_body()] {
+        let body = String::from_utf8(body).expect("the capture is UTF-8");
+        assert!(!body.contains('@'), "an email survived: {body}");
+        assert!(
+            !body.contains("Bearer") && !body.contains("Authorization"),
+            "the body carries no credential: {body}"
+        );
+    }
 }
 
 // ZAI-25
@@ -849,7 +909,11 @@ fn an_empty_reset_list_is_zero_cards_and_an_absent_bucket_is_empty_too() {
             "{body}: an answer of none is an empty list, not unknown"
         );
         assert!(reset_cards.cards.is_some(), "{body}");
-        assert_eq!(run.requests().len(), 2, "{body}");
+        assert_eq!(
+            run.requests().len(),
+            3,
+            "{body}: the account report was asked for too"
+        );
     }
 }
 
@@ -888,7 +952,11 @@ fn a_failed_reset_list_is_an_ok_refresh_with_no_cards() {
             run.snapshot.reset_cards.is_none(),
             "a failed detail is unknown, not zero"
         );
-        assert_eq!(run.requests().len(), 2);
+        assert_eq!(
+            run.requests().len(),
+            3,
+            "a failed reset list does not stop the account report"
+        );
     }
 
     // A transport error is the same degradation.
@@ -916,7 +984,11 @@ fn a_reset_body_that_does_not_describe_a_list_is_unknown() {
         assert_eq!(run.snapshot.status, Status::Ok, "{body}");
         assert!(run.snapshot.error.is_none(), "{body}");
         assert!(run.snapshot.reset_cards.is_none(), "{body}");
-        assert_eq!(run.requests().len(), 2, "{body}");
+        assert_eq!(
+            run.requests().len(),
+            3,
+            "{body}: an unusable answer is not a reason to skip the report"
+        );
     }
 }
 
@@ -961,7 +1033,7 @@ fn the_reset_request_carries_the_bare_key_and_a_quorgi_user_agent() {
     let run = run_with_reset_body(r#"{"data":{"fiveHourResets":[],"weekResets":[]}}"#);
     let requests = run.requests();
 
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 3);
     let request = &requests[1];
     assert_eq!(
         request.url,
@@ -984,7 +1056,7 @@ fn the_reset_request_carries_the_bare_key_and_a_quorgi_user_agent() {
 
 // ZAI-31
 #[test]
-fn a_failed_quota_call_never_asks_for_reset_cards() {
+fn a_failed_quota_call_never_asks_for_reset_cards_or_the_account_report() {
     for scenario in ["zai-401", "zai-429", "zai-500", "zai-body-401"] {
         let run = run(scenario);
         let requests = run.requests();
@@ -993,7 +1065,8 @@ fn a_failed_quota_call_never_asks_for_reset_cards() {
         assert!(
             requests
                 .iter()
-                .all(|request| !request.url.contains("customer-package-reset")),
+                .all(|request| !request.url.contains("customer-package-reset")
+                    && !request.url.contains("query-customer-account-report")),
             "{scenario}: {:?}",
             requests
                 .iter()
@@ -1001,7 +1074,194 @@ fn a_failed_quota_call_never_asks_for_reset_cards() {
                 .collect::<Vec<_>>()
         );
         assert!(run.snapshot.reset_cards.is_none(), "{scenario}");
+        assert!(run.snapshot.balances.is_empty(), "{scenario}");
     }
+}
+
+// ZAI-32
+#[test]
+fn the_account_report_becomes_one_balance_on_the_domestic_host() {
+    let run = run_balance_on("zai-balance-non-zero", "https://open.bigmodel.cn");
+    let snapshot = &run.snapshot;
+
+    assert_eq!(snapshot.status, Status::Ok);
+    assert!(snapshot.error.is_none());
+    assert_eq!(
+        snapshot.balances,
+        vec![Balance {
+            value: 12.25,
+            unit: Unit::Usd {
+                currency: "CNY".to_string(),
+            },
+        }],
+        "availableBalance wins over balance, and the domestic host bills in yuan"
+    );
+    assert_eq!(run.requests().len(), 3);
+}
+
+// ZAI-33
+#[test]
+fn the_balance_currency_follows_the_host() {
+    for (base, currency) in [
+        ("https://api.z.ai", "USD"),
+        ("https://gateway.example.com/zai", "USD"),
+    ] {
+        let run = run_balance_on("zai-balance-non-zero", base);
+
+        assert_eq!(
+            run.snapshot.balances,
+            vec![Balance {
+                value: 12.25,
+                unit: Unit::Usd {
+                    currency: currency.to_string(),
+                },
+            }],
+            "{base}"
+        );
+    }
+
+    // The default base is the international host, so "not said" is dollars.
+    let default = run("zai-balance-non-zero");
+    assert_eq!(
+        default.snapshot.balances[0].unit,
+        Unit::Usd {
+            currency: "USD".to_string(),
+        },
+        "an account with no base_url is on api.z.ai"
+    );
+}
+
+// ZAI-34
+#[test]
+fn a_zero_balance_is_a_balance() {
+    let scenario = Scenario::load("zai-ok");
+    let account = account_with_base(&scenario, "https://open.bigmodel.cn");
+    let replay = Replay::new(vec![
+        Ok(HttpResponse::new(200, recorded_body())),
+        Ok(HttpResponse::new(200, recorded_reset_body())),
+        Ok(HttpResponse::new(200, recorded_balance_body())),
+    ]);
+    let snapshot = merged(&account, &replay, now());
+
+    assert_eq!(snapshot.status, Status::Ok);
+    assert_eq!(
+        snapshot.balances,
+        vec![Balance {
+            value: 0.0,
+            unit: Unit::Usd {
+                currency: "CNY".to_string(),
+            },
+        }],
+        "0E-9 is a zero the provider stated, not an absent figure"
+    );
+}
+
+// ZAI-35
+#[test]
+fn an_absent_available_balance_falls_back_to_balance() {
+    let run = run("zai-balance-fallback");
+    assert_eq!(
+        run.snapshot.balances,
+        vec![Balance {
+            value: 7.25,
+            unit: Unit::Usd {
+                currency: "USD".to_string(),
+            },
+        }],
+        "availableBalance is null, so balance answers"
+    );
+
+    // A field that is not a number is an absent field, not a zero.
+    let unreadable = run_with_balance_body(
+        r#"{"code":200,"success":true,"data":{"availableBalance":"n/a","balance":3.5}}"#,
+    );
+    assert_eq!(
+        unreadable.snapshot.balances[0].value, 3.5,
+        "the fallback field still answers"
+    );
+
+    // Neither field usable: no balance at all.
+    let neither = run_with_balance_body(
+        r#"{"code":200,"success":true,"data":{"availableBalance":null,"balance":"n/a"}}"#,
+    );
+    assert!(neither.snapshot.balances.is_empty(), "nothing to report");
+}
+
+// ZAI-36
+#[test]
+fn a_failed_account_report_leaves_the_refresh_ok_with_no_balance() {
+    for scenario in [
+        "zai-balance-null-data",
+        "zai-balance-refused",
+        "zai-balance-malformed",
+    ] {
+        let run = run(scenario);
+
+        assert_eq!(run.snapshot.status, Status::Ok, "{scenario}");
+        assert!(run.snapshot.error.is_none(), "{scenario}");
+        assert!(
+            run.snapshot.balances.is_empty(),
+            "{scenario}: no answer is not zero"
+        );
+        assert_eq!(run.requests().len(), 3, "{scenario}");
+    }
+
+    for response in [
+        HttpResponse::new(500, b"internal error".to_vec()),
+        HttpResponse::new(404, b"not found".to_vec()),
+    ] {
+        let run = run_with_balance(Ok(response));
+
+        assert_eq!(run.snapshot.status, Status::Ok, "the quota answer stands");
+        assert!(run.snapshot.error.is_none());
+        assert!(run.snapshot.balances.is_empty());
+    }
+
+    // A transport error is the same degradation.
+    let run = run_with_balance(Err(HttpError::Transport("connection reset".to_string())));
+    assert_eq!(run.snapshot.status, Status::Ok);
+    assert!(run.snapshot.error.is_none());
+    assert!(run.snapshot.balances.is_empty());
+
+    // An envelope that did not answer, and a body that has no data in it at all.
+    for body in [
+        r#"{"code":401,"success":false,"msg":"token expired or incorrect"}"#,
+        r#"{"code":500,"success":true,"data":{"availableBalance":1}}"#,
+        r#"{"code":200,"success":true}"#,
+    ] {
+        let run = run_with_balance_body(body);
+
+        assert_eq!(run.snapshot.status, Status::Ok, "{body}");
+        assert!(run.snapshot.error.is_none(), "{body}");
+        assert!(run.snapshot.balances.is_empty(), "{body}");
+    }
+}
+
+// ZAI-37
+#[test]
+fn the_balance_request_carries_the_bare_key_and_a_quorgi_user_agent() {
+    let run = run("zai-balance-non-zero");
+    let requests = run.requests();
+
+    assert_eq!(requests.len(), 3);
+    let request = &requests[2];
+    assert_eq!(
+        request.url,
+        "https://api.z.ai/api/biz/account/query-customer-account-report"
+    );
+    assert_eq!(
+        request.header_value("Authorization"),
+        Some("redacted-zai-key"),
+        "the account report takes the same bare key"
+    );
+    assert_eq!(request.header_value("Accept"), Some("application/json"));
+    assert!(
+        request
+            .header_value("User-Agent")
+            .is_some_and(|agent| agent.starts_with("quorgi/")),
+        "headers: {:?}",
+        request.headers
+    );
 }
 
 // The adapter's own defaults, observed through the registry-facing helper.

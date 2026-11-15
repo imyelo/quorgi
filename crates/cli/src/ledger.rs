@@ -1181,6 +1181,35 @@ mod tests {
     }
 
     #[test]
+    fn a_balance_follows_the_windows_of_an_account_that_has_both() {
+        // Z.ai is the first provider that reports windows and money together, so the
+        // two must not compete for a row: the windows keep their order and the money
+        // comes after them, in the same cells a window-less account uses.
+        let mut snapshot = snapshot("glm", "zai");
+        snapshot.balances = vec![Balance {
+            value: 0.0,
+            unit: Unit::Usd {
+                currency: "CNY".to_string(),
+            },
+        }];
+        let entries = [entry("GLM", "zai", &snapshot)];
+        let display = display();
+        let rows = rows(&view(&entries, &display), 64);
+        let lines = report(&view(&entries, &display), 64);
+
+        assert_eq!(start(&rows[2], "5-hour"), WINDOW_AT);
+        assert_eq!(start(&rows[3], "weekly"), WINDOW_AT);
+        assert_eq!(start(&rows[4], "balance"), WINDOW_AT);
+        assert_eq!(start(&rows[4], "¥0.00"), LEFT_AT);
+        assert_eq!(
+            style_at(&lines[4], LEFT_AT),
+            Style::default(),
+            "money is not secondary"
+        );
+        assert_eq!(rows[4].matches("balance").count(), 1);
+    }
+
+    #[test]
     fn a_long_amount_continues_under_the_column_it_started_in() {
         let mut snapshot = snapshot("anyrouter", "newapi");
         snapshot.windows.clear();

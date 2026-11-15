@@ -1,12 +1,13 @@
 //! Fixture replay for adapter tests.
 //!
 //! A scenario directory holds a synthetic `usage.json`, an optional `reset-cards.json`
-//! for the detail endpoint, an `auth.json` with fixed placeholders, and a `meta.toml`
-//! that records the HTTP status of each. Nothing here touches a real credential or a
-//! real provider.
+//! for the detail endpoint, an optional `balance.json` for the account report, an
+//! `auth.json` with fixed placeholders, and a `meta.toml` that records the HTTP status
+//! of each. Nothing here touches a real credential or a real provider.
 //!
-//! A scenario without `reset-cards.json` queues no detail response: the adapter's
-//! second call then fails, which is the count-only degradation, not a fixture error.
+//! A scenario without a detail file queues no response for it: the adapter's next call
+//! then fails, which is the absent-detail degradation, not a fixture error. The account
+//! report comes third, so its body is queued only behind a reset answer.
 
 use quorgi_core::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
 use quorgi_providers::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
@@ -27,6 +28,8 @@ pub struct Scenario {
     pub body: Vec<u8>,
     pub reset_cards_status: u16,
     pub reset_cards_body: Option<Vec<u8>>,
+    pub balance_status: u16,
+    pub balance_body: Option<Vec<u8>>,
     pub auth_path: PathBuf,
 }
 
@@ -43,13 +46,19 @@ impl Scenario {
         let reset_cards_status = meta_value(&meta, "reset_cards_status")
             .and_then(|value| value.parse().ok())
             .unwrap_or(200);
+        let balance_status = meta_value(&meta, "balance_status")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(200);
         let reset_cards_body = std::fs::read(dir.join("reset-cards.json")).ok();
+        let balance_body = std::fs::read(dir.join("balance.json")).ok();
 
         Self {
             status,
             body,
             reset_cards_status,
             reset_cards_body,
+            balance_status,
+            balance_body,
             auth_path: dir.join("auth.json"),
         }
     }
@@ -76,12 +85,16 @@ impl Scenario {
         account
     }
 
-    /// The queued answers of one refresh: usage, then the detail response if the
-    /// scenario has one.
+    /// The queued answers of one refresh: usage, then the detail responses the scenario
+    /// has. The account report comes after the reset list, so it is queued only behind
+    /// one.
     pub fn replay(&self) -> Replay {
         let mut responses = vec![Ok(HttpResponse::new(self.status, self.body.clone()))];
         if let Some(body) = &self.reset_cards_body {
             responses.push(Ok(HttpResponse::new(self.reset_cards_status, body.clone())));
+            if let Some(balance) = &self.balance_body {
+                responses.push(Ok(HttpResponse::new(self.balance_status, balance.clone())));
+            }
         }
         Replay::new(responses)
     }

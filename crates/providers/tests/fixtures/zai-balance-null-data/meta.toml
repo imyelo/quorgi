@@ -1,0 +1,6 @@
+synthetic = true
+note = "synthetic; a success envelope whose data is null, which is the provider saying nothing about money rather than saying zero"
+http_status = 200
+reset_cards_status = 200
+balance_status = 200
+referenced_by = ["ZAI-36"]

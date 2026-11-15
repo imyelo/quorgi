@@ -1,5 +1,5 @@
-//! The Z.ai GLM adapter: one or two GETs, two quota windows identified by unit, no
-//! balance.
+//! The Z.ai GLM adapter: up to three GETs, two quota windows identified by unit, and
+//! the account's money.
 //!
 //! Z.ai answers `/api/monitor/usage/quota/limit` on `https://api.z.ai`, and the same
 //! path on the domestic host `https://open.bigmodel.cn`. An account may override the
@@ -10,14 +10,27 @@
 //! missing or blank key is `misconfigured` and costs no request: the adapter is the
 //! only place that knows this provider needs one.
 //!
-//! One refresh is one request when the quota call fails, and two when it succeeds:
+//! One refresh is one request when the quota call fails, and three when it succeeds:
 //! the quota response is followed by `/api/biz/customer-package-reset/list`, the
-//! account's reset cards. The second request carries the same key and headers, and is
+//! account's reset cards, and `/api/biz/account/query-customer-account-report`, what
+//! the account holds. Both detail requests carry the same key and headers, and are
 //! made only after the quota body parsed: a failed quota call stays a single request.
-//! A failed reset-card call — transport, non-2xx, a failure envelope, malformed JSON,
-//! `data: null`, no card arrays — is not a failed refresh: the observation is still
-//! `ok` with `reset_cards: None`, because no answer is not zero cards. Two empty
-//! arrays are an answer, and become `count: 0` with an empty card list.
+//! A failed detail call — transport, non-2xx, a failure envelope, malformed JSON,
+//! `data: null`, a body that does not describe the thing asked for — is not a failed
+//! refresh: the observation is still `ok`, with `reset_cards: None` and no balance,
+//! because no answer is not zero cards and not zero money. Two empty reset arrays are
+//! an answer, and become `count: 0` with an empty card list.
+//!
+//! The account report states money in the main unit and carries no currency field, so
+//! the host of the request decides it: `bigmodel.cn` and its subdomains — the mainland
+//! host — bill in yuan, every other host, including a relay in front of either, in
+//! dollars. The default base is the international one, so "not said" is dollars.
+//! `availableBalance` is what can be spent today and wins; when that field is absent or
+//! `null` the `balance` field answers instead, and when neither is a number the report
+//! carries no balance. `0E-9` is a valid JSON zero and a real balance: an account that
+//! holds nothing says so, which is different from an endpoint that said nothing.
+//! `creditStatus`, `frozenBalance` and the spend fields describe credit and history,
+//! not what is left, so they are not read.
 //!
 //! Reset entries are counted only when `available` is not explicitly `false`; a
 //! missing `available` counts as available. `grantType` is where the card came from,
@@ -48,8 +61,8 @@
 //! percentage wins; one is derived from used/limit only when it is absent, and only
 //! from a positive limit. A limit the provider did not send stays absent — a window
 //! with usage and no limit gets no percentage rather than an invented bound. No
-//! balance is produced: the endpoint reports quota usage, not money or credits, and a
-//! figure derived from a percentage would be our arithmetic.
+//! balance is derived from these numbers: a figure read off a percentage would be our
+//! arithmetic, not the provider's money.
 //!
 //! Failures use the shared mapping and add no status of their own: 401 is
 //! `unauthenticated`, 429 is `rate_limited`, and everything else — 5xx, a transport
@@ -67,7 +80,10 @@
 //! `tests/fixtures/recorded/zai-2026-11-14/`: two `CREDIT_LIMIT` windows, `unit` 3 and
 //! 6, with `usage`, `currentValue`, `remaining`, `percentage` and — on the weekly one —
 //! `nextResetTime`. The rest of the fixtures are synthetic variants of that shape,
-//! covering missing fields, string numbers and seconds-typed resets. The response is
+//! covering missing fields, string numbers and seconds-typed resets. The account report
+//! was captured from the same key and host on 2026-11-15: `availableBalance`,
+//! `frozenBalance` and `totalSpendAmount` are all `0E-9`, and `creditStatus` is
+//! `NOT_OPEN`, which is a zero balance rather than a missing one. The response is
 //! still read through a permissive envelope (`data.limits`, or a top-level `limits`,
 //! with common aliases per field) and each window entry is parsed on its own, so a
 //! wrong guess about one name costs one field, not the body.
@@ -78,7 +94,7 @@ use jiff::Timestamp;
 use serde::Deserialize;
 
 use quorgi_core::domain::{
-    Account, Failure, Observation, ResetCard, ResetCards, Status, Window, WindowKind,
+    Account, Balance, Failure, Observation, ResetCard, ResetCards, Status, Unit, Window, WindowKind,
 };
 use quorgi_core::normalise::{dedupe_id, percentages, slug, window_id, window_name};
 use quorgi_core::redact::Redactor;
@@ -87,7 +103,7 @@ use crate::FetchContext;
 use crate::common::{
     MAX_ERROR_CHARS, base_url_or, classify_status, describe_http_error, endpoint_url,
     failure_with_snippet, lenient_bool, lenient_integer, lenient_number, lenient_seconds,
-    lenient_text, refusal_message, status_location, timestamp_from_milliseconds,
+    lenient_text, number_value, refusal_message, status_location, timestamp_from_milliseconds,
     timestamp_from_seconds, unknown_unit,
 };
 use crate::http::{HttpClient, HttpRequest, USER_AGENT};
@@ -107,6 +123,9 @@ pub const QUOTA_PATH: &str = "/api/monitor/usage/quota/limit";
 
 /// Where an account's reset cards are listed, on both hosts.
 pub const RESET_PATH: &str = "/api/biz/customer-package-reset/list";
+
+/// Where the account's money is reported, on both hosts.
+pub const BALANCE_PATH: &str = "/api/biz/account/query-customer-account-report";
 
 /// The one query the reset list takes: the personal package.
 const RESET_QUERY: &str = "?targetType=PERSONAL";
@@ -130,13 +149,13 @@ pub const DEFAULT_TTL_SECS: u64 = 300;
 pub const OPTIONS: &[&str] = &["base_url"];
 
 /// The endpoint paths this adapter asks at, on either host.
-pub const ENDPOINT_PATHS: &[&str] = &[QUOTA_PATH, RESET_PATH];
+pub const ENDPOINT_PATHS: &[&str] = &[QUOTA_PATH, RESET_PATH, BALANCE_PATH];
 
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
-/// This is the refresh unit: it may issue one request (a failed quota call) or two
-/// (quota, then the reset-card list). The adapter knows nothing about a previous
-/// snapshot; the caller merges.
+/// This is the refresh unit: it may issue one request (a failed quota call) or three
+/// (quota, the reset-card list, the account report). The adapter knows nothing about a
+/// previous snapshot; the caller merges.
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
     // Core deliberately does not decide whether a provider needs a credential, so the
     // adapter that does says so here. A blank value is the same as none: it would only
@@ -192,15 +211,17 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         });
     };
 
-    // The quota answer parsed, so the refresh is a success whatever the detail call
-    // does. The reset list is the second and last request of this refresh.
+    // The quota answer parsed, so the refresh is a success whatever the detail calls
+    // do. The reset list and the account report are the second and third requests of
+    // this refresh.
     let reset_cards = fetch_reset_cards(&base, key, ctx.http);
+    let balances = fetch_balance(&base, key, ctx.http);
 
-    Ok(normalise(&body, ctx.now, reset_cards))
+    Ok(normalise(&body, ctx.now, reset_cards, balances))
 }
 
-/// The one GET a refresh makes: the bare key, an explicit JSON accept, and quorgi's
-/// own user agent. The reset list takes the same credential and headers.
+/// One GET of this adapter: the bare key, an explicit JSON accept, and quorgi's own
+/// user agent. Every endpoint here takes the same credential and headers.
 fn signed_get(url: &str, key: &str) -> HttpRequest {
     HttpRequest::get(url)
         .header("Authorization", key)
@@ -208,17 +229,22 @@ fn signed_get(url: &str, key: &str) -> HttpRequest {
         .header("User-Agent", USER_AGENT)
 }
 
-/// Where the reset list lives for one base: the quota suffix is stripped first, so a
-/// base naming the full quota URL and a bare host reach the same place. A relay path
-/// prefix is kept.
-fn reset_cards_url(base: &str) -> String {
+/// The URL of one detail endpoint for a base: whatever the base already names of the
+/// other endpoints is stripped first, so a base holding the full quota URL and a bare
+/// host reach the same place. A relay path prefix is kept.
+fn detail_url(base: &str, path: &str, query: &str) -> String {
     let base = base.trim_end_matches('/');
-    // Accept the quota URL or the reset URL itself, with or without its query, as a
-    // base; a relay path prefix stays in front of the endpoint either way.
+    // Accept any of the endpoints, with or without its query, as a base; a relay path
+    // prefix stays in front of the endpoint either way.
     let base = base.strip_suffix(RESET_QUERY).unwrap_or(base);
     let base = base.strip_suffix(RESET_PATH).unwrap_or(base);
     let prefix = base.strip_suffix(QUOTA_PATH).unwrap_or(base);
-    format!("{prefix}{RESET_PATH}{RESET_QUERY}")
+    format!("{prefix}{path}{query}")
+}
+
+/// Where the reset list lives for one base.
+fn reset_cards_url(base: &str) -> String {
+    detail_url(base, RESET_PATH, RESET_QUERY)
 }
 
 /// The reset cards the account holds, or `None` when the endpoint did not answer
@@ -285,6 +311,79 @@ fn fetch_reset_cards(base: &str, key: &str, http: &dyn HttpClient) -> Option<Res
         count: available,
         cards: Some(cards),
     })
+}
+
+/// The account's money, or nothing when the endpoint did not answer usefully.
+///
+/// `GET /api/biz/account/query-customer-account-report` reports what the account holds.
+/// `availableBalance` is the spendable figure and wins; when it is absent or `null`,
+/// `balance` answers instead, and when neither is a finite number the report carries no
+/// balance. The body has no currency field, so [`currency`] reads the host.
+///
+/// The refresh already succeeded: every failure here is an absent detail, never an
+/// error and never a balance of zero. A zero the provider sent is a balance and is kept.
+fn fetch_balance(base: &str, key: &str, http: &dyn HttpClient) -> Vec<Balance> {
+    let Some(value) = balance_value(base, key, http) else {
+        return Vec::new();
+    };
+
+    vec![Balance {
+        value,
+        unit: Unit::Usd {
+            currency: currency(base).to_string(),
+        },
+    }]
+}
+
+/// The amount the account report states, after the two fields are tried in order.
+fn balance_value(base: &str, key: &str, http: &dyn HttpClient) -> Option<f64> {
+    let url = detail_url(base, BALANCE_PATH, "");
+    let response = http.execute(&signed_get(&url, key)).ok()?;
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+
+    let body: AccountReportResponse = serde_json::from_slice(&response.body).ok()?;
+    if matches!(body.success, Some(false)) {
+        return None;
+    }
+    // The same envelope rule as the reset list: `code: 200` is success, `code: 0` on
+    // some endpoints, and any other code at HTTP 200 did not answer the question.
+    if body
+        .code
+        .filter(|code| code.is_finite())
+        .is_some_and(|code| !matches!(code.round() as i64, 0 | 200))
+    {
+        return None;
+    }
+
+    let data = body.data.as_ref()?;
+    ["availableBalance", "balance"]
+        .iter()
+        .find_map(|name| data.get(*name).and_then(number_value))
+}
+
+/// The currency the account report is denominated in, read from the host because the
+/// body carries none.
+///
+/// The mainland host bills in yuan, every other host in dollars: a relay in front of
+/// either keeps its own hostname, and the default base is the international one, so a
+/// host quorgi cannot recognise is dollars.
+fn currency(base: &str) -> &'static str {
+    let host = base
+        .split_once("://")
+        .map_or(base, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+
+    let domestic = host == "bigmodel.cn" || host.ends_with(".bigmodel.cn");
+    if domestic { "CNY" } else { "USD" }
 }
 
 /// `expireTime` as the provider writes it: Beijing time, no zone marker. Reading it as
@@ -506,9 +605,28 @@ struct ResetEntry {
     expire_time: Option<String>,
 }
 
+// --- Account report -----------------------------------------------------------
+
+/// The account-report envelope. It shares the Zhipu family's `code` / `success` shape,
+/// so the same lenient readers apply. `data` stays a JSON value: the two amount fields
+/// are read by name, so one unexpected field costs nothing.
+#[derive(Debug, Default, Deserialize)]
+struct AccountReportResponse {
+    #[serde(default, deserialize_with = "lenient_number")]
+    code: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    success: Option<bool>,
+    data: Option<serde_json::Value>,
+}
+
 // --- Normalisation ------------------------------------------------------------
 
-fn normalise(body: &QuotaResponse, now: Timestamp, reset_cards: Option<ResetCards>) -> Observation {
+fn normalise(
+    body: &QuotaResponse,
+    now: Timestamp,
+    reset_cards: Option<ResetCards>,
+    balances: Vec<Balance>,
+) -> Observation {
     let mut used_ids = HashSet::new();
     let windows: Vec<Window> = body
         .limit_entries()
@@ -520,9 +638,10 @@ fn normalise(body: &QuotaResponse, now: Timestamp, reset_cards: Option<ResetCard
     Observation {
         plan: body.plan(),
         windows,
-        // The quota endpoint reports usage, not money or credits. Nothing here is a
-        // balance, so nothing is produced, and an absent amount is not a cap either.
-        balances: Vec::new(),
+        // The account report is the only source of money here; the quota windows never
+        // become a balance, because a percentage of an unknown allowance is not an
+        // amount the provider stated.
+        balances,
         unlimited: false,
         reset_cards,
         // The provider sends no observation time of its own; `observed_at` is the
@@ -653,7 +772,10 @@ fn raw_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{DOMESTIC_BASE_URL, QUOTA_PATH, beijing_time, reset_cards_url};
+    use super::{
+        BALANCE_PATH, DOMESTIC_BASE_URL, QUOTA_PATH, beijing_time, currency, detail_url,
+        reset_cards_url,
+    };
     use crate::common::endpoint_url;
 
     fn instant(text: &str) -> jiff::Timestamp {
@@ -716,6 +838,46 @@ mod tests {
             ),
         ] {
             assert_eq!(reset_cards_url(base), expected, "{base}");
+        }
+    }
+
+    #[test]
+    fn the_balance_url_follows_the_quota_base_and_keeps_a_relay_prefix() {
+        for (base, expected) in [
+            (
+                "https://api.z.ai",
+                "https://api.z.ai/api/biz/account/query-customer-account-report",
+            ),
+            (
+                "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+                "https://open.bigmodel.cn/api/biz/account/query-customer-account-report",
+            ),
+            (
+                "https://gateway.example.com/zai/",
+                "https://gateway.example.com/zai/api/biz/account/query-customer-account-report",
+            ),
+            (
+                "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+                "https://api.z.ai/api/biz/account/query-customer-account-report",
+            ),
+        ] {
+            assert_eq!(detail_url(base, BALANCE_PATH, ""), expected, "{base}");
+        }
+    }
+
+    #[test]
+    fn the_reports_currency_comes_from_the_host() {
+        for (base, expected) in [
+            ("https://open.bigmodel.cn", "CNY"),
+            ("https://open.bigmodel.cn/", "CNY"),
+            ("https://bigmodel.cn/api/monitor/usage/quota/limit", "CNY"),
+            ("https://API.BIGMODEL.CN", "CNY"),
+            ("https://api.z.ai", "USD"),
+            ("https://gateway.example.com/zai", "USD"),
+            ("https://notbigmodel.cn", "USD"),
+            ("https://bigmodel.cn.evil.example.com", "USD"),
+        ] {
+            assert_eq!(currency(base), expected, "{base}");
         }
     }
 

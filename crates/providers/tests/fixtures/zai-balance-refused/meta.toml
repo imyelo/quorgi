@@ -1,0 +1,6 @@
+synthetic = true
+note = "synthetic; a refused request delivered under HTTP 200, the shape Zhipu-family APIs use for an expired key"
+http_status = 200
+reset_cards_status = 200
+balance_status = 200
+referenced_by = ["ZAI-36"]

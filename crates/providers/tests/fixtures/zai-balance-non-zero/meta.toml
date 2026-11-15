@@ -1,0 +1,6 @@
+synthetic = true
+note = "synthetic; the measured account-report shape with invented values. availableBalance is the spendable figure and differs from balance, so the precedence is observable"
+http_status = 200
+reset_cards_status = 200
+balance_status = 200
+referenced_by = ["ZAI-32", "ZAI-33", "ZAI-37"]

@@ -1,0 +1,6 @@
+synthetic = true
+note = "synthetic; a body that is not JSON at all, as a proxy's maintenance page is"
+http_status = 200
+reset_cards_status = 200
+balance_status = 200
+referenced_by = ["ZAI-36"]

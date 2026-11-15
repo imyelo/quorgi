@@ -1,0 +1,32 @@
+{
+  "code": 200,
+  "msg": "synthetic",
+  "success": true,
+  "trace_id": "synthetic-trace",
+  "data": {
+    "level": "pro",
+    "limits": [
+      {
+        "type": "CREDIT_LIMIT",
+        "unit": 3,
+        "number": 5,
+        "usage": 1000,
+        "currentValue": 200,
+        "remaining": 800,
+        "percentage": 12
+      },
+      {
+        "type": "CREDIT_LIMIT",
+        "unit": 6,
+        "number": 7,
+        "usage": 10000,
+        "currentValue": 4650,
+        "remaining": 5350,
+        "percentage": 46.5,
+        "nextResetTime": 1794873600000
+      }
+    ],
+    "spend_control": { "enabled": false },
+    "rate_limit_reached_type": null
+  }
+}
