@@ -182,17 +182,17 @@ fn money(snapshot: &Snapshot) -> Option<String> {
 }
 
 /// The countdown for a recurring window, the span for an allowance.
+///
+/// An allowance with only one end named prints that end: a granted quota usually has an
+/// expiry and no start, and "until" is what "-- → date" was pretending to say. An
+/// allowance naming neither end prints `--`, because there is no moment to wait for.
 fn reset_column(window: &Window, now: Timestamp) -> String {
     if window.kind == WindowKind::Allowance {
-        return format!(
-            "{} → {}",
-            window
-                .starts_at
-                .map_or_else(|| "--".to_string(), |at| at.to_string()),
-            window
-                .expires_at
-                .map_or_else(|| "--".to_string(), |at| at.to_string())
-        );
+        return match (window.starts_at, window.expires_at) {
+            (Some(start), Some(end)) => format!("{start} → {end}"),
+            (Some(at), None) | (None, Some(at)) => at.to_string(),
+            (None, None) => "--".to_string(),
+        };
     }
 
     match window.resets_at {

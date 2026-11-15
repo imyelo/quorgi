@@ -325,6 +325,36 @@ fn an_unlimited_account_with_no_windows_says_so_instead_of_a_bare_name() {
 }
 
 #[test]
+fn an_allowance_with_only_an_expiry_names_that_expiry_alone() {
+    let now = at("2026-11-13T00:00:00Z");
+    let mut account = snapshot(Some(now));
+    account.status = Status::Ok;
+    account.windows = vec![Window {
+        id: "key".to_string(),
+        name: "Key quota".to_string(),
+        primary: true,
+        kind: WindowKind::Allowance,
+        duration_secs: None,
+        anchor: None,
+        starts_at: None,
+        resets_at: None,
+        expires_at: Some(at("2027-01-15T08:00:00Z")),
+        used: None,
+        limit: None,
+        remaining: None,
+        used_percent: Some(25.0),
+        remaining_percent: Some(75.0),
+    }];
+
+    // "-- → date" would be an arrow with nothing to point from; the one end it has is
+    // the whole answer.
+    assert_eq!(
+        render(&account, now, None),
+        "codex-work  Key quota  75%  2027-01-15T08:00:00Z\n"
+    );
+}
+
+#[test]
 fn a_windowless_account_shows_its_balance_where_the_window_columns_would_be() {
     let now = at("2026-11-13T00:00:00Z");
     let mut account = snapshot(Some(now));

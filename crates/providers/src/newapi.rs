@@ -65,9 +65,12 @@
 //! mode reads that flag and also NewAPI's `quota: -1`, the two spellings tokenmonitor's
 //! `newapiAccountQuota` accepts.
 //!
-//! NewAPI reports usage as a balance and nothing else, so `windows` is always empty.
-//! A window derived from a quota would be quorgi's arithmetic, not the provider's
-//! answer.
+//! NewAPI reports a balance and, in token mode, one cap: the quota the account granted
+//! that key. Account mode has no window at all, because money the account holds is not
+//! a limit with a reset. A key's quota is: it is spent down and it can expire, so it
+//! travels as an `Allowance` window with `total_used` and `total_granted` as its used
+//! and limit, and the expiry the site sends. What quorgi will not do is derive a window
+//! the provider never stated.
 //!
 //! # Failure classification
 //!
@@ -119,10 +122,13 @@
 //! Numeric fields are read leniently (PRD C26): a JSON string holding a number is a
 //! number, and one unreadable value becomes unknown rather than failing the body.
 
+use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use quorgi_core::domain::{Account, Balance, Failure, Observation, Status, Unit};
+use quorgi_core::domain::{
+    Account, Amount, Balance, Failure, Observation, Status, Unit, Window, WindowKind,
+};
 use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
@@ -356,16 +362,24 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     let currency = site
         .text(&["currency", "currency_code", "currencyCode"])
         .unwrap_or_else(|| DEFAULT_CURRENCY.to_string());
+    let unit = Unit::Usd { currency };
+
+    // A key's quota is a cap the provider states, so it earns a window. The account's
+    // own money does not: there is nothing to spend it down against and nothing to
+    // reset.
+    let windows = match mode {
+        Mode::Account => Vec::new(),
+        Mode::Token => key_window(&record, per_unit, value, &unit)
+            .into_iter()
+            .collect(),
+    };
 
     Ok(Observation {
         // NewAPI reports no plan name on this endpoint, and a billing group is not a
         // plan: nothing is promoted into the field.
         plan: None,
-        windows: Vec::new(),
-        balances: vec![Balance {
-            value,
-            unit: Unit::Usd { currency },
-        }],
+        windows,
+        balances: vec![Balance { value, unit }],
         // A finite balance was converted above; a site never reports both an amount
         // and "no upper bound" for the same record.
         unlimited: false,
@@ -429,6 +443,61 @@ fn reading(record: &Envelope, mode: Mode) -> Result<Reading, Failure> {
                 )
             }),
     }
+}
+
+/// The key's quota as an allowance: what the account granted it, what it has spent, and
+/// when it expires.
+///
+/// `remaining` is the balance this refresh already converted, so the window and the
+/// balance cannot disagree about the same money. No granted quota means no allowance:
+/// there is no denominator to meter against, and an uncapped key never reaches here.
+fn key_window(record: &Envelope, per_unit: f64, remaining: f64, unit: &Unit) -> Option<Window> {
+    let granted = record
+        .number(&["total_granted"])
+        .filter(|value| *value > 0.0)?;
+    let used = record.number(&["total_used"]).unwrap_or(0.0).max(0.0);
+    // An account can let a key overspend its grant. The meter still belongs between
+    // empty and full rather than off the end of the bar.
+    let used_percent = (used / granted * 100.0).clamp(0.0, 100.0);
+
+    let amount = |quota: f64| Amount {
+        value: quota / per_unit,
+        unit: unit.clone(),
+    };
+
+    Some(Window {
+        id: "key".to_string(),
+        // The key names itself in the body; nothing quorgi made up is preferred over it.
+        name: record
+            .text(&["name"])
+            .unwrap_or_else(|| "Key quota".to_string()),
+        primary: true,
+        kind: WindowKind::Allowance,
+        duration_secs: None,
+        anchor: None,
+        starts_at: None,
+        // An allowance does not refill, so there is no reset to wait for.
+        resets_at: None,
+        expires_at: expiry(record),
+        used: Some(amount(used)),
+        limit: Some(amount(granted)),
+        remaining: Some(Amount {
+            value: remaining,
+            unit: unit.clone(),
+        }),
+        used_percent: Some(used_percent),
+        remaining_percent: Some(100.0 - used_percent),
+    })
+}
+
+/// The key's expiry, when the site names a moment rather than NewAPI's `0` for "never".
+fn expiry(record: &Envelope) -> Option<Timestamp> {
+    let seconds = record.number(&["expires_at"])?;
+    if !(seconds.is_finite() && seconds > 0.0) {
+        return None;
+    }
+
+    Timestamp::from_second(seconds.round() as i64).ok()
 }
 
 /// The base URL an account names. Unlike other providers there is no default: a

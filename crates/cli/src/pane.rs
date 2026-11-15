@@ -288,7 +288,15 @@ fn tier(remaining: Option<f64>) -> Option<Color> {
 /// When a window resets, or the span an allowance covers.
 fn detail(window: &Window, now: Timestamp) -> String {
     if window.kind == WindowKind::Allowance {
-        return format!("{} → {}", stamp(window.starts_at), stamp(window.expires_at));
+        // A granted quota usually names an expiry and no start, so the single end it
+        // has is printed alone rather than behind an arrow with nothing before it.
+        return match (window.starts_at, window.expires_at) {
+            (Some(start), Some(end)) => {
+                format!("{start} → {end}", start = stamp(start), end = stamp(end))
+            }
+            (Some(at), None) | (None, Some(at)) => stamp(at),
+            (None, None) => String::new(),
+        };
     }
 
     match window.resets_at {
@@ -300,9 +308,8 @@ fn detail(window: &Window, now: Timestamp) -> String {
     }
 }
 
-fn stamp(at: Option<Timestamp>) -> String {
-    at.map(|at| at.strftime("%m-%d %H:%M").to_string())
-        .unwrap_or_else(|| "--".to_string())
+fn stamp(at: Timestamp) -> String {
+    at.strftime("%m-%d %H:%M").to_string()
 }
 
 /// The status marker and the stale mark, in the same words `get` uses.
@@ -1199,6 +1206,26 @@ mod tests {
         let text = frame(&view(&entries, &display), 80, 4);
 
         assert!(text.contains("$12.40 (no USD→CNY rate"), "{text}");
+    }
+
+    #[test]
+    fn an_allowance_names_the_one_end_it_has() {
+        let mut key = window("key", 75.0);
+        key.kind = WindowKind::Allowance;
+        key.duration_secs = None;
+        key.resets_at = None;
+        key.expires_at = Some("2027-01-15T08:00:00Z".parse().expect("timestamp"));
+
+        let mut snapshot = snapshot("anyrouter", "newapi", Status::Ok);
+        snapshot.windows = vec![key];
+        let entries = [entry("AnyRouter", "newapi", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let text = frame(&view(&entries, &display), 72, 4);
+
+        // No start to print, so the expiry stands alone instead of behind an arrow.
+        assert!(text.contains("01-15 08:00"), "{text}");
+        assert!(!text.contains("→"), "{text}");
     }
 
     #[test]

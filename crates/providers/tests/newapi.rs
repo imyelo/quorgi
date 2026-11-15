@@ -52,7 +52,7 @@ use jiff::Timestamp;
 use quorgi_core::credential::ResolvedCredential;
 use quorgi_core::domain::{
     Account, AccountId, Balance, CredentialKind, CredentialRef, Failure, Observation, ProviderId,
-    Snapshot, Status, Unit,
+    Snapshot, Status, Unit, WindowKind,
 };
 use quorgi_core::store::SnapshotStore;
 use quorgi_providers::FetchContext;
@@ -469,9 +469,10 @@ fn no_user_id_selects_token_mode_and_sends_no_user_id_header() {
         },
         "1500000 available at 500000 per unit is three dollars"
     );
-    assert!(
-        observation.windows.is_empty(),
-        "a balance is still not a window"
+    assert_eq!(
+        observation.windows.len(),
+        1,
+        "the key's granted quota is a cap, so it is one window"
     );
     assert_eq!(wire.requests().len(), 2, "both endpoints are still asked");
 
@@ -1094,6 +1095,72 @@ fn a_user_id_in_either_place_selects_account_mode() {
     refresh_with(&token_account("newapi-work", SITE_A), &credential(), &wire).expect("token body");
     assert_eq!(wire.urls(), vec![token_url(SITE_A), status_url(SITE_A)]);
     assert_eq!(wire.requests()[0].header_value("New-Api-User"), None);
+}
+
+// NEW-36
+#[test]
+fn a_limited_key_reports_its_quota_as_an_allowance_with_what_it_spent() {
+    let wire = Site::load("newapi-token-ok").wire(SITE_A);
+
+    let observation = refresh_with(&token_account("newapi-work", SITE_A), &credential(), &wire)
+        .expect("the token body");
+
+    let window = observation
+        .windows
+        .first()
+        .expect("the granted quota is a cap, so it is a window");
+    assert_eq!(window.id, "key", "the id is stable, not the key's own name");
+    assert_eq!(window.name, "synthetic-key", "the key names itself");
+    assert!(window.primary, "it is the only window");
+    assert_eq!(
+        window.kind,
+        WindowKind::Allowance,
+        "granted once and spent down, so it does not refill"
+    );
+    assert_eq!(window.resets_at, None);
+    assert_eq!(
+        window.expires_at, None,
+        "expires_at 0 means it never expires"
+    );
+
+    // 2000000 granted and 500000 spent, at 500000 units per dollar.
+    assert_eq!(window.limit.as_ref().map(|amount| amount.value), Some(4.0));
+    assert_eq!(window.used.as_ref().map(|amount| amount.value), Some(1.0));
+    assert_eq!(
+        window.remaining.as_ref().map(|amount| amount.value),
+        Some(3.0)
+    );
+    assert_eq!(window.used_percent, Some(25.0));
+    assert_eq!(window.remaining_percent, Some(75.0));
+
+    // The window and the balance describe the same money; they may not disagree.
+    assert_eq!(balance(&observation).value, 3.0);
+}
+
+// NEW-37
+#[test]
+fn a_key_that_expires_carries_that_moment_as_its_expiry() {
+    let wire = Wire::new()
+        .route(
+            token_url(SITE_A),
+            200,
+            r#"{"code":true,"data":{"total_granted":1000000,"total_used":250000,"total_available":750000,"unlimited_quota":false,"expires_at":1800000000}}"#,
+        )
+        .route(
+            status_url(SITE_A),
+            200,
+            r#"{"data":{"quota_per_unit":500000}}"#,
+        );
+
+    let observation = refresh_with(&token_account("newapi-work", SITE_A), &credential(), &wire)
+        .expect("the token body");
+
+    let window = observation.windows.first().expect("a window");
+    assert_eq!(
+        window.expires_at,
+        Some("2027-01-15T08:00:00Z".parse().expect("timestamp")),
+        "unix seconds, not something quorgi computed"
+    );
 }
 
 // NEW-25
