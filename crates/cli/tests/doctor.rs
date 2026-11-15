@@ -820,6 +820,74 @@ fn a_binding_can_be_judged_even_when_quorgi_config_names_no_key() {
     assert!(detail(&value, "pane.keybinding").contains("free"));
 }
 
+// DOC-12
+#[test]
+fn an_uncapped_newapi_key_says_where_the_balance_actually_lives() {
+    let home = temp_home();
+    write(
+        home.path(),
+        "config.toml",
+        concat!(
+            "[[accounts]]\n",
+            "id = \"relay-token\"\n",
+            "provider = \"newapi\"\n",
+            "credential = { kind = \"secret\", name = \"relay-token\" }\n",
+            "options = { base_url = \"https://relay.example.com\" }\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"relay-account\"\n",
+            "provider = \"newapi\"\n",
+            "credential = { kind = \"secret\", name = \"relay-account\" }\n",
+            "options = { base_url = \"https://relay.example.com\", mode = \"account\" }\n",
+        ),
+    );
+    write_secrets(
+        home.path(),
+        "relay-token = \"sk-synthetic-key\"\nrelay-account = \"account-access-token\"\n",
+    );
+    // Both accounts are uncapped. Only the token-mode one has asked the question the
+    // balance answers, because an account-mode site says so about the account itself.
+    for account in ["relay-token", "relay-account"] {
+        write(
+            home.path(),
+            &format!("cache/snapshots/{account}.json"),
+            &json!({
+                "account": account,
+                "provider": "newapi",
+                "status": "ok",
+                "plan": null,
+                "unlimited": true,
+                "windows": [],
+                "balances": [],
+                "reset_cards": null,
+                "observed_at": Timestamp::now().to_string(),
+                "source_time": null,
+                "error": null,
+            })
+            .to_string(),
+        );
+    }
+
+    let output = run(home.path(), &["doctor", "--json"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let value = envelope(&output);
+    let rows: Vec<&Value> = value["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .filter(|row| row["id"] == "account.newapi_balance")
+        .collect();
+
+    // One row, for the token-mode account: an sk- key is the only credential that
+    // cannot reach the balance, so that is the only account the advice fits.
+    assert_eq!(rows.len(), 1, "one row, for the key-mode account");
+    assert_eq!(rows[0]["status"], "warn");
+    let text = rows[0]["detail"].as_str().expect("detail");
+    assert!(text.contains("system access token"), "{text}");
+    assert!(text.contains("options.mode = \"account\""), "{text}");
+}
+
 fn base64url_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();

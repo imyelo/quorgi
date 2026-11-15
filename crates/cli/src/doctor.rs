@@ -501,6 +501,12 @@ fn block(
         .as_ref()
         .ok()
         .and_then(|stored: &StoredCredential| stored.access_token.as_deref());
+    // A credential file may record the account id, which is the fallback a NewAPI
+    // account reads when the config repeats no user id.
+    let credential_id = read
+        .as_ref()
+        .ok()
+        .and_then(|stored: &StoredCredential| stored.account_id.as_deref());
     // The token itself is the one value a stored error must never repeat. The adapters
     // already redact what they send, but this file may have been written by an older
     // build, so the known secret is removed again here rather than trusted.
@@ -530,13 +536,10 @@ fn block(
     if let Some(check) = base_url_check(account) {
         checks.push(check);
     }
-    if let Some(check) = newapi_mode_check(
-        account,
-        token,
-        read.as_ref()
-            .ok()
-            .and_then(|stored| stored.account_id.as_deref()),
-    ) {
+    if let Some(check) = newapi_mode_check(account, token, credential_id) {
+        checks.push(check);
+    }
+    if let Some(check) = newapi_unlimited_check(account, credential_id, &stored) {
         checks.push(check);
     }
     checks.push(policy_check(config, account));
@@ -936,6 +939,47 @@ fn newapi_mode_check(
             ),
         ),
     })
+}
+
+/// NewAPI's split runs deeper than the endpoint choice: the balance is not obtainable
+/// from an API key at all.
+///
+/// Every account endpoint (`/api/user/self`, `/api/user/dashboard`, `/api/data/self`,
+/// `/api/token/`, `/api/log/self`, `/api/user/aff`, `/api/user/topup/self`) answers an
+/// `sk-` key with `401 Unauthorized, invalid access token`, and nothing on the site
+/// exchanges one credential for the other. So a token-mode account whose key reports
+/// itself uncapped has no money answer at all, and that is invisible from the snapshot
+/// alone: `unlimited` is a truthful answer to a question nobody asked. The row says so
+/// once, because the fix is one copy from the site's own settings page and no amount of
+/// retrying or reconfiguring will produce it.
+fn newapi_unlimited_check(
+    account: &Account,
+    credential_id: Option<&str>,
+    stored: &StoredSnapshot,
+) -> Option<Check> {
+    const PROVIDER: &str = "newapi";
+
+    if account.provider.as_str() != PROVIDER {
+        return None;
+    }
+
+    let user_id = providers::newapi::user_id(account, credential_id);
+    let mode = Mode::resolve(account.option_text("mode").as_deref(), user_id.as_deref()).ok()?;
+    if mode != Mode::Token {
+        return None;
+    }
+
+    let StoredSnapshot::Loaded(snapshot) = stored else {
+        return None;
+    };
+    if !snapshot.unlimited {
+        return None;
+    }
+
+    Some(Check::warn(
+        "account.newapi_balance",
+        "this key reports itself uncapped, so the account has no money figure to show; a balance needs a system access token copied from the site's settings, which an sk- key cannot obtain — set options.mode = \"account\" and use that token",
+    ))
 }
 
 /// The effective TTL and interval, and whether each came from the config.
