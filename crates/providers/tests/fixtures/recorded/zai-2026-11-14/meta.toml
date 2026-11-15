@@ -1,11 +1,14 @@
 synthetic = false
 recorded = true
 recorded_on = "2026-11-14"
-source = "one live GET https://open.bigmodel.cn/api/monitor/usage/quota/limit on 2026-11-14 from this machine, with the plan-lite key from ~/.config/quorgi/secrets.toml; the body is byte-for-byte what the service sent"
+source = "two live GETs on 2026-11-14 and 2026-11-15 from this machine, with the plan-lite key from ~/.config/quorgi/secrets.toml; each body is byte-for-byte what the service sent: https://open.bigmodel.cn/api/monitor/usage/quota/limit (2026-11-14), then https://open.bigmodel.cn/api/biz/customer-package-reset/list?targetType=PERSONAL (2026-11-15)"
 request_header = "Authorization: <the bare key, sent as-is with no scheme prefix>"
 http_status = 200
+reset_cards_status = 200
+reset_cards_recorded_on = "2026-11-15"
 plan_at_capture = "lite"
 windows_at_capture = 2
-redaction = "none required: the body carries the plan label, two type strings, the unit enum, usage counts, one percentage and one millisecond epoch, and no key, account id, email or token"
-note = "A real capture, not a design example. The response contradicts the inferred shape: windows are identified by unit (3 = 5-hour, 6 = week), not by a key or name, and type is the category CREDIT_LIMIT; type and the number multiple are not names. usage is the limit, currentValue the used count, remaining what is left. percentage is the used percentage (18 used, 8181 of 10000 remaining). nextResetTime is milliseconds and only the weekly window carries one. Read ticket 12 before re-recording"
-referenced_by = ["ZAI-23", "ZAI-24"]
+reset_cards_at_capture = 4
+redaction = "reset-cards' customerId and five-hour recordId are placeholders; neither body carries a key, token, real account id or email. usage carries the plan label, type strings, the unit enum, counts, one percentage and one millisecond epoch; reset-cards carries the customerId and recordId fields at placeholder values, grant types, Beijing expiry strings and availability flags"
+note = "A real capture, not a design example. The quota response contradicts the inferred shape: windows are identified by unit (3 = 5-hour, 6 = week), not by a key or name, and type is the category CREDIT_LIMIT. usage is the limit, currentValue the used count, remaining what is left. nextResetTime is milliseconds. The reset list was captured the next day: four entries, one unavailable 5-hour card and three available weekly cards expiring 2026-12-22 23:59:59 Beijing time. expireTime has no zone marker. Read tickets 12 and 35 before re-recording"
+referenced_by = ["ZAI-23", "ZAI-24", "ZAI-25", "ZAI-26", "ZAI-27", "ZAI-28", "ZAI-29", "ZAI-30", "ZAI-31"]

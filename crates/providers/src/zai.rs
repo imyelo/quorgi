@@ -1,4 +1,5 @@
-//! The Z.ai GLM adapter: one GET, two quota windows identified by unit, no balance.
+//! The Z.ai GLM adapter: one or two GETs, two quota windows identified by unit, no
+//! balance.
 //!
 //! Z.ai answers `/api/monitor/usage/quota/limit` on `https://api.z.ai`, and the same
 //! path on the domestic host `https://open.bigmodel.cn`. An account may override the
@@ -9,7 +10,24 @@
 //! missing or blank key is `misconfigured` and costs no request: the adapter is the
 //! only place that knows this provider needs one.
 //!
-//! One refresh is one request. A live capture (2026-11-14) shows the account's quota
+//! One refresh is one request when the quota call fails, and two when it succeeds:
+//! the quota response is followed by `/api/biz/customer-package-reset/list`, the
+//! account's reset cards. The second request carries the same key and headers, and is
+//! made only after the quota body parsed: a failed quota call stays a single request.
+//! A failed reset-card call — transport, non-2xx, a failure envelope, malformed JSON,
+//! `data: null`, no card arrays — is not a failed refresh: the observation is still
+//! `ok` with `reset_cards: None`, because no answer is not zero cards. Two empty
+//! arrays are an answer, and become `count: 0` with an empty card list.
+//!
+//! Reset entries are counted only when `available` is not explicitly `false`; a
+//! missing `available` counts as available. `grantType` is where the card came from,
+//! not its state, so each included card is `"available"`. `expireTime` is Beijing
+//! time with no zone marker (`YYYY-MM-DD HH:mm:ss`), so it is read as UTC+8. One
+//! unreadable expiry drops only that card: an absent `expires_at` would claim the
+//! card never expires, which the provider never said. The count still follows the
+//! available entries, so it can exceed the number of dated cards.
+//!
+//! A live capture (2026-11-14) shows the account's quota
 //! windows are identified by an enum, not by a name: `unit` 3 is the 5-hour window and
 //! `unit` 6 the week, and `number` is a multiple — both 7 and 1 have been observed for
 //! the weekly window — so it is not bound. The adapter turns that enum into a
@@ -59,7 +77,9 @@ use std::collections::HashSet;
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use quorgi_core::domain::{Account, Failure, Observation, Status, Window, WindowKind};
+use quorgi_core::domain::{
+    Account, Failure, Observation, ResetCard, ResetCards, Status, Window, WindowKind,
+};
 use quorgi_core::normalise::{dedupe_id, percentages, slug, window_id, window_name};
 use quorgi_core::redact::Redactor;
 
@@ -70,7 +90,7 @@ use crate::common::{
     lenient_text, refusal_message, status_location, timestamp_from_milliseconds,
     timestamp_from_seconds, unknown_unit,
 };
-use crate::http::{HttpRequest, USER_AGENT};
+use crate::http::{HttpClient, HttpRequest, USER_AGENT};
 
 /// The id the registry, config and the CLI agree on.
 pub const ID: &str = "zai";
@@ -84,6 +104,12 @@ pub const DOMESTIC_BASE_URL: &str = "https://open.bigmodel.cn";
 
 /// The quota path, identical on both hosts.
 pub const QUOTA_PATH: &str = "/api/monitor/usage/quota/limit";
+
+/// Where an account's reset cards are listed, on both hosts.
+pub const RESET_PATH: &str = "/api/biz/customer-package-reset/list";
+
+/// The one query the reset list takes: the personal package.
+const RESET_QUERY: &str = "?targetType=PERSONAL";
 
 /// One refresh per minute at most.
 ///
@@ -103,13 +129,14 @@ pub const DEFAULT_TTL_SECS: u64 = 300;
 /// The `options` keys this adapter reads.
 pub const OPTIONS: &[&str] = &["base_url"];
 
-/// The endpoint path this adapter asks at, on either host.
-pub const ENDPOINT_PATHS: &[&str] = &[QUOTA_PATH];
+/// The endpoint paths this adapter asks at, on either host.
+pub const ENDPOINT_PATHS: &[&str] = &[QUOTA_PATH, RESET_PATH];
 
 /// Fetches and normalises one account: provider data, or the failure that explains it.
 ///
-/// One call is one refresh and one request. The adapter knows nothing about a
-/// previous snapshot; the caller merges.
+/// This is the refresh unit: it may issue one request (a failed quota call) or two
+/// (quota, then the reset-card list). The adapter knows nothing about a previous
+/// snapshot; the caller merges.
 pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
     // Core deliberately does not decide whether a provider needs a credential, so the
     // adapter that does says so here. A blank value is the same as none: it would only
@@ -127,7 +154,8 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
     };
 
     let redactor = Redactor::new().with_secret(key.to_owned());
-    let url = endpoint_url(&base_url_or(account, DEFAULT_BASE_URL), QUOTA_PATH);
+    let base = base_url_or(account, DEFAULT_BASE_URL);
+    let url = endpoint_url(&base, QUOTA_PATH);
 
     let response = match ctx.http.execute(&signed_get(&url, key)) {
         Ok(response) => response,
@@ -164,16 +192,109 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         });
     };
 
-    Ok(normalise(&body, ctx.now))
+    // The quota answer parsed, so the refresh is a success whatever the detail call
+    // does. The reset list is the second and last request of this refresh.
+    let reset_cards = fetch_reset_cards(&base, key, ctx.http);
+
+    Ok(normalise(&body, ctx.now, reset_cards))
 }
 
 /// The one GET a refresh makes: the bare key, an explicit JSON accept, and quorgi's
-/// own user agent.
+/// own user agent. The reset list takes the same credential and headers.
 fn signed_get(url: &str, key: &str) -> HttpRequest {
     HttpRequest::get(url)
         .header("Authorization", key)
         .header("Accept", "application/json")
         .header("User-Agent", USER_AGENT)
+}
+
+/// Where the reset list lives for one base: the quota suffix is stripped first, so a
+/// base naming the full quota URL and a bare host reach the same place. A relay path
+/// prefix is kept.
+fn reset_cards_url(base: &str) -> String {
+    let base = base.trim_end_matches('/');
+    // Accept the quota URL or the reset URL itself, with or without its query, as a
+    // base; a relay path prefix stays in front of the endpoint either way.
+    let base = base.strip_suffix(RESET_QUERY).unwrap_or(base);
+    let base = base.strip_suffix(RESET_PATH).unwrap_or(base);
+    let prefix = base.strip_suffix(QUOTA_PATH).unwrap_or(base);
+    format!("{prefix}{RESET_PATH}{RESET_QUERY}")
+}
+
+/// The reset cards the account holds, or `None` when the endpoint did not answer
+/// usefully.
+///
+/// The refresh already succeeded: every failure here is an absent detail, never an
+/// error and never a count of zero. A missing bucket counts as empty when the other
+/// one is an array; a bucket of the wrong type, both buckets absent, or `data` absent
+/// means the body did not describe the list.
+fn fetch_reset_cards(base: &str, key: &str, http: &dyn HttpClient) -> Option<ResetCards> {
+    let response = http
+        .execute(&signed_get(&reset_cards_url(base), key))
+        .ok()?;
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+
+    let body: ResetListResponse = serde_json::from_slice(&response.body).ok()?;
+    if matches!(body.success, Some(false)) {
+        return None;
+    }
+    // Zhipu-family APIs say `code: 200` on success and `code: 0` on some endpoints.
+    // A body that names another code at HTTP 200 did not answer the question.
+    if body
+        .code
+        .filter(|code| code.is_finite())
+        .is_some_and(|code| !matches!(code.round() as i64, 0 | 200))
+    {
+        return None;
+    }
+
+    let data = body.data.as_ref()?;
+    let mut available = 0_u32;
+    let mut cards = Vec::new();
+    let mut saw_bucket = false;
+
+    for bucket in ["fiveHourResets", "weekResets"] {
+        let Some(value) = data.get(bucket) else {
+            continue;
+        };
+        let entries = value.as_array()?;
+        saw_bucket = true;
+        for entry in entries {
+            let Ok(card) = serde_json::from_value::<ResetEntry>(entry.clone()) else {
+                continue;
+            };
+            // An explicit `false` is spent or expired history; absent is not a denial.
+            if card.available == Some(false) {
+                continue;
+            }
+            available += 1;
+            // A card the endpoint vouched for but cannot date is not a card that never
+            // expires: drop just this one and keep the rest.
+            if let Some(expires_at) = card.expire_time.as_deref().and_then(beijing_time) {
+                cards.push(ResetCard {
+                    expires_at: Some(expires_at),
+                    status: "available".to_string(),
+                });
+            }
+        }
+    }
+
+    saw_bucket.then_some(ResetCards {
+        count: available,
+        cards: Some(cards),
+    })
+}
+
+/// `expireTime` as the provider writes it: Beijing time, no zone marker. Reading it as
+/// UTC would shift every card by eight hours.
+fn beijing_time(text: &str) -> Option<Timestamp> {
+    let civil = jiff::civil::DateTime::strptime("%Y-%m-%d %H:%M:%S", text.trim()).ok()?;
+    let zoned = civil
+        .to_zoned(jiff::tz::TimeZone::fixed(jiff::tz::offset(8)))
+        .ok()?;
+    Some(zoned.timestamp())
 }
 
 // --- Envelope -----------------------------------------------------------------
@@ -354,9 +475,40 @@ impl LimitPayload {
     }
 }
 
+// --- Reset cards --------------------------------------------------------------
+
+/// The reset-list envelope. It shares the Zhipu family's `code` / `success` / `msg`
+/// shape with the quota endpoint, so the same lenient readers apply. `data` stays a
+/// JSON value: the two buckets are read by name, so one entry's odd field costs that
+/// entry, not the list.
+#[derive(Debug, Default, Deserialize)]
+struct ResetListResponse {
+    #[serde(default, deserialize_with = "lenient_number")]
+    code: Option<f64>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    success: Option<bool>,
+    data: Option<serde_json::Value>,
+}
+
+/// One reset card as the provider described it.
+#[derive(Debug, Default, Deserialize)]
+struct ResetEntry {
+    /// `false` means spent or expired. Absent is not a denial.
+    #[serde(default, deserialize_with = "lenient_bool")]
+    available: Option<bool>,
+    /// Beijing time, `YYYY-MM-DD HH:mm:ss`, with no zone marker.
+    #[serde(
+        rename = "expireTime",
+        default,
+        alias = "expire_time",
+        deserialize_with = "lenient_text"
+    )]
+    expire_time: Option<String>,
+}
+
 // --- Normalisation ------------------------------------------------------------
 
-fn normalise(body: &QuotaResponse, now: Timestamp) -> Observation {
+fn normalise(body: &QuotaResponse, now: Timestamp, reset_cards: Option<ResetCards>) -> Observation {
     let mut used_ids = HashSet::new();
     let windows: Vec<Window> = body
         .limit_entries()
@@ -372,7 +524,7 @@ fn normalise(body: &QuotaResponse, now: Timestamp) -> Observation {
         // balance, so nothing is produced, and an absent amount is not a cap either.
         balances: Vec::new(),
         unlimited: false,
-        reset_cards: None,
+        reset_cards,
         // The provider sends no observation time of its own; `observed_at` is the
         // moment quorgi read the answer.
         source_time: None,
@@ -501,8 +653,12 @@ fn raw_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
 
 #[cfg(test)]
 mod tests {
-    use super::{DOMESTIC_BASE_URL, QUOTA_PATH};
+    use super::{DOMESTIC_BASE_URL, QUOTA_PATH, beijing_time, reset_cards_url};
     use crate::common::endpoint_url;
+
+    fn instant(text: &str) -> jiff::Timestamp {
+        text.parse().expect("timestamp")
+    }
 
     #[test]
     fn both_hosts_carry_the_quota_path() {
@@ -529,5 +685,57 @@ mod tests {
             endpoint_url("https://gateway.example.com/zai/", QUOTA_PATH),
             "https://gateway.example.com/zai/api/monitor/usage/quota/limit"
         );
+    }
+
+    #[test]
+    fn the_reset_url_follows_the_quota_base_and_keeps_a_relay_prefix() {
+        for (base, expected) in [
+            (
+                "https://api.z.ai",
+                "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            ),
+            (
+                "https://open.bigmodel.cn/",
+                "https://open.bigmodel.cn/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            ),
+            (
+                "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+                "https://open.bigmodel.cn/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            ),
+            (
+                "https://gateway.example.com/zai/",
+                "https://gateway.example.com/zai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            ),
+            (
+                "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+                "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            ),
+            (
+                "https://api.z.ai/api/biz/customer-package-reset/list",
+                "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+            ),
+        ] {
+            assert_eq!(reset_cards_url(base), expected, "{base}");
+        }
+    }
+
+    #[test]
+    fn a_beijing_expiry_is_read_as_utc_plus_eight() {
+        assert_eq!(
+            beijing_time("2026-12-22 23:59:59"),
+            Some(instant("2026-12-22T15:59:59Z")),
+            "23:59:59 in Beijing is 15:59:59 UTC"
+        );
+        assert_eq!(
+            beijing_time(" 2026-11-15 21:53:38 "),
+            Some(instant("2026-11-15T13:53:38Z"))
+        );
+        assert_eq!(
+            beijing_time("2026-12-22T23:59:59Z"),
+            None,
+            "a zoned form is not the shape the provider sends"
+        );
+        assert_eq!(beijing_time("not a date"), None);
+        assert_eq!(beijing_time(""), None);
     }
 }

@@ -130,18 +130,43 @@ fn recorded_body() -> Vec<u8> {
     std::fs::read(support::fixture(RECORDED, "usage.json")).expect("the recorded body")
 }
 
+fn recorded_reset_body() -> Vec<u8> {
+    std::fs::read(support::fixture(RECORDED, "reset-cards.json")).expect("the recorded reset body")
+}
+
 fn recorded_meta() -> String {
     std::fs::read_to_string(support::fixture(RECORDED, "meta.toml")).expect("the recorded meta")
 }
 
-/// One refresh of the real capture, with the fixture account's placeholder key.
+/// One refresh of the real capture — quota, then the reset list — with the fixture
+/// account's placeholder key.
 fn run_recorded() -> Run {
     let scenario = Scenario::load("zai-ok");
     let account = account(&scenario);
-    let replay = Replay::new(vec![Ok(HttpResponse::new(200, recorded_body()))]);
+    let replay = Replay::new(vec![
+        Ok(HttpResponse::new(200, recorded_body())),
+        Ok(HttpResponse::new(200, recorded_reset_body())),
+    ]);
     let snapshot = merged(&account, &replay, now());
 
     Run { snapshot, replay }
+}
+
+/// One refresh of `zai-ok`'s quota followed by a reset-list answer written here.
+fn run_with_reset(reset: Result<HttpResponse, HttpError>) -> Run {
+    let scenario = Scenario::load("zai-ok");
+    let account = account(&scenario);
+    let replay = Replay::new(vec![
+        Ok(HttpResponse::new(200, scenario.body.clone())),
+        reset,
+    ]);
+    let snapshot = merged(&account, &replay, now());
+
+    Run { snapshot, replay }
+}
+
+fn run_with_reset_body(body: impl Into<Vec<u8>>) -> Run {
+    run_with_reset(Ok(HttpResponse::new(200, body)))
 }
 
 // ZAI-01
@@ -221,7 +246,11 @@ fn a_full_response_becomes_a_five_hour_and_a_weekly_window() {
     );
     assert!(snapshot.reset_cards.is_none());
     assert!(snapshot.source_time.is_none());
-    assert_eq!(run.requests().len(), 1, "one refresh is one request");
+    assert_eq!(
+        run.requests().len(),
+        2,
+        "a successful quota call is followed by the reset list"
+    );
 }
 
 // ZAI-02
@@ -230,7 +259,7 @@ fn the_request_carries_the_bare_key_and_a_quorgi_user_agent() {
     let run = run("zai-ok");
     let requests = run.requests();
 
-    assert_eq!(requests.len(), 1);
+    assert_eq!(requests.len(), 2);
     let request = &requests[0];
     assert_eq!(
         request.url,
@@ -256,22 +285,26 @@ fn the_request_carries_the_bare_key_and_a_quorgi_user_agent() {
 fn the_domestic_host_and_an_account_override_are_honoured() {
     let scenario = Scenario::load("zai-ok");
 
-    for (base, expected) in [
+    for (base, expected, expected_reset) in [
         (
             "https://open.bigmodel.cn",
             "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+            "https://open.bigmodel.cn/api/biz/customer-package-reset/list?targetType=PERSONAL",
         ),
         (
             "https://open.bigmodel.cn/",
             "https://open.bigmodel.cn/api/monitor/usage/quota/limit",
+            "https://open.bigmodel.cn/api/biz/customer-package-reset/list?targetType=PERSONAL",
         ),
         (
             "https://api.z.ai/api/monitor/usage/quota/limit",
             "https://api.z.ai/api/monitor/usage/quota/limit",
+            "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL",
         ),
         (
             "https://gateway.example.com/zai",
             "https://gateway.example.com/zai/api/monitor/usage/quota/limit",
+            "https://gateway.example.com/zai/api/biz/customer-package-reset/list?targetType=PERSONAL",
         ),
     ] {
         let account = account_with_base(&scenario, base);
@@ -280,8 +313,9 @@ fn the_domestic_host_and_an_account_override_are_honoured() {
 
         assert_eq!(snapshot.status, Status::Ok, "{base}");
         let requests = replay.requests();
-        assert_eq!(requests.len(), 1, "{base}");
+        assert_eq!(requests.len(), 2, "{base}");
         assert_eq!(requests[0].url, expected, "{base}");
+        assert_eq!(requests[1].url, expected_reset, "{base}");
     }
 }
 
@@ -587,9 +621,16 @@ fn an_empty_or_missing_window_list_is_an_ok_empty_observation() {
         assert_eq!(run.snapshot.status, Status::Ok, "{body}");
         assert!(run.snapshot.windows.is_empty(), "{body}");
         assert!(run.snapshot.balances.is_empty(), "{body}");
-        assert!(run.snapshot.reset_cards.is_none(), "{body}");
+        assert!(
+            run.snapshot.reset_cards.is_none(),
+            "{body}: the queued reset answer is absent, so the detail stays unknown"
+        );
         assert!(run.snapshot.plan.is_none(), "{body}");
-        assert_eq!(run.requests().len(), 1, "{body}");
+        assert_eq!(
+            run.requests().len(),
+            2,
+            "{body}: the quota call succeeded, so the detail was attempted"
+        );
     }
 }
 
@@ -644,7 +685,11 @@ fn the_recorded_capture_is_the_five_hour_and_weekly_windows() {
 
     assert_eq!(snapshot.status, Status::Ok);
     assert_eq!(snapshot.plan.as_deref(), Some("lite"));
-    assert_eq!(run.requests().len(), 1);
+    assert_eq!(
+        run.requests().len(),
+        2,
+        "the capture is a quota call and a reset-list call"
+    );
 
     let ids: Vec<&str> = snapshot
         .windows
@@ -728,8 +773,27 @@ fn the_recorded_capture_is_the_five_hour_and_weekly_windows() {
         snapshot.balances.is_empty(),
         "the endpoint reports usage, not money"
     );
-    assert!(snapshot.reset_cards.is_none());
-    assert!(snapshot.source_time.is_none());
+    assert!(
+        snapshot.source_time.is_none(),
+        "the provider sends no observation time"
+    );
+
+    // The replay also answers the reset list captured the next day: three weekly cards
+    // are available and one 5-hour card is spent, so only the three are counted.
+    let reset_cards = snapshot
+        .reset_cards
+        .as_ref()
+        .expect("the reset list answered");
+    assert_eq!(reset_cards.count, 3);
+    let cards = reset_cards.cards.as_ref().expect("the cards were listed");
+    assert_eq!(cards.len(), 3, "the unavailable 5-hour entry is excluded");
+    for card in cards {
+        assert_eq!(card.expires_at, Some(at("2026-12-22T15:59:59Z")));
+        assert_eq!(
+            card.status, "available",
+            "status is availability, not the grant type"
+        );
+    }
 }
 
 // ZAI-24
@@ -741,6 +805,10 @@ fn the_recorded_fixture_says_it_is_a_real_capture_and_names_the_bare_key_header(
     assert!(meta.contains("recorded = true"), "{meta}");
     assert!(meta.contains("recorded_on = \"2026-11-14\""), "{meta}");
     assert!(meta.contains("http_status = 200"), "{meta}");
+    assert!(
+        meta.contains("reset_cards_status = 200"),
+        "the detail endpoint's status is recorded"
+    );
     assert!(meta.contains("redaction = "), "the redaction is recorded");
     let header = meta
         .lines()
@@ -757,6 +825,183 @@ fn the_recorded_fixture_says_it_is_a_real_capture_and_names_the_bare_key_header(
         !body.contains("Bearer") && !body.contains("Authorization"),
         "the body carries no credential: {body}"
     );
+}
+
+// ZAI-25
+#[test]
+fn an_empty_reset_list_is_zero_cards_and_an_absent_bucket_is_empty_too() {
+    for body in [
+        r#"{"code":200,"success":true,"data":{"fiveHourResets":[],"weekResets":[]}}"#,
+        // An API that omits an empty bucket still described the list.
+        r#"{"code":200,"success":true,"data":{"weekResets":[]}}"#,
+        r#"{"code":200,"success":true,"data":{"fiveHourResets":[]}}"#,
+    ] {
+        let run = run_with_reset_body(body);
+        let snapshot = &run.snapshot;
+
+        assert_eq!(snapshot.status, Status::Ok, "{body}");
+        assert!(snapshot.error.is_none(), "{body}");
+        let reset_cards = snapshot.reset_cards.as_ref().expect("an answered list");
+        assert_eq!(reset_cards.count, 0, "{body}");
+        assert_eq!(
+            reset_cards.cards.as_ref().map(Vec::len),
+            Some(0),
+            "{body}: an answer of none is an empty list, not unknown"
+        );
+        assert!(reset_cards.cards.is_some(), "{body}");
+        assert_eq!(run.requests().len(), 2, "{body}");
+    }
+}
+
+// ZAI-26
+#[test]
+fn only_unavailable_reset_cards_are_counted_out() {
+    let run = run_with_reset_body(
+        r#"{"code":200,"success":true,"data":{
+            "fiveHourResets":[
+                {"recordId":1,"grantType":"DIRECT","expireTime":"2026-11-15 21:53:38","available":false}
+            ],
+            "weekResets":[
+                {"recordId":9,"grantType":"GLOBAL","expireTime":"2026-12-22 23:59:59","available":false}
+            ]
+        }}"#,
+    );
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    let reset_cards = run.snapshot.reset_cards.as_ref().expect("an answered list");
+    assert_eq!(reset_cards.count, 0, "spent history is not a card");
+    assert_eq!(reset_cards.cards.as_ref().map(Vec::len), Some(0));
+}
+
+// ZAI-27
+#[test]
+fn a_failed_reset_list_is_an_ok_refresh_with_no_cards() {
+    for response in [
+        HttpResponse::new(500, b"internal error".to_vec()),
+        HttpResponse::new(404, b"not found".to_vec()),
+    ] {
+        let run = run_with_reset(Ok(response));
+
+        assert_eq!(run.snapshot.status, Status::Ok, "the quota answer stands");
+        assert!(run.snapshot.error.is_none());
+        assert!(
+            run.snapshot.reset_cards.is_none(),
+            "a failed detail is unknown, not zero"
+        );
+        assert_eq!(run.requests().len(), 2);
+    }
+
+    // A transport error is the same degradation.
+    let run = run_with_reset(Err(HttpError::Transport("connection reset".to_string())));
+    assert_eq!(run.snapshot.status, Status::Ok);
+    assert!(run.snapshot.error.is_none());
+    assert!(run.snapshot.reset_cards.is_none());
+}
+
+// ZAI-28
+#[test]
+fn a_reset_body_that_does_not_describe_a_list_is_unknown() {
+    for body in [
+        "not json at all",
+        r#"{"code":200,"success":false,"data":{"fiveHourResets":[],"weekResets":[]}}"#,
+        r#"{"code":500,"success":true,"data":{"fiveHourResets":[],"weekResets":[]}}"#,
+        r#"{"code":200,"success":true,"data":null}"#,
+        r#"{"code":200,"success":true}"#,
+        r#"{"code":200,"success":true,"data":{"targetType":"PERSONAL"}}"#,
+        r#"{"code":200,"success":true,"data":{"fiveHourResets":null}}"#,
+        r#"{"code":200,"success":true,"data":{"weekResets":{}}}"#,
+    ] {
+        let run = run_with_reset_body(body);
+
+        assert_eq!(run.snapshot.status, Status::Ok, "{body}");
+        assert!(run.snapshot.error.is_none(), "{body}");
+        assert!(run.snapshot.reset_cards.is_none(), "{body}");
+        assert_eq!(run.requests().len(), 2, "{body}");
+    }
+}
+
+// ZAI-29
+#[test]
+fn a_card_with_an_unreadable_expiry_is_dropped_but_still_counted() {
+    let run = run_with_reset_body(
+        r#"{"code":200,"success":true,"data":{
+            "fiveHourResets":[
+                {"grantType":"DIRECT","expireTime":"2026-11-15 21:53:38","available":true},
+                {"grantType":"DIRECT","expireTime":"soon","available":true}
+            ],
+            "weekResets":[
+                {"grantType":"GLOBAL","expireTime":"2026-12-22 23:59:59","available":true},
+                {"grantType":"GLOBAL","expireTime":null,"available":true}
+            ]
+        }}"#,
+    );
+
+    assert_eq!(run.snapshot.status, Status::Ok);
+    let reset_cards = run.snapshot.reset_cards.as_ref().expect("an answered list");
+    assert_eq!(
+        reset_cards.count, 4,
+        "the provider said four are available; the dates are detail"
+    );
+    let cards = reset_cards.cards.as_ref().expect("cards");
+    assert_eq!(cards.len(), 2, "only the dated cards survive");
+    assert!(cards.iter().all(|card| card.expires_at.is_some()));
+    assert!(cards.iter().any(|card| {
+        card.expires_at
+            .is_some_and(|at| at.to_string().starts_with("2026-11-15T13:53:38"))
+    }));
+    assert!(cards.iter().any(|card| {
+        card.expires_at
+            .is_some_and(|at| at.to_string().starts_with("2026-12-22T15:59:59"))
+    }));
+}
+
+// ZAI-30
+#[test]
+fn the_reset_request_carries_the_bare_key_and_a_quorgi_user_agent() {
+    let run = run_with_reset_body(r#"{"data":{"fiveHourResets":[],"weekResets":[]}}"#);
+    let requests = run.requests();
+
+    assert_eq!(requests.len(), 2);
+    let request = &requests[1];
+    assert_eq!(
+        request.url,
+        "https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL"
+    );
+    assert_eq!(
+        request.header_value("Authorization"),
+        Some("redacted-zai-key"),
+        "the reset list takes the same bare key"
+    );
+    assert_eq!(request.header_value("Accept"), Some("application/json"));
+    assert!(
+        request
+            .header_value("User-Agent")
+            .is_some_and(|agent| agent.starts_with("quorgi/")),
+        "headers: {:?}",
+        request.headers
+    );
+}
+
+// ZAI-31
+#[test]
+fn a_failed_quota_call_never_asks_for_reset_cards() {
+    for scenario in ["zai-401", "zai-429", "zai-500", "zai-body-401"] {
+        let run = run(scenario);
+        let requests = run.requests();
+
+        assert_eq!(requests.len(), 1, "{scenario}");
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.url.contains("customer-package-reset")),
+            "{scenario}: {:?}",
+            requests
+                .iter()
+                .map(|request| &request.url)
+                .collect::<Vec<_>>()
+        );
+        assert!(run.snapshot.reset_cards.is_none(), "{scenario}");
+    }
 }
 
 // The adapter's own defaults, observed through the registry-facing helper.
