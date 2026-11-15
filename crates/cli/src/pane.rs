@@ -18,8 +18,8 @@
 //! to wait for a socket. The refresh it then asks for is explicit, because a person
 //! opened the pane: it may run inside the TTL, but it still takes the account lock and
 //! still respects the coordinator's gates. One of those gates is the minimum interval,
-//! so `r` says which of its three states it is in — ready, blocked by the interval, or
-//! running — instead of accepting a press it would silently drop.
+//! and while it holds the footer drops the `r refresh` hint: the pane offers a key
+//! only while it would work, and a press it would refuse is ignored without a word.
 //!
 //! When stdout is not a terminal there is nothing to draw on, so the command degrades
 //! to the same text `get` prints and exits 0: a pipe gets bytes, not escape codes.
@@ -119,6 +119,8 @@ pub struct View<'a> {
     /// Whether `r` would reach a provider now — the coordinator's own explicit rule,
     /// asked before the key is offered. False only when no enabled account can be
     /// reached; one blocked account must not disable a key that refreshes all of them.
+    /// A false value hides the hint rather than naming a reason, and the loop drops
+    /// the press.
     pub refresh_ready: bool,
     /// Which spinner glyph the running state draws.
     pub spinner_frame: u8,
@@ -1036,10 +1038,11 @@ fn cap(width: usize, hidden: usize) -> Line<'static> {
 
 /// The keys on the left, the age of the data on the right.
 ///
-/// The keys carry three states, and a pressed key that does nothing is the worst of
-/// them: `r refresh` says the request will happen, `r too soon` says the coordinator's
-/// interval has not elapsed, and `⠋ refreshing` says one is in flight. All three live
-/// in the left group so a narrow terminal drops the age rather than the state.
+/// The key group has three states, and a hint the pane cannot honour is worse than no
+/// hint at all: `r refresh` is offered only while a refresh would reach a provider,
+/// `⠋ refreshing` says one is in flight, and while the interval blocks the request the
+/// hint is simply gone. All three live in the left group so a narrow terminal drops
+/// the age rather than the state.
 fn footer(view: &View<'_>, width: u16) -> Line<'static> {
     let left = keys(view);
     let left_cells: usize = left
@@ -1078,27 +1081,33 @@ fn footer(view: &View<'_>, width: u16) -> Line<'static> {
 
 /// The key group in its three states.
 ///
-/// The state word is the only text in the footer that is not dim, so a terminal
-/// without colour still reads the difference: a dim word is a key that acts, a plain
-/// one is why it will not. Running wins over unavailable — while a refresh is in
-/// flight, that is the state worth knowing.
+/// Every word here is dim, like the rest of the footer: a strip of hints carries one
+/// weight, and a word that shines louder than its neighbours takes the frame away
+/// from the numbers it describes. The states differ by their words instead — `r
+/// refresh` is a key that acts, `refreshing` is what is happening, and a request the
+/// interval blocks says nothing at all.
+///
+/// The group shrinks when the hint is gone, so `q close` moves left by the width of
+/// the missing word. That happens once per provider interval, not once per frame, and
+/// a hole held open in the footer would say less than the keys that move.
 fn keys(view: &View<'_>) -> Vec<Span<'static>> {
     let mut spans = if view.refreshing {
         vec![
-            Span::styled(spin(view.spinner_frame), Style::default()),
-            Span::styled(" refreshing", Style::default()),
+            Span::styled(spin(view.spinner_frame), dim()),
+            Span::styled(" refreshing", dim()),
         ]
     } else if view.refresh_ready {
         vec![Span::styled("r refresh", dim())]
     } else {
-        vec![
-            Span::styled("r ", dim()),
-            Span::styled("too soon", Style::default()),
-        ]
+        // The interval holds the request, so the pane offers no key at all. A word
+        // standing in for the missing one would be a promise it cannot keep.
+        Vec::new()
     };
 
+    if !spans.is_empty() {
+        spans.push(Span::raw("   "));
+    }
     // `q` is never gated, so it stays dim in every state.
-    spans.push(Span::raw("   "));
     spans.push(Span::styled("q close", dim()));
     spans
 }
@@ -1347,10 +1356,10 @@ fn interactive(environment: &Environment) -> io::Result<()> {
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     // A second `r` while one refresh is running would only queue a
                     // duplicate; the lock would serialise it, but nothing would change.
-                    // A press the interval blocks is a disabled key: it does nothing at
-                    // all. The gate is asked here rather than taken from the frame,
-                    // because the last worker's bookkeeping may have landed after that
-                    // frame was drawn.
+                    // A press the interval blocks is a disabled key: the footer hides
+                    // the hint and the press does nothing at all. The gate is asked
+                    // here rather than taken from the frame, because the last worker's
+                    // bookkeeping may have landed after that frame was drawn.
                     KeyCode::Char('r')
                         if !refreshing
                             && refresh_ready(
@@ -1622,6 +1631,15 @@ mod tests {
             cells += character.width().unwrap_or(0);
         }
         ' '
+    }
+
+    /// The modifier of the cell a piece of text starts in, so two words of one row
+    /// can be weighed against each other.
+    fn modifier_at(buffer: &ratatui::buffer::Buffer, row: u16, column: usize) -> Modifier {
+        buffer
+            .cell((column as u16, row))
+            .map(|cell| cell.modifier)
+            .unwrap_or_else(Modifier::empty)
     }
 
     #[test]
@@ -2359,18 +2377,34 @@ mod tests {
         view.refreshing = true;
 
         let text = text(&view, 96, 8);
+        let rows = grid(&view, 96, 8);
+        let buffer = drawn(&view, 96, 8);
 
         assert!(text.contains("5-hour") && text.contains("43%"), "{text}");
-        assert!(text.contains("⠋ refreshing   q close"), "{text}");
+        assert!(rows[7].contains("⠋ refreshing   q close"), "{}", rows[7]);
         assert!(
             text.contains("updated 0s ago"),
             "the age stays while the refresh runs: {text}"
         );
         assert!(!text.contains("refreshing…"), "{text}");
+
+        // The state is one line of secondary text: it says what is happening, but it
+        // does not outshine the keys around it.
+        assert_eq!(
+            modifier_at(&buffer, 7, cell_of(&rows[7], "refreshing")),
+            modifier_at(&buffer, 7, cell_of(&rows[7], "q close")),
+            "the state word weighs the same as q close: {}",
+            rows[7]
+        );
+        assert!(
+            !modifier_at(&buffer, 7, cell_of(&rows[7], "refreshing")).contains(Modifier::BOLD),
+            "the state word is not bold: {}",
+            rows[7]
+        );
     }
 
     #[test]
-    fn a_key_that_the_interval_blocks_says_too_soon_instead_of_doing_nothing() {
+    fn a_key_the_interval_blocks_is_hidden_rather_than_explained() {
         let snapshot = snapshot("codex-main", "codex", Status::Ok);
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
@@ -2381,16 +2415,21 @@ mod tests {
         let mut blocked = pane(&entries, &display);
         blocked.refresh_ready = false;
         let rows = grid(&blocked, 96, 8);
-        assert!(rows[7].contains("r too soon   q close"), "{}", rows[7]);
+
+        // Nothing stands in for the key: a word the pane cannot act on is a promise
+        // it cannot keep, so the hint leaves and the press is ignored.
+        assert!(rows[7].starts_with("q close"), "{}", rows[7]);
+        assert!(!rows[7].contains("r refresh"), "{}", rows[7]);
+        assert!(!rows[7].contains("too soon"), "{}", rows[7]);
         assert!(
             rows[7].contains("updated 0s ago"),
-            "the blocked word must not push the age out: {}",
+            "the age must not be pushed out: {}",
             rows[7]
         );
     }
 
     #[test]
-    fn a_running_refresh_outranks_the_blocked_word() {
+    fn a_running_refresh_says_so_even_when_the_interval_would_block_a_new_one() {
         let snapshot = snapshot("codex-main", "codex", Status::Ok);
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
@@ -2399,12 +2438,21 @@ mod tests {
         view.refreshing = true;
 
         let rows = grid(&view, 96, 8);
+        let buffer = drawn(&view, 96, 8);
 
         assert!(rows[7].contains("⠋ refreshing   q close"), "{}", rows[7]);
-        assert!(!rows[7].contains("too soon"), "{}", rows[7]);
         assert!(
             !rows[7].contains("r refresh"),
             "no key while one is already running: {}",
+            rows[7]
+        );
+
+        // Running wins over blocked, because a refresh in flight is what the pane is
+        // doing now — and it says so at the same weight as everything else.
+        assert_eq!(
+            modifier_at(&buffer, 7, cell_of(&rows[7], "refreshing")),
+            modifier_at(&buffer, 7, cell_of(&rows[7], "q close")),
+            "the state word weighs the same as q close: {}",
             rows[7]
         );
     }
@@ -2420,12 +2468,26 @@ mod tests {
         let mut widths = Vec::new();
         for frame in 0..SPINNER.len() as u8 {
             view.spinner_frame = frame;
-            let row = grid(&view, 96, 8).remove(7);
+            let rows = grid(&view, 96, 8);
+            let buffer = drawn(&view, 96, 8);
+            let row = &rows[7];
             let glyph = SPINNER[usize::from(frame)];
 
             assert!(
                 row.contains(&format!("{glyph} refreshing   q close")),
                 "{row}"
+            );
+            // The group turns, but its weight does not: the word is one dim line like
+            // every other, and the glyph does not outshine it.
+            assert_eq!(
+                modifier_at(&buffer, 7, cell_of(row, "refreshing")),
+                modifier_at(&buffer, 7, cell_of(row, "q close")),
+                "the state word weighs the same as q close: {row}"
+            );
+            assert_eq!(
+                modifier_at(&buffer, 7, cell_of(row, glyph)),
+                modifier_at(&buffer, 7, cell_of(row, "q close")),
+                "the glyph weighs the same as q close: {row}"
             );
             // The group's own width, not the padded row: this is what could push the
             // age out of a narrow terminal as the glyph changes.
