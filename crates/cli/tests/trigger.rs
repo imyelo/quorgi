@@ -172,6 +172,37 @@ fn a_stale_account_is_refreshed_after_the_old_line_is_printed() {
     assert_eq!(refreshed.account, AccountId::new("codex-work"));
 }
 
+#[cfg(unix)]
+#[test]
+fn herdr_killing_the_tab_bar_group_does_not_kill_the_refresh() {
+    let home = temp_home();
+    let server = Server::start(fixture_text("ok-full", "usage.json"));
+    write_config(home.path(), &server.base_url(), &["codex-work"], true);
+    let seeded_at = at(600);
+    seed(home.path(), "codex-work", 57.0, seeded_at);
+
+    // Herdr runs a tab-bar command as its own process group leader.
+    let child = support::spawn_in_own_group(home.path(), &["tabbar"]);
+    let pgid = i32::try_from(child.id()).expect("the child pid fits an i32");
+    let output = child.wait_with_output().expect("the tab bar command");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // Herdr 0.9.5 kills that group as soon as the command exits, to reap any
+    // background descendants. The refresh must have left the group by then; if it
+    // has not, this kill takes it down and the wait below fails.
+    let _ = unsafe { libc::kill(-pgid, libc::SIGKILL) };
+
+    wait_for("the refresh to survive the command group's kill", || {
+        stored(home.path(), "codex-work").observed_at > Some(seeded_at)
+    });
+    assert!(server.path_hits(USAGE_PATH) >= 1);
+}
+
 #[test]
 fn a_slow_endpoint_does_not_delay_the_line() {
     let home = temp_home();

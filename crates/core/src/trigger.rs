@@ -14,10 +14,11 @@
 //! - a failing child cannot reach the parent: it reports nothing and the parent has
 //!   already chosen its exit code.
 //!
-//! The child is deliberately not moved into a new session. A refresh is allowed to
-//! outlive the tab bar invocation that started it, but not the surface: keeping it in
-//! the surface's process group means a host that kills the command also kills the
-//! refresh, as ADR-0002 requires.
+//! The child is moved into its own process group. Herdr 0.9.5 runs a tab-bar command
+//! as a process-group leader and SIGKILLs that group as soon as the command exits, so
+//! a refresh left in the group would die before its first socket. A separate group
+//! lets the one-shot refresh finish after the command returns. ADR-0002 still holds:
+//! the child performs one account's one refresh and exits; it is never a poller.
 //!
 //! Two gates decide *whether* a child is worth starting at all:
 //!
@@ -90,18 +91,34 @@ pub fn pending<'a>(candidates: &[Candidate<'a>], now: Timestamp) -> Vec<&'a Acco
 /// and the failure backoff all apply to it exactly as they apply to a hand-typed
 /// `get`, which is why a failing account is not retried on every host tick.
 ///
+/// The child gets its own process group. Herdr runs the tab bar command as a group
+/// leader and kills that whole group when the command exits (`StatusCommandGuard` in
+/// herdr 0.9.5), so a child left in the command's group would be killed before it
+/// could reach the provider. The new group is what lets the refresh outlive the
+/// command; it is still one short-lived request, not a daemon.
+///
 /// The spawned `Child` is dropped at once: the tab bar has already printed its line,
 /// and nothing it could read from the child would change it.
 pub fn spawn(account: &AccountId) -> io::Result<()> {
     let program = std::env::current_exe()?;
 
-    let child = Command::new(program)
+    let mut command = Command::new(program);
+    command
         .arg("get")
         .arg(account.as_str())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+        .stderr(Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // A new process group with the child as leader; the tab bar command's group
+        // can then be killed on its exit without taking this refresh with it.
+        command.process_group(0);
+    }
+
+    let child = command.spawn()?;
 
     // Dropping the handle is the whole detachment: no `wait`, and no signal sent.
     // When this process exits the child is adopted by the OS and reaped there.

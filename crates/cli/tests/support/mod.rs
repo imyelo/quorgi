@@ -28,9 +28,10 @@ pub struct Output {
     pub stderr: String,
 }
 
-/// Starts the binary against `home`, with every XDG location out of the way.
-pub fn spawn(home: &Path, arguments: &[&str]) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_quorgi"))
+/// The binary against `home`, with every XDG location out of the way.
+fn configured(home: &Path, arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_quorgi"));
+    command
         .args(arguments)
         .env("QUORGI_HOME", home)
         // Herdr's config must never be the developer's own: a test that reads it
@@ -38,11 +39,31 @@ pub fn spawn(home: &Path, arguments: &[&str]) -> Child {
         .env("HERDR_CONFIG_PATH", home.join("herdr").join("config.toml"))
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_CACHE_HOME")
-        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_STATE_HOME");
+    command
+}
+
+/// Starts the binary against `home`, with every XDG location out of the way.
+pub fn spawn(home: &Path, arguments: &[&str]) -> Child {
+    configured(home, arguments)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("starting the quorgi binary")
+}
+
+/// Starts the binary as the leader of a new process group, the way Herdr starts a
+/// tab-bar command. The caller can then kill that group to reproduce Herdr's cleanup.
+#[cfg(unix)]
+pub fn spawn_in_own_group(home: &Path, arguments: &[&str]) -> Child {
+    use std::os::unix::process::CommandExt;
+
+    configured(home, arguments)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("starting the quorgi binary in its own process group")
 }
 
 pub fn capture(output: ProcessOutput) -> Output {

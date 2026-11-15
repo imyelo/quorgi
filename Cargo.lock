@@ -1113,6 +1113,7 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "jiff",
+ "libc",
  "quorgi-core",
  "quorgi-providers",
  "ratatui",
