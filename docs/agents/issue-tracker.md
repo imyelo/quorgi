@@ -33,4 +33,4 @@ Used by `/wayfinder`. The **map** is a file with one **child** file per ticket.
 
 - The v1 effort lives at `.scratch/quorgi-v1/`; its spec is `.scratch/quorgi-v1/spec.md`.
 - `.scratch/` is git-ignored here, so specs and tickets are working state, never versioned artifacts.
-- The durable product baseline is `docs/prd/v1.md`. Its §10.1 makes it the single source of truth: when a decision changes, edit that file first, then the tickets that depend on it.
+- The product baseline is `.scratch/quorgi-v1/prd-v1.md`, kept out of git on purpose. Its §10.1 makes it the single source of truth: when a decision changes, edit that file first, then the tickets that depend on it.
