@@ -34,6 +34,12 @@ const GRACE: Duration = Duration::from_millis(500);
 /// The interval is zero so a test never mistakes "the interval said no" for "no child
 /// was started"; the TTL is five minutes, so only the seeded dates decide staleness.
 fn write_config(home: &Path, base_url: &str, ids: &[&str], trigger_refresh: bool) {
+    let accounts: Vec<(&str, &str)> = ids.iter().map(|id| (*id, base_url)).collect();
+    write_config_with(home, &accounts, trigger_refresh);
+}
+
+/// The same config, with each account pointed at its own endpoint.
+fn write_config_with(home: &Path, accounts: &[(&str, &str)], trigger_refresh: bool) {
     let mut text = format!(
         concat!(
             "[tabbar]\n",
@@ -47,7 +53,7 @@ fn write_config(home: &Path, base_url: &str, ids: &[&str], trigger_refresh: bool
         trigger_refresh
     );
 
-    for id in ids {
+    for (id, base_url) in accounts {
         text.push_str(&format!(
             concat!(
                 "[[accounts]]\n",
@@ -534,4 +540,152 @@ fn a_failing_child_changes_neither_the_bytes_nor_the_exit_code() {
         "numbers are not erased"
     );
     assert_eq!(failed.windows[0].remaining_percent, Some(57.0));
+}
+
+/// `state.json` as JSON, for asserting which attempt records survived.
+fn coordination_state(home: &Path) -> serde_json::Value {
+    serde_json::from_str(
+        &fs::read_to_string(home.join("state/state.json")).expect("state file on disk"),
+    )
+    .expect("parseable state")
+}
+
+/// The recorded attempt moment for one account, which must exist and be non-null.
+fn last_attempt_at(state: &serde_json::Value, id: &str) -> Timestamp {
+    state[id]["last_attempt_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no last_attempt_at for {id}: {}", state[id]))
+        .parse()
+        .expect("timestamp")
+}
+
+#[test]
+fn concurrent_refreshes_of_two_accounts_keep_both_attempt_records() {
+    let home = temp_home();
+    let server = Server::with_delay(
+        200,
+        fixture_text("ok-full", "usage.json"),
+        Duration::from_millis(500),
+    );
+    write_config(
+        home.path(),
+        &server.base_url(),
+        &["codex-one", "codex-two"],
+        true,
+    );
+    let seeded_at = at(600);
+    seed(home.path(), "codex-one", 57.0, seeded_at);
+    seed(home.path(), "codex-two", 89.0, seeded_at);
+
+    // Both processes are started back to back and both spend 500ms inside their own
+    // refresh, so each loads the shared state before the other has recorded anything.
+    let first = support::spawn(home.path(), &["get", "codex-one"]);
+    let second = support::spawn(home.path(), &["get", "codex-two"]);
+
+    let first = first.wait_with_output().expect("the first refresh");
+    let second = second.wait_with_output().expect("the second refresh");
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "first stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "second stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    // Each process replaced only its own entry: neither account's attempt was rolled
+    // back by the other process's write.
+    let state = coordination_state(home.path());
+    let one = last_attempt_at(&state, "codex-one");
+    let two = last_attempt_at(&state, "codex-two");
+    assert!(one > seeded_at, "codex-one recorded its attempt");
+    assert!(two > seeded_at, "codex-two recorded its attempt");
+
+    // The snapshots are the independent witness that both refreshes really ran.
+    assert!(
+        stored(home.path(), "codex-one").observed_at > Some(seeded_at),
+        "codex-one's snapshot advanced"
+    );
+    assert!(
+        stored(home.path(), "codex-two").observed_at > Some(seeded_at),
+        "codex-two's snapshot advanced"
+    );
+    assert_eq!(
+        server.path_hits(USAGE_PATH),
+        2,
+        "two accounts, two requests: the state lock serialises bookkeeping, not refreshes"
+    );
+}
+
+#[test]
+fn a_failed_accounts_backoff_survives_a_concurrent_success() {
+    let home = temp_home();
+    let healthy = Server::with_delay(
+        200,
+        fixture_text("ok-full", "usage.json"),
+        Duration::from_millis(500),
+    );
+    let rejecting = Server::with_delay(
+        401,
+        "{\"error\":{\"message\":\"bad token\"}}",
+        Duration::from_millis(500),
+    );
+    write_config_with(
+        home.path(),
+        &[
+            ("codex-one", &healthy.base_url()),
+            ("codex-two", &rejecting.base_url()),
+        ],
+        true,
+    );
+    let seeded_at = at(600);
+    seed(home.path(), "codex-one", 57.0, seeded_at);
+    seed(home.path(), "codex-two", 89.0, seeded_at);
+
+    let succeeding = support::spawn(home.path(), &["get", "codex-one"]);
+    let failing = support::spawn(home.path(), &["get", "codex-two"]);
+
+    let succeeding = succeeding.wait_with_output().expect("the success");
+    let failing = failing.wait_with_output().expect("the failure");
+    assert_eq!(
+        succeeding.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&succeeding.stderr)
+    );
+    assert_eq!(
+        failing.status.code(),
+        Some(0),
+        "an implicit refusal is not a failed command: {}",
+        String::from_utf8_lossy(&failing.stderr)
+    );
+
+    // The failure record is the fragile one: if the succeeding process wrote back an
+    // older copy of the map, codex-two would look eligible again on the next tick.
+    let state = coordination_state(home.path());
+    assert_eq!(state["codex-one"]["backoff_level"], 0, "{state}");
+    assert_eq!(
+        state["codex-two"]["backoff_level"], 1,
+        "the failure record survived the other account's success: {state}"
+    );
+    assert!(
+        last_attempt_at(&state, "codex-two") > seeded_at,
+        "the failed attempt was recorded"
+    );
+    let failed_at: Timestamp = state["codex-two"]["last_failure_at"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no last_failure_at: {state}"))
+        .parse()
+        .expect("timestamp");
+    assert!(failed_at > seeded_at, "the failure time moved forward");
+
+    // And the outcomes landed in the snapshots: one advanced, one kept its numbers.
+    assert!(stored(home.path(), "codex-one").observed_at > Some(seeded_at));
+    let rejected = stored(home.path(), "codex-two");
+    assert_eq!(rejected.status, Status::Unauthenticated);
+    assert_eq!(rejected.observed_at, Some(seeded_at));
 }

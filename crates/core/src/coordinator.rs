@@ -161,7 +161,7 @@ impl<'a> Coordinator<'a> {
         // gates are checked again, now that nobody else can move underneath.
         let now = self.clock.now();
         let previous = self.previous(account);
-        let mut state = self.state.load();
+        let state = self.state.load();
 
         if !gates_open(&state, account, trigger, policy, now) {
             return Ok(Outcome::Reused(previous));
@@ -180,13 +180,17 @@ impl<'a> Coordinator<'a> {
         };
         self.store.save(&refreshed)?;
 
-        let entry = state.entry(&account.id);
-        if refreshed.status == Status::Ok {
-            entry.record_success(now);
-        } else {
-            entry.record_failure(now);
-        }
-        self.state.save(&state)?;
+        // The attempt is recorded by merging this account's entry into a fresh read
+        // of the shared map. The state lock is held for that one read and write, so a
+        // concurrent refresh of another account cannot be rolled back here.
+        self.state
+            .locked_update(&account.id, self.timeout, self.clock, |entry| {
+                if refreshed.status == Status::Ok {
+                    entry.record_success(now);
+                } else {
+                    entry.record_failure(now);
+                }
+            })?;
 
         // Keep the lock until both the snapshot and the attempt record are in place.
         drop(lock);

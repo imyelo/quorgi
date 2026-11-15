@@ -9,22 +9,33 @@
 //! Missing and unreadable state are both treated as empty: a damaged state file must
 //! cost one extra refresh, never a failure.
 //!
-//! Updates are last-writer-wins. Two processes refreshing two different accounts at
-//! the same instant can each write the whole map, and one of the two records is then
-//! a version behind. That is deliberate: the state is scheduling advice, and a lost
-//! update costs at most one redundant refresh, while serialising every update behind
-//! a second lock would make one account's refresh wait for another's bookkeeping.
+//! One file holds every account's record, so every writer merges instead of replacing
+//! it. [`StateStore::locked_update`] takes a short lock on a sibling `state.lock`,
+//! re-reads the file under that lock, replaces only the calling account's record, and
+//! writes the merged map atomically. The lock covers one file read and one file write,
+//! never a provider request: refreshes of different accounts stay concurrent, and one
+//! account's bookkeeping never waits for another account's request.
+//!
+//! Lock order is strictly account, then state. Callers hold the account's refresh lock
+//! before they reach the state lock, and nothing takes an account lock while holding
+//! the state lock. Without the merge, a process holding a copy of the map from before
+//! its request would roll back a record another process wrote in the meantime — and a
+//! clobbered failure record would make that account look eligible again on the next
+//! tick, not merely cost one redundant refresh.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::atomic;
+use crate::clock::Clock;
 use crate::domain::AccountId;
+use crate::lock::FileLock;
 
 /// The first retry after a failure, and the multiple each further failure applies.
 const BACKOFF_BASE_SECS: u64 = 60;
@@ -152,6 +163,22 @@ impl StateStore {
         &self.path
     }
 
+    /// The lock file that serialises read-merge-write of `state.json`.
+    ///
+    /// A sibling of the state file, never the state file itself: every save replaces
+    /// `state.json` by rename, and a lock held on the replaced inode would guard
+    /// nothing.
+    pub fn lock_path(&self) -> PathBuf {
+        let dir = self.path.parent().unwrap_or_else(|| Path::new("."));
+        let stem = self
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "state".to_string());
+
+        dir.join(format!("{stem}.lock"))
+    }
+
     /// The file as it is, keeping the difference between missing and damaged.
     pub fn inspect(&self) -> StoredState {
         let text = match fs::read_to_string(&self.path) {
@@ -185,6 +212,41 @@ impl StateStore {
             .and_then(|name| name.to_str())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "state file name"))?;
         atomic::write(dir, name, &bytes)
+    }
+
+    /// Applies `update` to one account's record, merged with what is on disk.
+    ///
+    /// The state lock is taken first, and the file is re-read only after it is held,
+    /// so a record another process wrote for another account in the meantime survives
+    /// this write. Callers already hold the account's refresh lock; the order is
+    /// account then state, and nothing here calls back into the coordinator.
+    ///
+    /// A lock that stays busy for the whole timeout is an error, never an unlocked
+    /// save: writing without the lock is exactly the lost update this exists to stop.
+    pub fn locked_update(
+        &self,
+        account: &AccountId,
+        timeout: Duration,
+        clock: &dyn Clock,
+        update: impl FnOnce(&mut AccountState),
+    ) -> io::Result<()> {
+        let lock_path = self.lock_path();
+        let Some(lock) = FileLock::acquire(&lock_path, timeout, clock)? else {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "state lock {} stayed held for {timeout:?}; nothing written",
+                    lock_path.display()
+                ),
+            ));
+        };
+
+        let mut state = self.load();
+        update(state.entry(account));
+        self.save(&state)?;
+        drop(lock);
+
+        Ok(())
     }
 }
 
@@ -275,5 +337,134 @@ mod tests {
             .save(&CoordinationState::default())
             .expect("write empty state");
         assert!(matches!(store.inspect(), StoredState::Loaded(_)));
+    }
+
+    #[test]
+    fn a_locked_update_keeps_the_other_accounts_record_untouched() {
+        use crate::clock::SystemClock;
+        use crate::domain::AccountId;
+        use std::time::Duration;
+
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let path = home.path().join("state.json");
+        let store = StateStore::new(&path);
+        let updated = AccountId::new("codex-one");
+        let other = AccountId::new("codex-two");
+        let seeded: jiff::Timestamp = "2026-11-13T00:00:00Z".parse().expect("timestamp");
+        let refreshed: jiff::Timestamp = "2026-11-13T00:10:00Z".parse().expect("timestamp");
+
+        let mut state = CoordinationState::default();
+        state.entry(&updated).record_failure(seeded);
+        state.entry(&other).record_failure(seeded);
+        store.save(&state).expect("seed both accounts");
+
+        let before = read_json(&path);
+        let other_before = serde_json::to_string(&before["codex-two"]).expect("record bytes");
+
+        store
+            .locked_update(&updated, Duration::from_secs(8), &SystemClock, |entry| {
+                entry.record_success(refreshed)
+            })
+            .expect("locked update");
+
+        let after = read_json(&path);
+        assert_eq!(
+            serde_json::to_string(&after["codex-two"]).expect("record bytes"),
+            other_before,
+            "the account this update did not touch is byte for byte the same"
+        );
+        assert_ne!(after["codex-one"], before["codex-one"], "the entry changed");
+        assert_eq!(
+            after["codex-one"]["last_attempt_at"],
+            refreshed.to_string(),
+            "the update saw the moment it was given"
+        );
+        assert_eq!(after["codex-one"]["backoff_level"], 0);
+        assert_eq!(
+            after["codex-two"]["backoff_level"], 1,
+            "the other account's failure is not merged away"
+        );
+        assert_eq!(after["codex-two"]["last_failure_at"], seeded.to_string());
+    }
+
+    #[test]
+    fn a_locked_update_creates_a_missing_state_file_with_only_that_account() {
+        use crate::clock::SystemClock;
+        use crate::domain::AccountId;
+        use std::time::Duration;
+
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let path = home.path().join("state.json");
+        let store = StateStore::new(&path);
+        let account = AccountId::new("codex-never");
+        let failed_at: jiff::Timestamp = "2026-11-13T00:00:00Z".parse().expect("timestamp");
+
+        store
+            .locked_update(&account, Duration::from_secs(8), &SystemClock, |entry| {
+                entry.record_failure(failed_at)
+            })
+            .expect("locked update creates the file");
+
+        let recorded = store.load();
+        let entry = recorded.get(&account).expect("the updated account");
+        assert_eq!(entry.backoff_level, 1);
+        assert_eq!(entry.last_failure_at, Some(failed_at));
+
+        let raw = read_json(&path);
+        assert_eq!(
+            raw.as_object().map(serde_json::Map::len),
+            Some(1),
+            "no other account appeared: {raw}"
+        );
+        assert_eq!(raw["codex-never"]["last_attempt_at"], failed_at.to_string());
+    }
+
+    #[test]
+    fn a_state_lock_that_stays_held_fails_instead_of_writing_unlocked() {
+        use crate::clock::SystemClock;
+        use crate::domain::AccountId;
+        use crate::lock::FileLock;
+        use std::time::Duration;
+
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let path = home.path().join("state.json");
+        let store = StateStore::new(&path);
+        let account = AccountId::new("codex-work");
+        let seeded: jiff::Timestamp = "2026-11-13T00:00:00Z".parse().expect("timestamp");
+
+        let mut state = CoordinationState::default();
+        state.entry(&account).record_success(seeded);
+        store.save(&state).expect("seed");
+        let before = std::fs::read(&path).expect("state bytes");
+
+        let _held = FileLock::acquire(&store.lock_path(), Duration::ZERO, &SystemClock)
+            .expect("acquire the state lock")
+            .expect("nothing else holds it");
+
+        let error = store
+            .locked_update(
+                &account,
+                Duration::from_millis(100),
+                &SystemClock,
+                |entry| entry.record_failure(seeded),
+            )
+            .expect_err("a busy state lock must not be ignored");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+        assert!(
+            error.to_string().contains("state lock"),
+            "the error names the lock: {error}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("state bytes"),
+            before,
+            "nothing was written without the lock"
+        );
+    }
+
+    /// The state file as JSON, so a test can compare what was written for one account.
+    fn read_json(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).expect("state file"))
+            .expect("parseable state")
     }
 }
