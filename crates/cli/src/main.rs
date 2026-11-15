@@ -2,9 +2,12 @@
 //!
 //! `refresh` fetches one account (or all enabled accounts), normalises the answer
 //! and writes a snapshot. `get` refreshes by default and reads the same snapshots,
-//! while `get --cached-only` never opens a socket. `tabbar` prints one line from the
-//! snapshots and starts a detached refresh for accounts whose data is stale — that
-//! is the only query it ever makes, and `[tabbar] trigger_refresh = false` removes it.
+//! while `get --cached-only` never opens a socket. On a terminal, `get` and
+//! `refresh` stream the ledger: the cached frame first, a redraw each time an
+//! account lands, one final frame; on a pipe they keep the byte-stable text.
+//! `tabbar` prints one line from the snapshots and starts a detached refresh for
+//! accounts whose data is stale — that is the only query it ever makes, and
+//! `[tabbar] trigger_refresh = false` removes it.
 //! `pane` draws the same snapshots in a terminal, asks for one refresh behind the
 //! first frame, and falls back to `get`'s text when its stdout is not a terminal.
 //!
@@ -18,16 +21,19 @@
 
 mod accounts;
 mod doctor;
+mod ledger;
 mod pane;
 
 use std::ffi::{OsStr, OsString};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use jiff::Timestamp;
+use ratatui::text::Line;
 
 use quorgi_core::clock::SystemClock;
-use quorgi_core::config::{self, Config};
+use quorgi_core::config::{self, Config, DisplayConfig};
 use quorgi_core::coordinator::{Coordinator, Outcome, RefreshPolicy, Trigger};
 use quorgi_core::credential;
 use quorgi_core::domain::{Account, ErrorInfo, Failure, Observation, Snapshot, Status};
@@ -123,6 +129,7 @@ struct Environment {
 ///
 /// The label and the TTL travel with the snapshot, so the printer does not need two
 /// parallel maps keyed by account id.
+#[derive(Clone)]
 struct Report {
     snapshot: Snapshot,
     label: String,
@@ -157,6 +164,27 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
     };
     let live: Option<&dyn HttpClient> = client.as_ref().map(|client| client as &dyn HttpClient);
 
+    // A terminal watching a live refresh gets the streamed frames: the cache first,
+    // a redraw per account, one final frame. A pipe, `--json` and a cached read all
+    // keep the one print they always had.
+    if !parsed.json
+        && !parsed.cached_only
+        && let (Some(width), Some(client)) = (stream_target(), live)
+    {
+        return match stream(
+            &environment,
+            &parsed,
+            config,
+            accounts,
+            client,
+            Trigger::Implicit,
+            width,
+        ) {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(code) => code,
+        };
+    }
+
     let (reports, _) = match gather(
         &environment,
         &parsed,
@@ -169,7 +197,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(code) => return code,
     };
 
-    print(&reports, parsed.json);
+    print(&reports, parsed.json, &config.display);
     ExitCode::SUCCESS
 }
 
@@ -195,6 +223,30 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(error) => return fail(&format!("cannot prepare the HTTP client: {error}")),
     };
 
+    // The streamed frames carry the same failure flag the one-shot print does.
+    if !parsed.json
+        && let Some(width) = stream_target()
+    {
+        let (_, failed) = match stream(
+            &environment,
+            &parsed,
+            config,
+            accounts,
+            &client,
+            Trigger::Explicit,
+            width,
+        ) {
+            Ok(result) => result,
+            Err(code) => return code,
+        };
+
+        return if failed {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
+    }
+
     let (reports, failed) = match gather(
         &environment,
         &parsed,
@@ -207,7 +259,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(code) => return code,
     };
 
-    print(&reports, parsed.json);
+    print(&reports, parsed.json, &config.display);
 
     if failed {
         ExitCode::from(1)
@@ -942,6 +994,35 @@ fn gather(
     live: Option<&dyn HttpClient>,
     trigger: Trigger,
 ) -> Result<(Vec<Report>, bool), ExitCode> {
+    // A piped run prints each account's diagnostics as they happen, which is the
+    // order they have always arrived in.
+    gather_with(
+        environment,
+        parsed,
+        config,
+        accounts,
+        live,
+        trigger,
+        &mut |_report, lines| {
+            for line in lines {
+                eprintln!("{line}");
+            }
+        },
+    )
+}
+
+/// [`gather`] with a window on its progress: the callback sees each report as it
+/// lands, with the diagnostic lines that belong to it, so a terminal can redraw
+/// while the accounts after it are still being asked.
+fn gather_with(
+    environment: &Environment,
+    parsed: &Parsed,
+    config: &Config,
+    accounts: Vec<&Account>,
+    live: Option<&dyn HttpClient>,
+    trigger: Trigger,
+    on_account: &mut dyn FnMut(&Report, &[String]),
+) -> Result<(Vec<Report>, bool), ExitCode> {
     let clock = SystemClock;
     let coordinator = Coordinator::new(
         &environment.store,
@@ -957,6 +1038,9 @@ fn gather(
             return Err(fail(&no_adapter(account)));
         };
 
+        // What this account owes stderr, in the order it always printed: a timeout
+        // first, then the held note, then the verbose diagnostics.
+        let mut lines = Vec::new();
         let mut note = None;
         let snapshot = match live {
             None => environment
@@ -975,13 +1059,13 @@ fn gather(
                     Ok(Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot)) => snapshot,
                     Ok(Outcome::TimedOut(previous)) => {
                         if trigger == Trigger::Explicit {
-                            eprintln!(
+                            lines.push(format!(
                                 "error: timed out waiting for another quorgi refresh of {}; nothing written",
                                 account.id
-                            );
+                            ));
                             failed = true;
                         }
-                        diagnostic_when_held(parsed.verbose, environment, account);
+                        lines.extend(held_note(parsed.verbose, environment, account));
                         if trigger == Trigger::Explicit {
                             previous.unwrap_or_else(|| Snapshot::unrefreshed(account))
                         } else {
@@ -995,15 +1079,17 @@ fn gather(
             }
         };
 
-        diagnostics(parsed.verbose, account, note, &snapshot);
+        lines.extend(diagnostic_lines(parsed.verbose, account, note, &snapshot));
         if trigger == Trigger::Explicit && snapshot.status != Status::Ok {
             failed = true;
         }
-        reports.push(Report {
+        let report = Report {
             snapshot,
             label: account.label.clone(),
             ttl_secs: policy.ttl_secs,
-        });
+        };
+        on_account(&report, &lines);
+        reports.push(report);
     }
 
     Ok((reports, failed))
@@ -1112,34 +1198,45 @@ fn describe_outcome(outcome: &Outcome) -> &'static str {
     }
 }
 
-/// Redacted diagnostics, only when asked for. Nothing here is a separate path around
-/// the redactor: an error message printed here goes through the same rewrite as the
-/// one in the JSON envelope.
-fn diagnostics(verbose: bool, account: &Account, note: Option<&str>, snapshot: &Snapshot) {
+/// The diagnostic lines one account owes `--verbose`, redacted. Returned rather
+/// than printed: a streamed report keeps them off the screen until its frame is
+/// final, where they cannot cut a redraw in half.
+fn diagnostic_lines(
+    verbose: bool,
+    account: &Account,
+    note: Option<&str>,
+    snapshot: &Snapshot,
+) -> Vec<String> {
+    let mut lines = Vec::new();
     if !verbose {
-        return;
+        return lines;
     }
 
     if let Some(note) = note {
-        eprintln!("diag: {}: {note}", account.id);
+        lines.push(format!("diag: {}: {note}", account.id));
     }
-    eprintln!("diag: {}: status {}", account.id, snapshot.status.as_str());
+    lines.push(format!(
+        "diag: {}: status {}",
+        account.id,
+        snapshot.status.as_str()
+    ));
     if let Some(error) = &snapshot.error {
-        eprintln!("diag: {}: {}", account.id, redact(&error.message));
+        lines.push(format!("diag: {}: {}", account.id, redact(&error.message)));
     }
+    lines
 }
 
 /// Says when the holder of a contended lock started, so `--verbose` explains a wait.
 ///
 /// The lock file records the moment for exactly this: a timeout is silent about why
 /// it lasted as long as it did.
-fn diagnostic_when_held(verbose: bool, environment: &Environment, account: &Account) {
+fn held_note(verbose: bool, environment: &Environment, account: &Account) -> Vec<String> {
     if !verbose {
-        return;
+        return Vec::new();
     }
-    if let Some(since) = AccountLock::held_since(&environment.locks, &account.id) {
-        eprintln!("diag: {}: refreshing since {since}", account.id);
-    }
+    AccountLock::held_since(&environment.locks, &account.id)
+        .map(|since| vec![format!("diag: {}: refreshing since {since}", account.id)])
+        .unwrap_or_default()
 }
 
 /// The report for one snapshot, which carries everything the printer looks up.
@@ -1149,7 +1246,13 @@ fn report_for<'a>(reports: &'a [Report], snapshot: &Snapshot) -> Option<&'a Repo
         .find(|report| report.snapshot.account == snapshot.account)
 }
 
-fn print(reports: &[Report], json: bool) {
+/// The report as text: the ledger on a terminal a person is reading, the
+/// byte-stable envelope everywhere else.
+///
+/// A pipe is a contract — the pane's degraded mode and the tests compare those
+/// bytes — so only a sized terminal gets the ledger, and a terminal that says no to
+/// colour (`NO_COLOR`, `TERM=dumb`) gets the same ledger without one escape byte.
+fn print(reports: &[Report], json: bool, display: &DisplayConfig) {
     let now = Timestamp::now();
     let snapshots: Vec<&Snapshot> = reports.iter().map(|report| &report.snapshot).collect();
 
@@ -1160,17 +1263,250 @@ fn print(reports: &[Report], json: bool) {
                 report_for(reports, snapshot).map(|report| report.ttl_secs)
             })
         );
-    } else {
-        print!(
-            "{}",
-            envelope::render_text_at_with(
-                &snapshots,
-                now,
-                |snapshot| report_for(reports, snapshot).map(|report| report.ttl_secs),
-                |snapshot| report_for(reports, snapshot).map(|report| report.label.clone()),
-            )
-        );
+        return;
     }
+
+    if let Some(ledger) = ledger_for_terminal(reports, display, now) {
+        println!("{ledger}");
+        return;
+    }
+
+    print!(
+        "{}",
+        envelope::render_text_at_with(
+            &snapshots,
+            now,
+            |snapshot| report_for(reports, snapshot).map(|report| report.ttl_secs),
+            |snapshot| report_for(reports, snapshot).map(|report| report.label.clone()),
+        )
+    );
+}
+
+/// The report as the quota ledger, when stdout is a terminal.
+///
+/// Anything less certain than a terminal keeps the text contract; the colour
+/// decision follows the terminal's own answer, not a flag of ours. A terminal that
+/// cannot report its width gets the 80 columns the ledger is designed around.
+fn ledger_for_terminal(
+    reports: &[Report],
+    display: &DisplayConfig,
+    now: Timestamp,
+) -> Option<String> {
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    let columns = crossterm::terminal::size().map_or(80, |(columns, _)| columns);
+
+    let entries: Vec<pane::Entry<'_>> = reports
+        .iter()
+        .map(|report| pane::Entry {
+            label: &report.label,
+            provider: report.snapshot.provider.as_str(),
+            snapshot: Some(&report.snapshot),
+            ttl_secs: Some(report.ttl_secs),
+            refreshing: false,
+        })
+        .collect();
+    let view = pane::View {
+        entries: &entries,
+        display,
+        now,
+        refreshing: false,
+        notice: None,
+    };
+
+    let lines = ledger::lines(&view, columns);
+    Some(if colour() {
+        ledger::ansi(&lines)
+    } else {
+        ledger::plain(&lines)
+    })
+}
+
+/// Whether escape codes are welcome: `NO_COLOR` set to anything non-empty, or a
+/// `TERM` of `dumb`, are the two standard ways a terminal says no.
+fn colour() -> bool {
+    std::env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
+        && std::env::var("TERM").as_deref() != Ok("dumb")
+}
+
+/// The width a streamed report draws to, when drawing is worth it: a terminal that
+/// is not `dumb` and will say its size. A pipe keeps the one-print contract.
+fn stream_target() -> Option<u16> {
+    if !io::stdout().is_terminal() {
+        return None;
+    }
+    if std::env::var("TERM").as_deref() == Ok("dumb") {
+        return None;
+    }
+
+    let (columns, _) = crossterm::terminal::size().ok()?;
+    Some(columns)
+}
+
+// --- the streamed report ------------------------------------------------------
+
+/// One frame at a time, each replacing the one above it: cursor up the height of
+/// the last frame, clear to the end of the screen, write the next.
+///
+/// A frame identical to the one before it writes nothing, so a refresh that changed
+/// no cell does not flicker.
+struct Redraw {
+    width: u16,
+    colour: bool,
+    /// The lines the last frame took; where the cursor has to climb from.
+    painted: usize,
+    /// The last frame as plain text, for the nothing-changed test.
+    last: String,
+}
+
+impl Redraw {
+    fn new(width: u16, colour: bool) -> Self {
+        Self {
+            width,
+            colour,
+            painted: 0,
+            last: String::new(),
+        }
+    }
+
+    /// The bytes the next frame would write, or `None` when it says the same thing
+    /// as the last one. Pure: the writing happens in [`Redraw::draw`], so the
+    /// sequence of escapes is assertable without a terminal.
+    fn next(&mut self, lines: &[Line<'static>]) -> Option<String> {
+        let plain = ledger::plain(lines);
+        if plain == self.last {
+            return None;
+        }
+
+        let mut out = String::new();
+        if self.painted > 0 {
+            out.push_str(&format!("\x1b[{}A\x1b[J", self.painted));
+        }
+        let frame = if self.colour {
+            ledger::ansi(lines)
+        } else {
+            plain.clone()
+        };
+        out.push_str(&frame);
+        out.push('\n');
+
+        self.painted = frame.lines().count();
+        self.last = plain;
+        Some(out)
+    }
+
+    fn draw(&mut self, lines: &[Line<'static>]) {
+        let Some(bytes) = self.next(lines) else {
+            return;
+        };
+
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(bytes.as_bytes());
+        let _ = out.flush();
+    }
+}
+
+/// `get` and `refresh` on a terminal: the cached frame first, then a redraw each
+/// time an account lands, then one final frame and the diagnostics it buffered.
+///
+/// A blank wait is what this replaces: the first frame is on the screen before the
+/// first socket opens, and every account that finishes replaces it in place, so the
+/// scrollback keeps exactly one frame — the last.
+fn stream(
+    environment: &Environment,
+    parsed: &Parsed,
+    config: &Config,
+    accounts: Vec<&Account>,
+    client: &dyn HttpClient,
+    trigger: Trigger,
+    width: u16,
+) -> Result<(Vec<Report>, bool), ExitCode> {
+    let mut redraw = Redraw::new(width, colour());
+    let mut reports: Vec<Report> = Vec::new();
+    let mut buffered: Vec<String> = Vec::new();
+
+    draw_streamed(&mut redraw, &accounts, &reports, environment, false);
+
+    let result = gather_with(
+        environment,
+        parsed,
+        config,
+        accounts.clone(),
+        Some(client),
+        trigger,
+        &mut |report, lines| {
+            reports.push(report.clone());
+            buffered.extend(lines.iter().cloned());
+            draw_streamed(&mut redraw, &accounts, &reports, environment, false);
+        },
+    );
+
+    // The asking is over: whatever never landed says `not refreshed yet`, never
+    // `refreshing…`, and the diagnostics land below the final frame, where they
+    // cannot cut a redraw in half.
+    draw_streamed(&mut redraw, &accounts, &reports, environment, true);
+    for line in buffered {
+        eprintln!("{line}");
+    }
+
+    result
+}
+
+/// The frame as it stands mid-refresh: an account the loop has finished keeps its
+/// report, the rest show what the store holds and say they are being asked.
+fn draw_streamed(
+    redraw: &mut Redraw,
+    accounts: &[&Account],
+    reports: &[Report],
+    environment: &Environment,
+    final_frame: bool,
+) {
+    let caches: Vec<Option<Snapshot>> = accounts
+        .iter()
+        .map(|account| {
+            reports
+                .iter()
+                .any(|report| report.snapshot.account == account.id)
+                .then(|| environment.store.load(&account.id))
+                .flatten()
+        })
+        .collect();
+
+    let entries: Vec<pane::Entry<'_>> = accounts
+        .iter()
+        .zip(&caches)
+        .map(|(account, cache)| {
+            match reports
+                .iter()
+                .find(|report| report.snapshot.account == account.id)
+            {
+                Some(report) => pane::Entry {
+                    label: &report.label,
+                    provider: report.snapshot.provider.as_str(),
+                    snapshot: Some(&report.snapshot),
+                    ttl_secs: Some(report.ttl_secs),
+                    refreshing: false,
+                },
+                None => pane::Entry {
+                    label: &account.label,
+                    provider: account.provider.as_str(),
+                    snapshot: cache.as_ref(),
+                    ttl_secs: crate::policy(&environment.config, account).map(|p| p.ttl_secs),
+                    refreshing: !final_frame,
+                },
+            }
+        })
+        .collect();
+
+    let view = pane::View {
+        entries: &entries,
+        display: &environment.config.display,
+        now: Timestamp::now(),
+        refreshing: false,
+        notice: None,
+    };
+    redraw.draw(&ledger::lines(&view, redraw.width));
 }
 
 fn unknown_account(config: &Config, id: &str) -> ExitCode {
@@ -1198,4 +1534,37 @@ fn fail(message: &str) -> ExitCode {
 fn usage_error(message: &str) -> ExitCode {
     eprintln!("error: {message}\n{USAGE}");
     ExitCode::from(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_redraw_replaces_the_frame_above_and_skips_one_that_changed_nothing() {
+        let mut redraw = Redraw::new(64, false);
+
+        let first = redraw
+            .next(&[Line::raw("one"), Line::raw("two")])
+            .expect("a first frame");
+        assert!(
+            !first.contains('\x1b'),
+            "nothing to climb over yet: {first:?}"
+        );
+        assert_eq!(first, "one\ntwo\n");
+
+        assert!(
+            redraw.next(&[Line::raw("one"), Line::raw("two")]).is_none(),
+            "an unchanged frame writes nothing"
+        );
+
+        let second = redraw
+            .next(&[Line::raw("one"), Line::raw("two"), Line::raw("three")])
+            .expect("a changed frame");
+        assert!(
+            second.starts_with("\x1b[2A\x1b[J"),
+            "climb two lines, then clear: {second:?}"
+        );
+        assert!(second.ends_with("one\ntwo\nthree\n"), "{second:?}");
+    }
 }

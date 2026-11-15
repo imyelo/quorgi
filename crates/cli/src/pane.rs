@@ -6,7 +6,9 @@
 //!   order with their stored snapshots), the `[display]` settings, one clock reading,
 //!   and a width and height; it returns the lines of one frame. It reads no file,
 //!   opens no socket and draws no cursor, so a test can assert the exact characters
-//!   and colours of every state without a terminal.
+//!   and colours of every state without a terminal. Each account gets a card: a border
+//!   with the title, the windows, the money and the reset cards inside it, two cards
+//!   side by side on a wide terminal and one on a narrow one.
 //! - [`run`] is the event loop. It loads the snapshots, draws the first frame from
 //!   what is on disk, starts one refresh through the same coordinator `refresh` uses,
 //!   and redraws when that finishes. The pane itself never writes a snapshot: the
@@ -53,16 +55,32 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::Environment;
 
-/// The window-name column, in cells. A longer name is cut with an ellipsis.
-const NAME_CELLS: usize = 10;
-/// A bar narrower than this says less than the percentage next to it.
-const BAR_MIN: usize = 6;
-/// A wider bar is decoration; the percentage already answers the question.
-const BAR_MAX: usize = 24;
+// --- the frame ---------------------------------------------------------------
+
+/// The label column inside a card, in cells. Window names, `balance`, `state` and
+/// the times under them all start here; a longer name is cut with an ellipsis.
+const CARD_NAME_CELLS: usize = 12;
+/// Every card draws the same ten-cell bar. A card is a fixed frame, so a wider
+/// terminal buys more columns rather than a longer bar.
+const CARD_BAR_CELLS: usize = 10;
+/// The bar answers "how much", the percentage answers "how much, exactly"; two cells
+/// keep the two from reading as one number.
+const CARD_BAR_GAP: usize = 2;
 /// `"  43%"` or `"43.5%"`, right aligned so the column does not wobble.
 const PERCENT_CELLS: usize = 5;
-/// Indent, name column, two separators, percentage and `" left"`.
-const ROW_FIXED_CELLS: usize = 2 + NAME_CELLS + 2 + 2 + PERCENT_CELLS + 5;
+/// `" left"`, held open for an unknown value too so the time behind it keeps its cell.
+const LEFT_CELLS: usize = 5;
+/// Name, bar, gap, percentage, `left`: what one window row spends before its time.
+const CARD_VALUE_CELLS: usize =
+    CARD_NAME_CELLS + CARD_BAR_CELLS + CARD_BAR_GAP + PERCENT_CELLS + LEFT_CELLS;
+/// Blank cells between the two cards of a wide frame.
+const COLUMN_GAP: usize = 2;
+/// Narrower than this and two cards stop being two readable cards.
+const TWO_COLUMN_MIN_WIDTH: usize = 94;
+/// `| ` and ` |`: what a card spends on its border.
+const CARD_BORDER_CELLS: usize = 4;
+/// Narrower than this and there is no card left to draw.
+const CARD_MIN_WIDTH: usize = 8;
 /// How often the loop wakes up with no input, to move countdowns along.
 const TICK: Duration = Duration::from_millis(250);
 
@@ -77,6 +95,9 @@ pub struct Entry<'a> {
     pub snapshot: Option<&'a Snapshot>,
     /// The TTL the account is judged against, for the stale mark.
     pub ttl_secs: Option<u64>,
+    /// A refresh for this account is running now. The pane says so once in its
+    /// footer; the streamed ledger says it per account, in the row itself.
+    pub refreshing: bool,
 }
 
 /// Everything one frame is built from, gathered so the renderer has one input.
@@ -90,43 +111,138 @@ pub struct View<'a> {
     pub notice: Option<&'a str>,
 }
 
-/// The whole frame: content from the top, footer on the last line.
+/// The whole frame: one card per account from the top, the footer on the last line.
 ///
 /// Nothing is read here and nothing is written; the output depends only on the
 /// argument values, which is what makes every case below assertable.
+///
+/// The frame is laid out once, before a cell is drawn: the width picks a mode (two
+/// columns, one column with the time beside the numbers, or one column cut down to
+/// names and percentages), the longest time in the frame decides whether a window
+/// can carry its countdown on the same row, and every card is then built to that one
+/// measurement. Cards are paired in configuration order, aligned on their top border,
+/// and the next pair starts below the taller of the two.
 pub fn render(view: &View<'_>, width: u16, height: u16) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
+    let cells = width as usize;
+    let lines = height as usize;
 
-    for group in groups(view.entries) {
-        for entry in group {
-            lines.push(header(entry, width));
-
-            match entry.snapshot {
-                None => lines.push(dim_line(2, "not refreshed yet", width)),
-                Some(snapshot) => {
-                    if snapshot.windows.is_empty() {
-                        lines.push(empty_row(entry, snapshot, view.now, width));
-                    } else {
-                        let markers = markers(entry, snapshot, view.now);
-                        for window in &snapshot.windows {
-                            lines.push(window_row(window, &markers, view.now, width));
-                        }
-                    }
-
-                    // Balances and reset cards belong to the account, not to a
-                    // window: NewAPI reports a balance and no window at all.
-                    if let Some(line) = balance_row(snapshot, view.display) {
-                        lines.push(line);
-                    }
-                    if let Some(line) = reset_cards_row(snapshot, width) {
-                        lines.push(line);
-                    }
-                }
-            }
-        }
+    if lines == 0 {
+        return Vec::new();
     }
 
-    fit(lines, footer(view, width), height)
+    let footer_line = footer(view, width);
+
+    if cells < CARD_MIN_WIDTH {
+        return fit(Vec::new(), footer_line, lines);
+    }
+
+    let frame = frame(view, cells);
+
+    // Too short for a whole card: the first account's title and as much of it as
+    // fits, without a border. A box cut down to one line says nothing a title does not.
+    if lines < 5 {
+        let style = CardStyle::plain(cells, &frame.geometry);
+        let first: Vec<Line<'static>> = frame
+            .prepared
+            .first()
+            .map(|item| card_lines(item, &style, view.display))
+            .unwrap_or_default();
+        return fit(
+            first.into_iter().take(lines - 1).collect(),
+            footer_line,
+            lines,
+        );
+    }
+
+    let mut content: Vec<Line<'static>> = Vec::new();
+    let mut room = lines - 1;
+    let mut at = 0;
+    let mut counted = false;
+
+    while at < frame.cards.len() {
+        let end = (at + frame.geometry.columns).min(frame.cards.len());
+        let pair = frame.cards[at..end].iter().map(Vec::len).max().unwrap_or(0);
+        // One spare line is what tells a person that more accounts exist, so a pair
+        // that would swallow it is not placed at all.
+        let reserve = usize::from(end < frame.cards.len());
+
+        if pair + reserve <= room {
+            content.extend(stack(&frame.cards[at..end], &frame.geometry));
+            room -= pair;
+            at = end;
+            continue;
+        }
+
+        // Taller than what is left. A card that starts the frame is cut and says so;
+        // one that would come after other cards is not started at all.
+        if content.is_empty() {
+            let cut: Vec<Vec<Line<'static>>> = (at..end)
+                .map(|index| cut_card(&frame.cards[index], &frame.styles[index], room))
+                .collect();
+            content.extend(stack(&cut, &frame.geometry));
+            room = 0;
+            counted = true;
+        }
+        break;
+    }
+
+    if !counted && at < frame.cards.len() && room > 0 {
+        content.push(dim_line(
+            0,
+            &format!(
+                "\u{2026} {} hidden",
+                plural(frame.cards.len() - at, "account")
+            ),
+            width,
+        ));
+    }
+
+    fit(content, footer_line, lines)
+}
+
+/// One frame's cards before they are placed (named for the cards, not the ratatui
+/// [`Frame`] that draws them): the accounts in the order they will be
+/// read, the geometry the width picked, and one card's lines and style per account.
+struct FrameCards<'a> {
+    prepared: Vec<Prepared<'a>>,
+    geometry: Geometry,
+    styles: Vec<CardStyle>,
+    cards: Vec<Vec<Line<'static>>>,
+}
+
+/// Builds every account's card to one frame-wide measurement. The width picks the
+/// geometry once — so the cards of one frame never disagree about where the bar, the
+/// percentage and the time sit — and every card is laid out before a line is placed.
+fn frame<'a>(view: &View<'a>, width: usize) -> FrameCards<'a> {
+    let prepared: Vec<Prepared<'_>> = groups(view.entries)
+        .into_iter()
+        .flatten()
+        .map(|entry| prepare(entry, view.now))
+        .collect();
+
+    let time_cells = prepared
+        .iter()
+        .flat_map(|item| item.rows.iter())
+        .map(|row| width_of(&row.time))
+        .max()
+        .unwrap_or(0);
+    let geometry = Geometry::measure(width, time_cells);
+
+    let styles: Vec<CardStyle> = (0..prepared.len())
+        .map(|index| CardStyle::card(geometry.width_for(index), &geometry))
+        .collect();
+    let cards: Vec<Vec<Line<'static>>> = prepared
+        .iter()
+        .zip(&styles)
+        .map(|(item, style)| card_lines(item, style, view.display))
+        .collect();
+
+    FrameCards {
+        prepared,
+        geometry,
+        styles,
+        cards,
+    }
 }
 
 /// Draws one frame. The only thing this adds to [`render`] is the area ratatui
@@ -137,12 +253,83 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+/// One account's rows with the variable text already resolved: the marks that belong
+/// to the account, and one row per window.
+struct Prepared<'a> {
+    entry: &'a Entry<'a>,
+    snapshot: Option<&'a Snapshot>,
+    /// The status marker and the stale age, in the order they are shown.
+    marks: Vec<Mark>,
+    /// Empty when the snapshot carries no window.
+    rows: Vec<Row>,
+}
+
+/// One window as the card draws it.
+struct Row {
+    /// Already redacted; cut to the label column when it is drawn.
+    name: String,
+    percent: Option<f64>,
+    /// When it resets, or the span an allowance covers; empty when there is neither.
+    time: String,
+}
+
+/// A word in the status row. The marker is the account's state; the age is how old
+/// the state is, and reads as secondary.
+struct Mark {
+    text: String,
+    status: bool,
+}
+
+fn prepare<'a>(entry: &'a Entry<'a>, now: Timestamp) -> Prepared<'a> {
+    let snapshot = entry.snapshot;
+
+    let mut marks = Vec::new();
+    if let Some(snapshot) = snapshot {
+        if let Some(marker) = status_marker(snapshot.status) {
+            marks.push(Mark {
+                text: marker.to_string(),
+                status: true,
+            });
+        }
+        let freshness = Freshness::measure(snapshot.observed_at, now, entry.ttl_secs);
+        if freshness.stale
+            && let Some(age) = freshness.age_secs
+        {
+            marks.push(Mark {
+                text: format!("~{}", format_age(age as i64)),
+                status: false,
+            });
+        }
+    }
+
+    let rows = snapshot
+        .map(|snapshot| {
+            snapshot
+                .windows
+                .iter()
+                .map(|window| Row {
+                    name: redact(&window.name).trim().to_string(),
+                    percent: window.remaining_percent,
+                    time: detail(window, now),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Prepared {
+        entry,
+        snapshot,
+        marks,
+        rows,
+    }
+}
+
 /// Accounts of one provider, in the order that provider first appears.
 ///
 /// Configuration order is the base order; grouping only moves two accounts of the
 /// same provider together, so a provider's accounts stay in the order they were
 /// written and providers stay in the order a person wrote them.
-fn groups<'a>(entries: &'a [Entry<'a>]) -> Vec<Vec<&'a Entry<'a>>> {
+pub(crate) fn groups<'a>(entries: &'a [Entry<'a>]) -> Vec<Vec<&'a Entry<'a>>> {
     let mut index: BTreeMap<&str, usize> = BTreeMap::new();
     let mut groups: Vec<Vec<&Entry<'_>>> = Vec::new();
 
@@ -159,122 +346,405 @@ fn groups<'a>(entries: &'a [Entry<'a>]) -> Vec<Vec<&'a Entry<'a>>> {
     groups
 }
 
-/// `Codex · main` on the left, the plan on the right when there is room.
-fn header(entry: &Entry<'_>, width: u16) -> Line<'static> {
-    let title = format!(
+/// What one frame's width decides for every card in it.
+///
+/// The mode is chosen once, from the frame width and the longest time in it, so the
+/// cards of one frame never disagree about where the bar, the percentage and the time
+/// sit. A card is a fixed frame: a wider terminal buys more columns, never a longer
+/// bar, and nothing inside a card is re-measured per row.
+#[derive(Debug, Clone, Copy)]
+struct Geometry {
+    /// One or two cards side by side.
+    columns: usize,
+    /// Blank cells between the cards; zero when there is one column.
+    gap: usize,
+    /// The left card's width, and the right card's. They differ by one cell in an odd
+    /// frame, and the odd cell goes to the right card.
+    left: usize,
+    right: usize,
+    /// Whether a window row has room for the ten-cell bar.
+    bar: bool,
+    /// Whether the time hangs under the numbers instead of sitting beside them.
+    tall: bool,
+    /// Whether the time is drawn at all.
+    time: bool,
+}
+
+impl Geometry {
+    fn measure(width: usize, time_cells: usize) -> Self {
+        if width >= TWO_COLUMN_MIN_WIDTH {
+            let left = (width - COLUMN_GAP) / 2;
+            let right = width - COLUMN_GAP - left;
+            let content = left.saturating_sub(CARD_BORDER_CELLS);
+            return Self {
+                columns: 2,
+                gap: COLUMN_GAP,
+                left,
+                right,
+                bar: content >= CARD_VALUE_CELLS,
+                tall: true,
+                time: content >= CARD_NAME_CELLS + time_cells,
+            };
+        }
+
+        let content = width.saturating_sub(CARD_BORDER_CELLS);
+        let bar = content >= CARD_VALUE_CELLS;
+        // One column keeps the time beside the numbers while it fits. Narrower, the
+        // time moves to its own row; narrower again, the bar goes first, because the
+        // percentage still answers the question the bar only illustrates.
+        let (tall, time) = if !bar {
+            (false, false)
+        } else if content >= CARD_VALUE_CELLS + CARD_BAR_GAP + time_cells {
+            (false, true)
+        } else if content >= CARD_NAME_CELLS + time_cells {
+            (true, true)
+        } else {
+            (false, false)
+        };
+
+        Self {
+            columns: 1,
+            gap: 0,
+            left: width,
+            right: width,
+            bar,
+            tall,
+            time,
+        }
+    }
+
+    /// The width of the card in one column of a row.
+    fn width_for(&self, column: usize) -> usize {
+        if column.is_multiple_of(2) {
+            self.left
+        } else {
+            self.right
+        }
+    }
+}
+
+/// One card's own measurements: its width, the cells inside its border, and which of
+/// the frame's decisions apply to it.
+#[derive(Debug, Clone, Copy)]
+struct CardStyle {
+    width: usize,
+    content: usize,
+    /// The label column; narrower than [`CARD_NAME_CELLS`] only in a squeezed card.
+    name_cells: usize,
+    bar: bool,
+    tall: bool,
+    time: bool,
+    bordered: bool,
+    /// One column saves a row by writing the title into the top border.
+    title_in_border: bool,
+}
+
+impl CardStyle {
+    /// A card with its border, placed in the frame.
+    fn card(width: usize, geometry: &Geometry) -> Self {
+        Self::new(width, geometry, true, geometry.columns == 1)
+    }
+
+    /// The first account's rows without a border, for a frame too short for a card.
+    fn plain(width: usize, geometry: &Geometry) -> Self {
+        Self::new(width, geometry, false, false)
+    }
+
+    fn new(width: usize, geometry: &Geometry, bordered: bool, title_in_border: bool) -> Self {
+        let inset = if bordered { CARD_BORDER_CELLS } else { 0 };
+        let content = width.saturating_sub(inset);
+        Self {
+            width,
+            content,
+            name_cells: CARD_NAME_CELLS.min(content.saturating_sub(PERCENT_CELLS + LEFT_CELLS)),
+            bar: geometry.bar,
+            tall: geometry.tall,
+            time: geometry.time,
+            bordered,
+            title_in_border,
+        }
+    }
+}
+
+/// Every line of one card, top border first.
+///
+/// The order inside the border is the account's: who it is, what state it is in, what
+/// each window costs, what is left to spend, and when the resets expire. A balance
+/// comes before the "no windows reported" note, so an account that reports only money
+/// reads as one block rather than as a failure with a number under it.
+fn card_lines(
+    item: &Prepared<'_>,
+    style: &CardStyle,
+    display: &DisplayConfig,
+) -> Vec<Line<'static>> {
+    let title = title_of(item.entry);
+    let plan = plan_of(item.entry);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if style.title_in_border {
+        lines.push(titled_border(&title, &plan, style));
+    } else {
+        if style.bordered {
+            lines.push(border(style));
+        }
+        lines.push(framed(style, title_spans(&title, &plan, style.content)));
+    }
+
+    if !item.marks.is_empty() {
+        lines.push(framed(style, mark_spans(item, style)));
+    }
+
+    match item.snapshot {
+        None => lines.push(framed(style, vec![note("not refreshed yet", style)])),
+        Some(snapshot) => {
+            if item.rows.is_empty() {
+                lines.extend(balance_lines(snapshot, display, style));
+                lines.push(framed(style, vec![note(&empty_note(snapshot), style)]));
+            } else {
+                for row in &item.rows {
+                    lines.push(framed(
+                        style,
+                        value_spans(&row.name, row.percent, &row.time, style),
+                    ));
+                    if style.tall && style.time && !row.time.is_empty() {
+                        lines.push(framed(style, time_spans(&row.time, style)));
+                    }
+                }
+                lines.extend(balance_lines(snapshot, display, style));
+            }
+            lines.extend(reset_card_lines(snapshot, style));
+        }
+    }
+
+    if style.bordered {
+        lines.push(border(style));
+    }
+
+    lines
+}
+
+/// `Codex · main`: the provider a person configured, and the label they gave it.
+fn title_of(entry: &Entry<'_>) -> String {
+    format!(
         "{} · {}",
         provider_name(entry.provider),
         redact(entry.label).trim()
-    );
-    let plan = entry
+    )
+}
+
+fn plan_of(entry: &Entry<'_>) -> String {
+    entry
         .snapshot
         .and_then(|snapshot| snapshot.plan.as_deref())
         .map(redact)
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// The title in bold, the plan dim against the right edge when it fits beside it.
+fn title_spans(title: &str, plan: &str, room: usize) -> Vec<Span<'static>> {
+    let title = fit_cells(title, room);
+    let title_cells = width_of(&title);
+    let plan_cells = width_of(plan);
+    // One space between the two is the minimum; less than that is no plan at all.
+    let show_plan = !plan.is_empty() && title_cells + plan_cells + 2 <= room;
 
     let mut spans = vec![Span::styled(
-        title.clone(),
+        title,
         Style::default().add_modifier(Modifier::BOLD),
     )];
-
-    // One space between the two is the minimum; less than that is no plan at all.
-    let room = (width as usize).saturating_sub(width_of(&title));
-    let plan_width = width_of(&plan);
-    if !plan.is_empty() && room >= plan_width + 2 {
-        spans.push(Span::raw(" ".repeat(room - plan_width)));
-        spans.push(Span::styled(plan, Style::default().fg(Color::DarkGray)));
+    let padding = if show_plan {
+        room - title_cells - plan_cells
+    } else {
+        room - title_cells
+    };
+    spans.push(Span::raw(" ".repeat(padding)));
+    if show_plan {
+        spans.push(Span::styled(plan.to_string(), dim()));
     }
+    spans
+}
 
+/// `+- title ... plan -+`: a single-column card carries its title on the top border
+/// and saves the row the title would have taken.
+fn titled_border(title: &str, plan: &str, style: &CardStyle) -> Line<'static> {
+    let inner = style.width.saturating_sub(6);
+    let mut spans = vec![Span::styled("+- ", dim())];
+    spans.extend(title_spans(title, plan, inner));
+    spans.push(Span::styled(" -+", dim()));
     Line::from(spans)
 }
 
-/// One window: name, a bar filled by what is **left**, the percentage left, when it
-/// resets, and whatever the snapshot has to say about itself.
-fn window_row(window: &Window, markers: &str, now: Timestamp, width: u16) -> Line<'static> {
-    let line = row(window, markers, now, width, false);
-    if line.width() <= width as usize {
-        return line;
-    }
-
-    // The narrow case: keep the percentage and the status, drop the word "left" and
-    // the column padding. Losing the marker to arithmetic would hide a failure.
-    row(window, markers, now, width, true)
+fn border(style: &CardStyle) -> Line<'static> {
+    Line::from(Span::styled(
+        format!("+{}+", "-".repeat(style.width.saturating_sub(2))),
+        dim(),
+    ))
 }
 
-fn row(window: &Window, markers: &str, now: Timestamp, width: u16, compact: bool) -> Line<'static> {
-    let name = fit_cells(&redact(&window.name), NAME_CELLS);
-    let percent = format_percent(window.remaining_percent);
-    let detail = detail(window, now);
-
-    let available = (width as usize).saturating_sub(ROW_FIXED_CELLS);
-    let marker_cells = if markers.is_empty() {
-        0
-    } else {
-        width_of(markers) + 2
-    };
-    let detail_cells = width_of(&detail) + 2;
-
-    let with_detail = available.saturating_sub(marker_cells + detail_cells);
-    let (bar_cells, show_detail) = if with_detail >= BAR_MIN {
-        (with_detail.min(BAR_MAX), !detail.is_empty())
-    } else {
-        (available.saturating_sub(marker_cells).min(BAR_MAX), false)
-    };
-    let bar_cells = if bar_cells < BAR_MIN { 0 } else { bar_cells };
-
-    let mut spans = vec![Span::raw(format!("  {name}  "))];
-
-    if bar_cells > 0 {
-        spans.extend(bar(window.remaining_percent, bar_cells));
+/// One row inside the border: the two border cells, the content, and the blanks that
+/// make every row of a card the same width.
+fn framed(style: &CardStyle, content: Vec<Span<'static>>) -> Line<'static> {
+    if !style.bordered {
+        return Line::from(content);
     }
 
-    let percent_text = match (&percent, compact) {
-        (Some(percent), false) => format!("{percent:>width$} left", width = PERCENT_CELLS),
-        (Some(percent), true) => percent.clone(),
-        (None, _) => "--".to_string(),
-    };
-    let percent_style = Style::default().fg(tier(window.remaining_percent).unwrap_or(Color::Reset));
-    spans.push(Span::styled(percent_text, percent_style));
-
-    if show_detail {
-        spans.push(Span::styled(
-            format!("  {detail}"),
-            Style::default().fg(Color::DarkGray),
-        ));
+    let used: usize = content.iter().map(|span| width_of(&span.content)).sum();
+    let mut spans = vec![Span::styled("| ", dim())];
+    spans.extend(content);
+    if used < style.content {
+        spans.push(Span::raw(" ".repeat(style.content - used)));
     }
-    if !markers.is_empty() {
-        spans.push(Span::styled(format!("  {markers}"), Style::default()));
-    }
-
+    spans.push(Span::styled(" |", dim()));
     Line::from(spans)
+}
+
+/// The status row: the marker is the account's state and stays at normal brightness,
+/// the age is secondary. The border does not change with either.
+fn mark_spans(item: &Prepared<'_>, style: &CardStyle) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(
+        pad("state".to_string(), style.name_cells),
+        dim(),
+    )];
+    let mut room = style.content.saturating_sub(style.name_cells);
+
+    for (index, mark) in item.marks.iter().enumerate() {
+        let text = if index == 0 {
+            mark.text.clone()
+        } else {
+            format!(" {}", mark.text)
+        };
+        let wanted = width_of(&text);
+        let fitted = fit_cells(&text, room);
+        if fitted.is_empty() {
+            break;
+        }
+        let used = width_of(&fitted);
+        spans.push(if mark.status {
+            Span::styled(fitted, Style::default().add_modifier(Modifier::BOLD))
+        } else {
+            Span::styled(fitted, dim())
+        });
+        if used < wanted {
+            break;
+        }
+        room -= used;
+    }
+
+    spans
+}
+
+/// One window's numbers: name, bar, percentage. The time joins them here only in a
+/// single-column card that is wide enough; otherwise it gets its own row.
+fn value_spans(
+    name: &str,
+    percent: Option<f64>,
+    time: &str,
+    style: &CardStyle,
+) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::raw(pad(
+        fit_cells(name, style.name_cells),
+        style.name_cells,
+    ))];
+
+    if style.bar {
+        match percent.filter(|value| value.is_finite()) {
+            Some(value) => spans.extend(bar_spans(value, CARD_BAR_CELLS)),
+            // An unknown value keeps the slot empty: a drawn bar would claim a number
+            // the snapshot does not have.
+            None => spans.push(Span::raw(" ".repeat(CARD_BAR_CELLS))),
+        }
+        spans.push(Span::raw(" ".repeat(CARD_BAR_GAP)));
+    }
+
+    let tone = Style::default().fg(tier(percent).unwrap_or(Color::Reset));
+    match format_percent(percent) {
+        Some(text) => {
+            spans.push(Span::styled(format!("{text:>PERCENT_CELLS$}"), tone));
+            spans.push(Span::styled(" left", dim()));
+        }
+        None => {
+            // The word `left` keeps its cells even here, so the time behind it stays
+            // in its column instead of sliding left on one row.
+            spans.push(Span::styled(format!("{:>PERCENT_CELLS$}", "--"), dim()));
+            spans.push(Span::raw(" ".repeat(LEFT_CELLS)));
+        }
+    }
+
+    if !style.tall && style.time && !time.is_empty() {
+        let room = style
+            .content
+            .saturating_sub(CARD_VALUE_CELLS + CARD_BAR_GAP);
+        if room > 0 {
+            spans.push(Span::raw(" ".repeat(CARD_BAR_GAP)));
+            spans.push(Span::styled(fit_cells(time, room), dim()));
+        }
+    }
+
+    spans
+}
+
+/// The time under a window's numbers, starting where the bar starts.
+fn time_spans(time: &str, style: &CardStyle) -> Vec<Span<'static>> {
+    let room = style.content.saturating_sub(style.name_cells);
+    vec![
+        Span::raw(" ".repeat(style.name_cells)),
+        Span::styled(fit_cells(time, room), dim()),
+    ]
+}
+
+/// A dim sentence in the card, from the first cell: `no windows reported`.
+fn note(text: &str, style: &CardStyle) -> Span<'static> {
+    Span::styled(fit_cells(text, style.content), dim())
+}
+
+/// `label` in the label column, the value beside it.
+fn labelled(label: &str, value: &str, style: &CardStyle) -> Vec<Span<'static>> {
+    let room = style.content.saturating_sub(style.name_cells);
+    vec![
+        Span::styled(
+            pad(fit_cells(label, style.name_cells), style.name_cells),
+            dim(),
+        ),
+        Span::styled(fit_cells(value, room), dim()),
+    ]
+}
+
+/// The line under a labelled row, aligned with the label's value.
+fn continuation(value: &str, style: &CardStyle) -> Vec<Span<'static>> {
+    labelled("", value, style)
 }
 
 /// The bar, filled from the left by the remaining share, coloured in three tiers.
 ///
 /// An unknown percentage draws no bar at all: an empty bar and a full one both claim
 /// a number the snapshot does not have.
-fn bar(remaining: Option<f64>, cells: usize) -> Vec<Span<'static>> {
-    let Some(remaining) = remaining.filter(|value| value.is_finite()) else {
-        return Vec::new();
-    };
+fn bar_spans(remaining: f64, cells: usize) -> Vec<Span<'static>> {
     let filled = ((remaining.clamp(0.0, 100.0) / 100.0) * cells as f64).round() as usize;
     let filled = filled.min(cells);
     let colour = tier(Some(remaining)).unwrap_or(Color::Reset);
 
     vec![
         Span::styled("█".repeat(filled), Style::default().fg(colour)),
-        Span::styled(
-            "░".repeat(cells - filled),
-            Style::default().fg(Color::DarkGray),
-        ),
-        Span::raw("  "),
+        Span::styled("░".repeat(cells - filled), dim()),
     ]
+}
+
+/// Secondary text: the terminal's own foreground, dimmed.
+///
+/// A palette index such as dark gray is a guess about the background — under a Herdr
+/// theme that index can land close enough to the pane's background for the words to
+/// disappear. `Reset` keeps the theme's own ink (light on a dark theme, dark on a
+/// light one) and `DIM` only backs off its intensity, so it reads everywhere.
+pub(crate) fn dim() -> Style {
+    Style::default()
+        .fg(Color::Reset)
+        .add_modifier(Modifier::DIM)
 }
 
 /// Three tiers, and only inside the pane: remaining below 15% is dangerous, below
 /// 40% wants attention, and the rest is safe. A terminal without colour still reads
 /// the percentage, which is the same answer.
-fn tier(remaining: Option<f64>) -> Option<Color> {
+pub(crate) fn tier(remaining: Option<f64>) -> Option<Color> {
     let remaining = remaining?;
     Some(if remaining < 15.0 {
         Color::Red
@@ -312,76 +782,126 @@ fn stamp(at: Timestamp) -> String {
     at.strftime("%m-%d %H:%M").to_string()
 }
 
-/// The status marker and the stale mark, in the same words `get` uses.
-fn markers(entry: &Entry<'_>, snapshot: &Snapshot, now: Timestamp) -> String {
-    let mut parts: Vec<String> = status_marker(snapshot.status)
-        .map(str::to_string)
-        .into_iter()
-        .collect();
-
-    let freshness = Freshness::measure(snapshot.observed_at, now, entry.ttl_secs);
-    if freshness.stale
-        && let Some(age) = freshness.age_secs
-    {
-        parts.push(format!("~{}", format_age(age as i64)));
-    }
-
-    parts.join(" ")
-}
-
-/// The line for an account whose snapshot carries no window at all.
-///
-/// The status is the only fact there is; printing nothing would hide the failure.
-fn empty_row(entry: &Entry<'_>, snapshot: &Snapshot, now: Timestamp, width: u16) -> Line<'static> {
-    let markers = markers(entry, snapshot, now);
-    let state = if snapshot.status == Status::Ok {
+/// What a card says when the provider sent no window at all: three different states,
+/// never one blank row.
+pub(crate) fn empty_note(snapshot: &Snapshot) -> String {
+    if snapshot.status == Status::Ok {
         "no windows reported".to_string()
     } else {
         format!("no data: {}", snapshot.status.as_str())
-    };
-    let text = if markers.is_empty() {
-        state
-    } else {
-        format!("{state}  {markers}")
-    };
-
-    dim_line(2, &text, width)
+    }
 }
 
 /// Balances in the currency the provider stated, or converted when `[display]` says
 /// how. A conversion that is configured but has no rate is left alone and says why.
 /// An uncapped account has no amount, but the statement is still a row: without one,
 /// the account would show only "no windows reported" and read as a failed refresh.
-fn balance_row(snapshot: &Snapshot, display: &DisplayConfig) -> Option<Line<'static>> {
+///
+/// When a window's spend can be totalled with a balance, the share gets the same bar
+/// in the same column the window bars use, and the amount moves to its own row: a
+/// long conversion then cannot squeeze the bar, and the share cannot be mistaken for
+/// a window's quota. Balances of different currencies never share a ratio, so they
+/// never share a row.
+fn balance_lines(
+    snapshot: &Snapshot,
+    display: &DisplayConfig,
+    style: &CardStyle,
+) -> Vec<Line<'static>> {
     let balances: Vec<&Balance> = snapshot
         .balances
         .iter()
         .filter(|balance| balance.value.is_finite())
         .collect();
     if balances.is_empty() {
-        if !snapshot.unlimited {
-            return None;
-        }
-
-        return Some(Line::from(vec![
-            Span::raw("  balance  "),
-            Span::styled("unlimited", Style::default().fg(Color::DarkGray)),
-        ]));
+        return if snapshot.unlimited {
+            vec![framed(style, labelled("balance", "unlimited", style))]
+        } else {
+            Vec::new()
+        };
     }
 
-    let text = balances
+    let texts: Vec<String> = balances
         .iter()
         .map(|balance| balance_text(balance, display))
-        .collect::<Vec<_>>()
-        .join("   ");
+        .collect();
 
-    Some(Line::from(vec![
-        Span::raw("  balance  "),
-        Span::styled(text, Style::default().fg(Color::DarkGray)),
-    ]))
+    let share = balance_share(snapshot).filter(|share| share.is_finite());
+    match share.filter(|_| style.bar) {
+        Some(share) => {
+            let mut lines = vec![framed(
+                style,
+                value_spans("balance", Some(share), "", style),
+            )];
+            lines.extend(
+                texts
+                    .iter()
+                    .map(|text| framed(style, continuation(text, style))),
+            );
+            lines
+        }
+        None => texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                framed(
+                    style,
+                    if index == 0 {
+                        labelled("balance", text, style)
+                    } else {
+                        continuation(text, style)
+                    },
+                )
+            })
+            .collect(),
+    }
 }
 
-fn balance_text(balance: &Balance, display: &DisplayConfig) -> String {
+/// The balance as a percentage of what the account may still spend: what the
+/// shortest window with a used amount has spent, plus the balance itself, is the
+/// total.
+///
+/// The shortest window is the closest thing the snapshot has to "the current rate";
+/// a weekly figure would understate a busy afternoon. The spend and the balance must
+/// carry the same unit — money cannot be totalled with credits — and a total of zero
+/// has no share to draw.
+fn balance_share(snapshot: &Snapshot) -> Option<f64> {
+    let balances: Vec<&Balance> = snapshot
+        .balances
+        .iter()
+        .filter(|balance| balance.value.is_finite())
+        .collect();
+
+    let shortest = |window: &Window| {
+        (
+            window.duration_secs.unwrap_or(u64::MAX),
+            window
+                .resets_at
+                .map(|at| at.as_second())
+                .unwrap_or(i64::MAX),
+        )
+    };
+    let spend = snapshot
+        .windows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, window)| {
+            let used = window
+                .used
+                .as_ref()
+                .filter(|used| used.value.is_finite() && used.value >= 0.0)?;
+            balances
+                .iter()
+                .any(|balance| balance.unit == used.unit)
+                .then_some((shortest(window), index, used))
+        });
+    let (_, _, used) = spend.min_by_key(|(span, index, _)| (*span, *index))?;
+    let balance = balances.iter().find(|balance| balance.unit == used.unit)?;
+
+    let total = used.value + balance.value;
+    (total > 0.0).then_some(balance.value / total * 100.0)
+}
+
+pub(crate) fn balance_text(balance: &Balance, display: &DisplayConfig) -> String {
     let original = normalise::format_amount(balance.value, &balance.unit);
 
     let Unit::Usd { currency } = &balance.unit else {
@@ -408,15 +928,22 @@ fn balance_text(balance: &Balance, display: &DisplayConfig) -> String {
     }
 }
 
-/// `resets  2 cards               expires 11-06, 11-13`; the details are read-only (D5),
-/// so a card list that is missing only ever costs the dates, never the count.
-fn reset_cards_row(snapshot: &Snapshot, width: u16) -> Option<Line<'static>> {
-    let cards = snapshot.reset_cards.as_ref()?;
+/// `resets  2 cards` and, below it, `expires 11-06, 11-13`. The details are read-only
+/// (D5), so a card list that is missing only ever costs the dates, never the count;
+/// a count of zero costs no row at all.
+fn reset_card_lines(snapshot: &Snapshot, style: &CardStyle) -> Vec<Line<'static>> {
+    let Some(cards) = snapshot.reset_cards.as_ref() else {
+        return Vec::new();
+    };
     if cards.count == 0 {
-        return None;
+        return Vec::new();
     }
 
-    let count = plural(cards.count, "card");
+    let mut lines = vec![framed(
+        style,
+        labelled("resets", &plural(cards.count as usize, "card"), style),
+    )];
+
     let expires: Vec<String> = cards
         .cards
         .iter()
@@ -424,25 +951,17 @@ fn reset_cards_row(snapshot: &Snapshot, width: u16) -> Option<Line<'static>> {
         .filter_map(|card| card.expires_at)
         .map(|at| at.strftime("%m-%d").to_string())
         .collect();
+    if !expires.is_empty() {
+        lines.push(framed(
+            style,
+            labelled("expires", &expires.join(", "), style),
+        ));
+    }
 
-    let text = if expires.is_empty() {
-        format!("  resets   {count}")
-    } else {
-        // The dates sit in their own column, as far right as the width allows.
-        let expires = format!("expires {}", expires.join(", "));
-        let padding = (width as usize)
-            .saturating_sub(2 + "resets   ".len() + width_of(&count) + width_of(&expires))
-            .clamp(1, 24);
-        format!("  resets   {count}{}{expires}", " ".repeat(padding))
-    };
-
-    Some(Line::from(Span::styled(
-        text,
-        Style::default().fg(Color::DarkGray),
-    )))
+    lines
 }
 
-fn plural(count: u32, noun: &str) -> String {
+pub(crate) fn plural(count: usize, noun: &str) -> String {
     if count == 1 {
         format!("{count} {noun}")
     } else {
@@ -454,10 +973,50 @@ fn plural(count: u32, noun: &str) -> String {
 fn dim_line(indent: usize, text: &str, width: u16) -> Line<'static> {
     let room = (width as usize).saturating_sub(indent);
     let text = fit_cells(text, room);
-    Line::from(Span::styled(
-        format!("{}{text}", " ".repeat(indent)),
-        Style::default().fg(Color::DarkGray),
-    ))
+    Line::from(Span::styled(format!("{}{text}", " ".repeat(indent)), dim()))
+}
+
+/// Lays cards side by side, one row of each at a time. A shorter card leaves blanks
+/// beside the taller one: the pair is one piece of reading, not a waterfall.
+fn stack(cards: &[Vec<Line<'static>>], geometry: &Geometry) -> Vec<Line<'static>> {
+    let height = cards.iter().map(Vec::len).max().unwrap_or(0);
+
+    (0..height)
+        .map(|row| {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            for (column, lines) in cards.iter().enumerate() {
+                if column > 0 {
+                    spans.push(Span::raw(" ".repeat(geometry.gap)));
+                }
+                match lines.get(row) {
+                    Some(line) => spans.extend(line.spans.iter().cloned()),
+                    None => spans.push(Span::raw(" ".repeat(geometry.width_for(column)))),
+                }
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// A card cut to the rows that are left, closed by a border that counts what is
+/// missing. The border is the promise that the card is whole; a cut card must not
+/// keep it.
+fn cut_card(lines: &[Line<'static>], style: &CardStyle, rows: usize) -> Vec<Line<'static>> {
+    if rows == 0 || lines.len() <= rows {
+        return lines.to_vec();
+    }
+
+    let keep = rows - 1;
+    let mut cut: Vec<Line<'static>> = lines[..keep].to_vec();
+    cut.push(cap(style.width, lines.len() - keep));
+    cut
+}
+
+/// `+... 5 rows hidden ...........................+`.
+fn cap(width: usize, hidden: usize) -> Line<'static> {
+    let head = format!("+... {} hidden ", plural(hidden, "row"));
+    let dots = width.saturating_sub(width_of(&head) + 1);
+    Line::from(Span::styled(format!("{head}{}+", ".".repeat(dots)), dim()))
 }
 
 /// `r refresh   q close` on the left, when the data was read on the right.
@@ -484,12 +1043,12 @@ fn footer(view: &View<'_>, width: u16) -> Line<'static> {
         String::new()
     };
 
-    let mut spans = vec![Span::styled(left, Style::default().fg(Color::DarkGray))];
+    let mut spans = vec![Span::styled(left, dim())];
     if !right.is_empty() {
         spans.push(Span::raw(" ".repeat(
             (width as usize).saturating_sub(width_of(left) + width_of(&right)),
         )));
-        spans.push(Span::styled(right, Style::default().fg(Color::DarkGray)));
+        spans.push(Span::styled(right, dim()));
     }
 
     Line::from(spans)
@@ -506,8 +1065,11 @@ fn newest(entries: &[Entry<'_>]) -> Option<Timestamp> {
 ///
 /// A frame shorter than the content keeps the beginning and the footer: the footer
 /// says how old the data is, which is the sentence a cut-off view still needs.
-fn fit(mut content: Vec<Line<'static>>, footer: Line<'static>, height: u16) -> Vec<Line<'static>> {
-    let height = height as usize;
+fn fit(
+    mut content: Vec<Line<'static>>,
+    footer: Line<'static>,
+    height: usize,
+) -> Vec<Line<'static>> {
     if height == 0 {
         return Vec::new();
     }
@@ -520,7 +1082,7 @@ fn fit(mut content: Vec<Line<'static>>, footer: Line<'static>, height: u16) -> V
     content
 }
 
-fn provider_name(id: &str) -> &str {
+pub(crate) fn provider_name(id: &str) -> &str {
     match id {
         "codex" => "Codex",
         "zai" => "Z.ai",
@@ -532,8 +1094,20 @@ fn provider_name(id: &str) -> &str {
     }
 }
 
+/// `text` padded to `cells` display columns; never cut.
+fn pad(text: String, cells: usize) -> String {
+    let used = width_of(&text);
+    if used >= cells {
+        return text;
+    }
+
+    let mut padded = text;
+    padded.push_str(&" ".repeat(cells - used));
+    padded
+}
+
 /// A string cut to at most `cells` display columns, with an ellipsis when it was cut.
-fn fit_cells(text: &str, cells: usize) -> String {
+pub(crate) fn fit_cells(text: &str, cells: usize) -> String {
     if width_of(text) <= cells {
         return text.trim_end().to_string();
     }
@@ -556,7 +1130,7 @@ fn fit_cells(text: &str, cells: usize) -> String {
 }
 
 /// Display columns, the same unit ratatui lays cells out in.
-fn width_of(text: &str) -> usize {
+pub(crate) fn width_of(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
@@ -610,7 +1184,7 @@ fn degraded(environment: &Environment) -> ExitCode {
         Err(code) => return code,
     };
 
-    crate::print(&reports, false);
+    crate::print(&reports, false, &environment.config.display);
     ExitCode::SUCCESS
 }
 
@@ -645,6 +1219,7 @@ fn interactive(environment: &Environment) -> io::Result<()> {
                 provider: account.provider.as_str(),
                 snapshot: snapshot.as_ref(),
                 ttl_secs: crate::policy(&environment.config, account).map(|policy| policy.ttl_secs),
+                refreshing: false,
             })
             .collect();
 
@@ -810,7 +1385,7 @@ impl Drop for Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quorgi_core::domain::{AccountId, ErrorInfo, ProviderId, ResetCard, ResetCards};
+    use quorgi_core::domain::{AccountId, Amount, ErrorInfo, ProviderId, ResetCard, ResetCards};
 
     const NOW: i64 = 1_794_528_000;
 
@@ -859,10 +1434,11 @@ mod tests {
             provider,
             snapshot: Some(snapshot),
             ttl_secs: Some(300),
+            refreshing: false,
         }
     }
 
-    fn view<'a>(entries: &'a [Entry<'a>], display: &'a DisplayConfig) -> View<'a> {
+    fn pane<'a>(entries: &'a [Entry<'a>], display: &'a DisplayConfig) -> View<'a> {
         View {
             entries,
             display,
@@ -872,11 +1448,16 @@ mod tests {
         }
     }
 
-    /// One frame through ratatui's test backend, as lines of text.
-    fn frame(view: &View<'_>, width: u16, height: u16) -> String {
+    /// The frame as the cells a person would see — colours included.
+    fn drawn(view: &View<'_>, width: u16, height: u16) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         terminal.draw(|f| draw(f, view)).expect("draw");
-        let buffer = terminal.backend().buffer();
+        terminal.backend().buffer().clone()
+    }
+
+    /// Every row of the frame, padded to the frame's width.
+    fn grid(view: &View<'_>, width: u16, height: u16) -> Vec<String> {
+        let buffer = drawn(view, width, height);
 
         (0..height)
             .map(|y| {
@@ -888,35 +1469,134 @@ mod tests {
                             .to_string()
                     })
                     .collect::<String>()
-                    .trim_end()
-                    .to_string()
             })
+            .collect()
+    }
+
+    /// The same frame as one string, trailing blanks removed.
+    fn text(view: &View<'_>, width: u16, height: u16) -> String {
+        grid(view, width, height)
+            .iter()
+            .map(|row| row.trim_end().to_string())
             .collect::<Vec<_>>()
             .join("\n")
     }
 
+    /// The cell a piece of text starts in, counted in display columns.
+    fn cell_of(row: &str, needle: &str) -> usize {
+        let mut cells = 0;
+        for (byte, character) in row.char_indices() {
+            if row[byte..].starts_with(needle) {
+                return cells;
+            }
+            cells += character.width().unwrap_or(0);
+        }
+        panic!("{needle:?} is not in {row:?}");
+    }
+
+    /// The character in one cell of a row, counted the way a terminal counts.
+    fn at(row: &str, column: usize) -> char {
+        let mut cells = 0;
+        for character in row.chars() {
+            if cells == column {
+                return character;
+            }
+            cells += character.width().unwrap_or(0);
+        }
+        ' '
+    }
+
     #[test]
-    fn one_account_draws_a_header_per_provider_group_and_one_row_per_window() {
+    fn one_account_fills_a_card_with_its_identity_plan_windows_and_times() {
         let snapshot = snapshot("codex-main", "codex", Status::Ok);
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 72, 8);
+        let rows = grid(&pane(&entries, &display), 96, 8);
+        let border = format!("+{}+", "-".repeat(45));
 
-        let lines: Vec<&str> = text.lines().collect();
-        assert!(lines[0].starts_with("Codex · main"), "{text}");
-        assert!(lines[0].trim_end().ends_with("plus"), "{text}");
+        assert_eq!(rows[0].trim_end(), border, "a card 47 cells wide");
+        assert!(rows[1].starts_with("| Codex · main"), "{}", rows[1]);
+        assert!(rows[1].trim_end().ends_with("plus |"), "{}", rows[1]);
+        assert!(rows[2].contains("5-hour"), "{}", rows[2]);
         assert!(
-            lines[1].contains("5-hour") && lines[1].contains("43%") && lines[1].contains("left"),
-            "{text}"
+            rows[2].contains("43%") && rows[2].contains("left"),
+            "{}",
+            rows[2]
         );
-        assert!(lines[1].contains("resets in 2h14m"), "{text}");
+        assert_eq!(
+            cell_of(&rows[2], "█"),
+            14,
+            "the bar starts after the label column: {}",
+            rows[2]
+        );
+        assert_eq!(
+            cell_of(&rows[3], "resets in 2h14m"),
+            14,
+            "the time starts where the bar starts: {}",
+            rows[3]
+        );
         assert!(
-            lines[2].contains("weekly") && lines[2].contains("12%"),
-            "{text}"
+            rows[4].contains("weekly") && rows[4].contains("12%"),
+            "{}",
+            rows[4]
         );
-        assert!(lines.last().unwrap().contains("r refresh"), "{text}");
-        assert!(lines.last().unwrap().contains("updated 0s ago"), "{text}");
+        assert_eq!(rows[6].trim_end(), border);
+        assert!(rows[7].contains("r refresh   q close"), "{}", rows[7]);
+        assert!(rows[7].contains("updated 0s ago"), "{}", rows[7]);
+    }
+
+    #[test]
+    fn the_two_cards_of_a_wide_frame_start_at_the_first_and_fiftieth_cell() {
+        let codex = snapshot("codex-main", "codex", Status::Ok);
+        let zai = snapshot("glm-work", "zai", Status::Ok);
+        let entries = [entry("main", "codex", &codex), entry("work", "zai", &zai)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 96, 8);
+
+        assert_eq!(at(&rows[0], 0), '+');
+        assert_eq!(at(&rows[0], 46), '+', "the left card ends at the 47th cell");
+        assert_eq!(at(&rows[0], 47), ' ', "two blank cells between the cards");
+        assert_eq!(at(&rows[0], 48), ' ');
+        assert_eq!(
+            at(&rows[0], 49),
+            '+',
+            "the right card starts at the 50th cell"
+        );
+        assert_eq!(at(&rows[0], 95), '+');
+        assert_eq!(cell_of(&rows[1], "Codex · main"), 2);
+        assert_eq!(cell_of(&rows[1], "Z.ai · work"), 51);
+    }
+
+    #[test]
+    fn cards_are_paired_top_aligned_and_the_next_pair_clears_the_taller_one() {
+        let mut codex = snapshot("codex-main", "codex", Status::Ok);
+        codex.windows.push(window("monthly", 51.0));
+        let mut zai = snapshot("glm-work", "zai", Status::Ok);
+        zai.windows.truncate(1);
+        let mut first = snapshot("magpie-a", "magpie", Status::Ok);
+        let mut second = snapshot("magpie-b", "magpie", Status::Ok);
+        first.windows.truncate(1);
+        second.windows.truncate(1);
+
+        let entries = [
+            entry("main", "codex", &codex),
+            entry("work", "zai", &zai),
+            entry("a", "magpie", &first),
+            entry("b", "magpie", &second),
+        ];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 96, 16);
+
+        // Three windows make the left card nine rows; the right one closes at four.
+        assert_eq!(at(&rows[4], 0), '|', "{}", rows[4]);
+        assert_eq!(at(&rows[4], 49), '+', "the shorter card's bottom border");
+        assert_eq!(at(&rows[5], 49), ' ', "blank beside the taller card");
+        assert_eq!(at(&rows[8], 0), '+', "the first pair ends here");
+        assert_eq!(at(&rows[9], 0), '+', "the second pair starts below it");
+        assert_eq!(at(&rows[9], 49), '+');
     }
 
     #[test]
@@ -932,7 +1612,7 @@ mod tests {
         ];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 72, 16);
+        let text = text(&pane(&entries, &display), 64, 16);
 
         let positions: Vec<usize> = ["Codex · main", "Codex · old", "Z.ai · work"]
             .iter()
@@ -953,76 +1633,264 @@ mod tests {
     }
 
     #[test]
-    fn a_narrow_frame_drops_the_bar_and_the_countdown_but_keeps_the_percentage() {
+    fn a_single_column_puts_the_title_into_the_top_border() {
         let snapshot = snapshot("codex-main", "codex", Status::Ok);
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 28, 6);
+        let rows = grid(&pane(&entries, &display), 64, 5);
 
-        assert!(text.contains("43%"), "{text}");
-        assert!(!text.contains('█'), "no room for a bar: {text}");
-        assert!(
-            !text.contains("resets in"),
-            "no room for the countdown: {text}"
+        assert!(rows[0].starts_with("+- Codex · main"), "{}", rows[0]);
+        assert_eq!(width_of(rows[0].trim_end()), 64, "{}", rows[0]);
+        assert_eq!(
+            at(&rows[0], 60),
+            's',
+            "the plan ends four cells before the border: {}",
+            rows[0]
         );
-        for line in text.lines() {
-            assert!(
-                line.chars().count() <= 28,
-                "line wider than the frame: {line}"
+        assert!(rows[4].contains("r refresh"), "{}", rows[4]);
+    }
+
+    #[test]
+    fn the_title_puts_the_plan_in_the_last_cell_of_the_card() {
+        let snapshot = snapshot("codex-main", "codex", Status::Ok);
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 96, 8);
+
+        assert!(rows[1].contains("Codex · main"), "{}", rows[1]);
+        assert_eq!(
+            at(&rows[1], 41),
+            'p',
+            "the plan starts in the card's last four cells: {}",
+            rows[1]
+        );
+        assert!(rows[1].trim_end().ends_with("plus |"), "{}", rows[1]);
+    }
+
+    #[test]
+    fn the_bar_is_ten_cells_in_every_card_and_gone_when_the_card_cannot_hold_it() {
+        let snapshot = snapshot("codex-main", "codex", Status::Ok);
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let bars = |width: u16| {
+            grid(&pane(&entries, &display), width, 9)
+                .iter()
+                .map(|row| row.matches(['█', '░']).count())
+                .max()
+                .unwrap_or(0)
+        };
+
+        assert_eq!(bars(96), 10, "a card keeps one ten-cell bar");
+        assert_eq!(bars(64), 10, "the single column keeps the same bar");
+        assert_eq!(bars(28), 0, "no room for a bar at the narrow extreme");
+    }
+
+    #[test]
+    fn the_window_columns_line_up_inside_one_card() {
+        // Two countdowns of different lengths: the rows must still agree on the bar,
+        // the percentage and the start of the time.
+        let mut weekly = window("weekly", 12.0);
+        weekly.resets_at = Some(now() + jiff::SignedDuration::from_secs(5 * 86_400 + 3_600));
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.windows = vec![window("5-hour", 43.0), weekly];
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 64, 5);
+
+        assert_eq!(
+            cell_of(&rows[1], "█"),
+            cell_of(&rows[2], "█"),
+            "the bars start in one column:\n{}",
+            rows.join("\n")
+        );
+        assert_eq!(
+            cell_of(&rows[1], "%"),
+            cell_of(&rows[2], "%"),
+            "the percentages end in one column:\n{}",
+            rows.join("\n")
+        );
+        assert_eq!(
+            cell_of(&rows[1], "resets"),
+            cell_of(&rows[2], "resets"),
+            "the times start in one column:\n{}",
+            rows.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_row_without_a_percentage_holds_its_slot_and_leaves_the_bar_empty() {
+        let mut unknown = window("monthly", 50.0);
+        unknown.remaining_percent = None;
+        unknown.used_percent = None;
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.windows = vec![window("5-hour", 43.0), unknown];
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 96, 9);
+
+        assert!(rows[4].contains("--"), "{}", rows[4]);
+        assert!(
+            !rows[4].contains('█') && !rows[4].contains('░'),
+            "an unknown percentage claims no bar: {}",
+            rows[4]
+        );
+        assert_eq!(
+            cell_of(&rows[4], "--"),
+            cell_of(&rows[2], "%") - 1,
+            "the dashes end where the number ends:\n{}",
+            rows.join("\n")
+        );
+        assert_eq!(
+            cell_of(&rows[5], "resets"),
+            cell_of(&rows[3], "resets"),
+            "the time keeps its column:\n{}",
+            rows.join("\n")
+        );
+
+        // Beside the numbers the time still keeps its column: the `left` slot stays
+        // open even when there is no number to put in it.
+        let narrow = grid(&pane(&entries, &display), 64, 5);
+        assert_eq!(
+            cell_of(&narrow[1], "resets"),
+            cell_of(&narrow[2], "resets"),
+            "{}",
+            narrow.join("\n")
+        );
+    }
+
+    #[test]
+    fn a_zero_percent_bar_is_empty_but_present_next_to_an_unknown_one() {
+        let mut unknown = window("monthly", 50.0);
+        unknown.remaining_percent = None;
+        unknown.used_percent = None;
+        let mut snapshot = snapshot("minimax-lens", "minimax", Status::Ok);
+        snapshot.windows = vec![window("general", 0.0), unknown];
+        let entries = [entry("lens", "minimax", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 96, 9);
+
+        assert_eq!(
+            rows[2].matches('░').count(),
+            10,
+            "a zero percent still has a bar: {}",
+            rows[2]
+        );
+        assert_eq!(rows[2].matches('█').count(), 0, "{}", rows[2]);
+        assert!(rows[2].contains("0%"), "{}", rows[2]);
+        assert_eq!(
+            rows[4].matches(['█', '░']).count(),
+            0,
+            "an unknown value has no bar: {}",
+            rows[4]
+        );
+        assert!(rows[4].contains("--"), "{}", rows[4]);
+    }
+
+    #[test]
+    fn the_bar_is_filled_by_what_is_left_and_coloured_in_three_tiers() {
+        let values = [5.0, 14.9, 15.0, 39.9, 40.0, 100.0];
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.windows = values.iter().map(|left| window("window", *left)).collect();
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let view = pane(&entries, &display);
+        let rows = grid(&view, 96, 16);
+        let buffer = drawn(&view, 96, 16);
+
+        // The percentage ends in one column whatever its digits, and the bar starts
+        // in one column whatever its fill; both carry the tier.
+        let tone = |row: u16, column: u16| buffer.cell((column, row)).map(|cell| cell.fg);
+        let expected = [
+            (1usize, Color::Red),
+            (1, Color::Red),
+            (2, Color::Yellow),
+            (4, Color::Yellow),
+            (4, Color::Green),
+            (10, Color::Green),
+        ];
+
+        for (index, (filled, colour)) in expected.iter().enumerate() {
+            let row = 2 + index as u16 * 2;
+            assert_eq!(
+                rows[row as usize].matches('█').count(),
+                *filled,
+                "{}",
+                rows[row as usize]
             );
+            assert_eq!(tone(row, 14), Some(*colour), "the bar at row {row}");
+            assert_eq!(tone(row, 30), Some(*colour), "the number at row {row}");
         }
     }
 
     #[test]
-    fn the_header_puts_the_plan_in_the_last_columns_of_the_frame() {
-        let snapshot = snapshot("codex-main", "codex", Status::Ok);
+    fn secondary_text_uses_the_terminal_palette_dimmed_never_a_washed_out_gray() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.balances = vec![Balance {
+            value: 12.4,
+            unit: Unit::Usd {
+                currency: "USD".to_string(),
+            },
+        }];
+        snapshot.reset_cards = Some(ResetCards {
+            count: 2,
+            cards: None,
+        });
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 72, 4);
-        let header = text.lines().next().expect("a header");
+        let buffer = drawn(&pane(&entries, &display), 96, 12);
 
-        assert_eq!(width_of(header), 72, "{header}");
-        assert!(header.ends_with("plus"), "{header}");
+        let mut dimmed = 0;
+        for cell in buffer.content() {
+            assert!(
+                matches!(
+                    cell.fg,
+                    Color::Reset | Color::Red | Color::Yellow | Color::Green
+                ),
+                "the theme's own ink or one of the three tiers, nothing else: {:?}",
+                cell.fg
+            );
+            assert_eq!(cell.bg, Color::Reset, "no background colour is set");
+            if cell.modifier.contains(Modifier::DIM) {
+                dimmed += 1;
+            }
+        }
+        assert!(dimmed > 0, "secondary text is the theme's own ink, dimmed");
+
+        let corner = buffer.cell((0, 0)).expect("the top-left border cell");
+        assert_eq!(corner.fg, Color::Reset);
+        assert!(
+            corner.modifier.contains(Modifier::DIM),
+            "the border is dim, not coloured"
+        );
     }
 
     #[test]
-    fn the_bar_grows_with_the_panel_and_stops_at_its_cap() {
-        let cells = |width: u16| {
-            let line = window_row(&window("5-hour", 43.0), "", now(), width);
-            line.spans
-                .iter()
-                .map(|span| span.content.matches('█').count() + span.content.matches('░').count())
-                .sum::<usize>()
-        };
-
-        let narrow = cells(60);
-        let wide = cells(100);
-
-        assert!(narrow >= BAR_MIN, "a sixty-column frame keeps a bar");
-        assert!(wide > narrow, "a wider panel has a wider bar");
-        assert_eq!(cells(200), BAR_MAX, "the bar never grows past its cap");
-    }
-
-    #[test]
-    fn an_account_that_was_never_refreshed_says_so_instead_of_going_blank() {
+    fn an_account_that_was_never_refreshed_keeps_its_card_and_says_so() {
         let entries = [Entry {
             label: "main",
             provider: "codex",
             snapshot: None,
             ttl_secs: Some(300),
+            refreshing: false,
         }];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 60, 4);
+        let text = text(&pane(&entries, &display), 60, 6);
 
         assert!(text.contains("Codex · main"), "{text}");
         assert!(text.contains("not refreshed yet"), "{text}");
     }
 
     #[test]
-    fn every_failure_status_has_its_marker_and_a_placeholder_row() {
+    fn every_failure_status_has_its_marker_in_the_state_row_and_a_placeholder() {
         let cases = [
             (Status::Unauthenticated, "auth!"),
             (Status::RateLimited, "⏳"),
@@ -1037,11 +1905,37 @@ mod tests {
             let entries = [entry("main", "codex", &snapshot)];
             let display = DisplayConfig::default();
 
-            let text = frame(&view(&entries, &display), 60, 4);
+            let view = pane(&entries, &display);
+            let rows = grid(&view, 96, 7);
+            let buffer = drawn(&view, 96, 7);
+            let text = text(&view, 96, 7);
 
-            assert!(text.contains(marker), "{status:?} lost its marker: {text}");
             assert!(
-                text.contains("no data"),
+                rows[2].contains("state"),
+                "{status:?} has its own state row: {text}"
+            );
+            assert!(
+                rows[2].contains(marker),
+                "{status:?} lost its marker: {text}"
+            );
+
+            // The label is secondary, the marker is not: one abnormal window may not
+            // dim or redden the row that reports it.
+            let label = buffer.cell((2, 2)).expect("the state label");
+            assert!(
+                label.modifier.contains(Modifier::DIM),
+                "{status:?} keeps its label dim"
+            );
+            let mark = buffer
+                .cell((cell_of(&rows[2], marker) as u16, 2))
+                .expect("the marker cell");
+            assert!(
+                mark.modifier.contains(Modifier::BOLD) && !mark.modifier.contains(Modifier::DIM),
+                "{status:?} draws its marker at normal brightness: {text}"
+            );
+            assert_eq!(mark.fg, Color::Reset, "{status:?} does not tint the marker");
+            assert!(
+                rows[3].contains("no data"),
                 "{status:?} lost its placeholder: {text}"
             );
             assert!(
@@ -1052,15 +1946,21 @@ mod tests {
     }
 
     #[test]
-    fn a_stale_snapshot_carries_its_age() {
+    fn a_stale_snapshot_carries_its_age_in_the_state_row() {
         let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
         snapshot.observed_at = Some(Timestamp::from_second(NOW - 720).expect("timestamp"));
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 72, 4);
+        let rows = grid(&pane(&entries, &display), 96, 9);
 
-        assert!(text.contains("~12m"), "{text}");
+        assert!(rows[2].contains("state"), "{}", rows[2]);
+        assert!(rows[2].contains("~12m"), "{}", rows[2]);
+        assert!(
+            rows[3].contains("5-hour"),
+            "the data is still there: {}",
+            rows[3]
+        );
     }
 
     #[test]
@@ -1080,62 +1980,33 @@ mod tests {
         let entries = [entry("starter", "zai", &snapshot)];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 80, 4);
+        let rows = grid(&pane(&entries, &display), 96, 7);
+        let text = rows.join("\n");
 
-        assert!(text.contains("→"), "{text}");
+        assert!(rows[3].contains("→"), "{text}");
         assert!(!text.contains("resets in"), "{text}");
-        assert!(text.contains("70%"), "{text}");
+        assert!(rows[2].contains("70%"), "{text}");
     }
 
     #[test]
-    fn the_bar_is_filled_by_what_is_left_and_coloured_in_three_tiers() {
-        let line = window_row(&window("5-hour", 43.0), "", now(), 72);
-        let filled: String = line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-        assert!(filled.contains('█') && filled.contains('░'), "{filled}");
+    fn an_allowance_names_the_one_end_it_has() {
+        let mut key = window("key", 75.0);
+        key.kind = WindowKind::Allowance;
+        key.duration_secs = None;
+        key.resets_at = None;
+        key.expires_at = Some("2027-01-15T08:00:00Z".parse().expect("timestamp"));
 
-        let safe = line
-            .spans
-            .iter()
-            .find(|span| span.content.contains('█'))
-            .expect("filled bar");
-        assert_eq!(safe.style.fg, Some(Color::Green), "43% left is safe");
+        let mut snapshot = snapshot("anyrouter", "newapi", Status::Ok);
+        snapshot.windows = vec![key];
+        let entries = [entry("router", "newapi", &snapshot)];
+        let display = DisplayConfig::default();
 
-        let caution = window_row(&window("5-hour", 30.0), "", now(), 72);
-        let caution = caution
-            .spans
-            .iter()
-            .find(|span| span.content.contains('█'))
-            .expect("filled bar");
-        assert_eq!(caution.style.fg, Some(Color::Yellow), "30% left is caution");
+        let rows = grid(&pane(&entries, &display), 96, 6);
+        let text = rows.join("\n");
 
-        let thin = window_row(&window("5-hour", 5.0), "", now(), 72);
-        let dangerous = thin
-            .spans
-            .iter()
-            .find(|span| span.content.contains('█'))
-            .expect("filled bar");
-        assert_eq!(dangerous.style.fg, Some(Color::Red), "5% left is dangerous");
-    }
-
-    #[test]
-    fn an_unknown_percentage_shows_dashes_and_no_bar() {
-        let mut window = window("5-hour", 0.0);
-        window.remaining_percent = None;
-        window.used_percent = None;
-
-        let line = window_row(&window, "", now(), 72);
-        let text: String = line
-            .spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect();
-
-        assert!(text.contains("--"), "{text}");
-        assert!(!text.contains('█') && !text.contains('░'), "{text}");
+        // No start to print, so the expiry stands alone instead of behind an arrow.
+        assert!(text.contains("01-15 08:00"), "{text}");
+        assert!(!text.contains("→"), "{text}");
     }
 
     #[test]
@@ -1156,12 +2027,22 @@ mod tests {
                 },
             },
         ];
-        let entries = [entry("AnyRouter", "newapi", &snapshot)];
+        let entries = [entry("router", "newapi", &snapshot)];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 72, 4);
+        let view = pane(&entries, &display);
+        let rows = grid(&view, 96, 8);
+        let text = text(&view, 96, 8);
 
-        assert!(text.contains("balance  $12.40   ¥0.00"), "{text}");
+        assert!(
+            rows[2].contains("balance") && rows[2].contains("$12.40"),
+            "{text}"
+        );
+        assert_eq!(
+            cell_of(&rows[3], "¥0.00"),
+            14,
+            "the second currency gets its own row: {text}"
+        );
         assert!(!text.contains("CNY)"), "nothing was converted: {text}");
     }
 
@@ -1175,14 +2056,14 @@ mod tests {
                 currency: "USD".to_string(),
             },
         }];
-        let entries = [entry("AnyRouter", "newapi", &snapshot)];
+        let entries = [entry("router", "newapi", &snapshot)];
         let mut display = DisplayConfig {
             currency: Some("CNY".to_string()),
             ..DisplayConfig::default()
         };
         display.rate.insert("USD".to_string(), 7.1);
 
-        let text = frame(&view(&entries, &display), 80, 4);
+        let text = text(&pane(&entries, &display), 96, 6);
 
         assert!(text.contains("$12.40 → ¥88.04 (CNY)"), "{text}");
     }
@@ -1197,35 +2078,15 @@ mod tests {
                 currency: "USD".to_string(),
             },
         }];
-        let entries = [entry("AnyRouter", "newapi", &snapshot)];
+        let entries = [entry("router", "newapi", &snapshot)];
         let display = DisplayConfig {
             currency: Some("CNY".to_string()),
             ..DisplayConfig::default()
         };
 
-        let text = frame(&view(&entries, &display), 80, 4);
+        let text = text(&pane(&entries, &display), 96, 6);
 
         assert!(text.contains("$12.40 (no USD→CNY rate"), "{text}");
-    }
-
-    #[test]
-    fn an_allowance_names_the_one_end_it_has() {
-        let mut key = window("key", 75.0);
-        key.kind = WindowKind::Allowance;
-        key.duration_secs = None;
-        key.resets_at = None;
-        key.expires_at = Some("2027-01-15T08:00:00Z".parse().expect("timestamp"));
-
-        let mut snapshot = snapshot("anyrouter", "newapi", Status::Ok);
-        snapshot.windows = vec![key];
-        let entries = [entry("AnyRouter", "newapi", &snapshot)];
-        let display = DisplayConfig::default();
-
-        let text = frame(&view(&entries, &display), 72, 4);
-
-        // No start to print, so the expiry stands alone instead of behind an arrow.
-        assert!(text.contains("01-15 08:00"), "{text}");
-        assert!(!text.contains("→"), "{text}");
     }
 
     #[test]
@@ -1233,16 +2094,98 @@ mod tests {
         let mut snapshot = snapshot("anyrouter", "newapi", Status::Ok);
         snapshot.windows.clear();
         snapshot.unlimited = true;
-        let entries = [entry("AnyRouter", "newapi", &snapshot)];
+        let entries = [entry("router", "newapi", &snapshot)];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 72, 4);
+        let rows = grid(&pane(&entries, &display), 96, 7);
+        let text = rows.join("\n");
 
-        assert!(text.contains("balance  unlimited"), "{text}");
         assert!(
-            text.contains("no windows reported"),
+            rows[2].contains("balance") && rows[2].contains("unlimited"),
+            "{text}"
+        );
+        assert!(
+            rows[3].contains("no windows reported"),
             "the window row still states that the provider sent none: {text}"
         );
+    }
+
+    #[test]
+    fn the_balance_bar_uses_the_shortest_window_and_the_balance_as_its_total() {
+        let key = Window {
+            kind: WindowKind::Allowance,
+            used: Some(Amount {
+                value: 30.0,
+                unit: Unit::Usd {
+                    currency: "USD".to_string(),
+                },
+            }),
+            expires_at: Some("2027-01-15T08:00:00Z".parse().expect("timestamp")),
+            ..window("key", 29.0)
+        };
+        let mut snapshot = snapshot("router", "newapi", Status::Ok);
+        snapshot.windows = vec![key.clone()];
+        snapshot.balances = vec![Balance {
+            value: 12.4,
+            unit: Unit::Usd {
+                currency: "USD".to_string(),
+            },
+        }];
+
+        // 12.4 of (30.0 + 12.4) is just under thirty percent left: caution.
+        let share = balance_share(&snapshot).expect("a share");
+        assert!((share - 29.245).abs() < 0.001, "{share}");
+
+        let entries = [entry("router", "newapi", &snapshot)];
+        let display = DisplayConfig::default();
+        let view = pane(&entries, &display);
+        let rows = grid(&view, 96, 9);
+        let buffer = drawn(&view, 96, 9);
+
+        // The balance bar starts where the window bar starts, and the money moves to
+        // its own row so a long conversion cannot squeeze the bar.
+        assert_eq!(cell_of(&rows[2], "█"), 14, "{}", rows[2]);
+        assert_eq!(cell_of(&rows[4], "█"), 14, "{}", rows[4]);
+        assert!(rows[4].contains("balance"), "{}", rows[4]);
+        assert_eq!(
+            buffer.cell((14, 4)).map(|cell| cell.fg),
+            Some(Color::Yellow),
+            "29% of the total is caution"
+        );
+        assert_eq!(
+            cell_of(&rows[5], "$12.40"),
+            14,
+            "the amount hangs under the bar: {}",
+            rows[5]
+        );
+
+        // A spend the balance cannot be totalled with — credits against money —
+        // draws no bar rather than a made-up ratio.
+        let mut credits = key.clone();
+        credits.used = Some(Amount {
+            value: 30.0,
+            unit: Unit::Credits,
+        });
+        snapshot.windows = vec![credits];
+        assert_eq!(balance_share(&snapshot), None);
+
+        // A total of nothing has no share to show either.
+        snapshot.windows = vec![Window {
+            used: Some(Amount {
+                value: 0.0,
+                unit: Unit::Usd {
+                    currency: "USD".to_string(),
+                },
+            }),
+            ..key
+        }];
+        snapshot.balances = vec![Balance {
+            value: 0.0,
+            unit: Unit::Usd {
+                currency: "USD".to_string(),
+            },
+        }];
+        assert_eq!(balance_share(&snapshot), None);
     }
 
     #[test]
@@ -1264,10 +2207,18 @@ mod tests {
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 80, 6);
+        let rows = grid(&pane(&entries, &display), 96, 10);
 
-        assert!(text.contains("2 cards"), "{text}");
-        assert!(text.contains("expires"), "{text}");
+        assert!(
+            rows[6].contains("resets") && rows[6].contains("2 cards"),
+            "{}",
+            rows[6]
+        );
+        assert!(
+            rows[7].contains("expires") && rows[7].contains("11-14") && rows[7].contains("11-20"),
+            "{}",
+            rows[7]
+        );
     }
 
     #[test]
@@ -1275,7 +2226,7 @@ mod tests {
         let entries: [Entry<'_>; 0] = [];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 40, 3);
+        let text = text(&pane(&entries, &display), 40, 3);
 
         assert!(text.contains("r refresh   q close"), "{text}");
         assert!(text.contains("no data yet"), "{text}");
@@ -1286,10 +2237,10 @@ mod tests {
         let snapshot = snapshot("codex-main", "codex", Status::Ok);
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
-        let mut view = view(&entries, &display);
+        let mut view = pane(&entries, &display);
         view.refreshing = true;
 
-        let text = frame(&view, 72, 6);
+        let text = text(&view, 96, 8);
 
         assert!(text.contains("5-hour") && text.contains("43%"), "{text}");
         assert!(text.contains("refreshing…"), "{text}");
@@ -1297,20 +2248,123 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_shorter_than_the_content_keeps_the_beginning_and_the_footer() {
+    fn a_frame_shorter_than_a_card_keeps_the_title_and_the_footer() {
         let snapshot = snapshot("codex-main", "codex", Status::Ok);
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let text = frame(&view(&entries, &display), 72, 2);
+        let one = text(&pane(&entries, &display), 96, 1);
+        assert!(one.contains("r refresh"), "{one}");
+        assert!(!one.contains("Codex"), "one line is the footer: {one}");
 
+        let two = grid(&pane(&entries, &display), 96, 2);
+        assert!(two[0].contains("Codex · main"), "{:?}", two);
+        assert!(two[1].contains("r refresh"), "{:?}", two);
+
+        let four = grid(&pane(&entries, &display), 96, 4);
+        assert!(four[0].contains("Codex · main"), "{:?}", four);
+        assert!(four[1].contains("5-hour"), "{:?}", four);
+        assert!(four[3].contains("r refresh"), "{:?}", four);
         assert!(
-            text.lines().next().unwrap().contains("Codex · main"),
-            "{text}"
+            !four.join("\n").contains('|'),
+            "a half-drawn border is not a summary: {:?}",
+            four
         );
+    }
+
+    #[test]
+    fn a_card_taller_than_the_frame_closes_with_a_count_of_hidden_rows() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.windows.push(window("monthly", 51.0));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 96, 6);
+
+        // Nine rows of card, five of them available: four kept, five counted.
+        assert!(rows[4].starts_with("+... "), "{}", rows[4]);
+        assert!(rows[4].contains("5 rows hidden"), "{}", rows[4]);
+        assert_eq!(
+            width_of(rows[4].trim_end()),
+            47,
+            "the cap closes the card: {}",
+            rows[4]
+        );
+        assert!(rows[5].contains("r refresh"), "{}", rows[5]);
+    }
+
+    #[test]
+    fn accounts_that_do_not_fit_are_counted_in_one_line() {
+        let one = snapshot("one", "codex", Status::Ok);
+        let two = snapshot("two", "zai", Status::Ok);
+        let three = snapshot("three", "opencode-go", Status::Ok);
+        let four = snapshot("four", "minimax", Status::Ok);
+        let five = snapshot("five", "newapi", Status::Ok);
+
+        let entries = [
+            entry("one", "codex", &one),
+            entry("two", "zai", &two),
+            entry("three", "opencode-go", &three),
+            entry("four", "minimax", &four),
+            entry("five", "newapi", &five),
+        ];
+        let display = DisplayConfig::default();
+
+        let text = text(&pane(&entries, &display), 96, 12);
+
+        assert!(text.contains("… 3 accounts hidden"), "{text}");
+    }
+
+    #[test]
+    fn every_frame_fits_its_box_at_the_breakpoints() {
+        let codex = snapshot("codex-main", "codex", Status::Ok);
+        let zai = snapshot("glm-work", "zai", Status::Ok);
+        let entries = [entry("main", "codex", &codex), entry("work", "zai", &zai)];
+        let display = DisplayConfig::default();
+        let view = pane(&entries, &display);
+
+        let cases = [
+            (64u16, 22u16),
+            (64, 4),
+            (64, 2),
+            (96, 24),
+            (96, 4),
+            (96, 1),
+            (28, 7),
+            (60, 10),
+            (120, 23),
+        ];
+
+        for (width, height) in cases {
+            let rows = grid(&view, width, height);
+            assert_eq!(rows.len(), height as usize, "{width}x{height}");
+            for row in &rows {
+                assert_eq!(
+                    width_of(row),
+                    width as usize,
+                    "{width}x{height} drew a row outside its box: {row:?}"
+                );
+            }
+            assert!(
+                rows[height as usize - 1].contains("r refresh   q close"),
+                "{width}x{height} lost its footer: {:?}",
+                rows
+            );
+        }
+
+        let wide = grid(&view, 96, 24);
+        assert_eq!(at(&wide[0], 46), '+', "two columns at 96");
+        assert_eq!(at(&wide[0], 49), '+');
+
+        let single = grid(&view, 64, 22);
+        assert!(single[0].starts_with("+- "), "{}", single[0]);
+
+        let narrow = grid(&view, 28, 7).join("\n");
+        assert!(narrow.contains("43%"), "{narrow}");
         assert!(
-            text.lines().next_back().unwrap().contains("r refresh"),
-            "{text}"
+            !narrow.contains('█') && !narrow.contains('░'),
+            "no bar at 28 columns: {narrow}"
         );
+        assert!(!narrow.contains("resets in"), "{narrow}");
     }
 }
