@@ -856,6 +856,8 @@ mod tests {
             display,
             now: now(),
             refreshing: false,
+            refresh_ready: true,
+            spinner_frame: 0,
             notice: None,
         }
     }

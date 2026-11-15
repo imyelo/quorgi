@@ -17,7 +17,9 @@
 //! The first frame comes from the cache on purpose — opening the pane is not a reason
 //! to wait for a socket. The refresh it then asks for is explicit, because a person
 //! opened the pane: it may run inside the TTL, but it still takes the account lock and
-//! still respects the coordinator's gates.
+//! still respects the coordinator's gates. One of those gates is the minimum interval,
+//! so `r` says which of its three states it is in — ready, blocked by the interval, or
+//! running — instead of accepting a press it would silently drop.
 //!
 //! When stdout is not a terminal there is nothing to draw on, so the command degrades
 //! to the same text `get` prints and exits 0: a pipe gets bytes, not escape codes.
@@ -43,12 +45,12 @@ use ratatui::backend::TestBackend;
 
 use quorgi_core::clock::SystemClock;
 use quorgi_core::config::{Config, DisplayConfig};
-use quorgi_core::coordinator::{Coordinator, Trigger};
+use quorgi_core::coordinator::{Coordinator, Trigger, explicit_allowed};
 use quorgi_core::domain::{Account, Balance, Snapshot, Status, Unit, Window, WindowKind};
 use quorgi_core::freshness::Freshness;
 use quorgi_core::normalise::{self, format_age, format_countdown, format_percent, status_marker};
 use quorgi_core::redact::redact;
-use quorgi_core::state::StateStore;
+use quorgi_core::state::{CoordinationState, StateStore};
 use quorgi_core::store::SnapshotStore;
 use quorgi_providers::http::ReqwestClient;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -81,8 +83,15 @@ const TWO_COLUMN_MIN_WIDTH: usize = 94;
 const CARD_BORDER_CELLS: usize = 4;
 /// Narrower than this and there is no card left to draw.
 const CARD_MIN_WIDTH: usize = 8;
-/// How often the loop wakes up with no input, to move countdowns along.
+/// How often the loop wakes up with no input, to move countdowns along and to turn
+/// the spinner. The spinner follows this clock and not the keypresses, so a held key
+/// cannot spin it faster than a person can read.
 const TICK: Duration = Duration::from_millis(250);
+/// The frames of the running spinner, in order.
+///
+/// Every glyph is one cell wide, so the key group cannot shift the rest of the footer
+/// as it turns; [`next_frame`] relies on the length, not on the glyphs.
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// One account as the renderer sees it: the caller has already chosen the accounts
 /// and their order, and read their snapshots.
@@ -107,6 +116,12 @@ pub struct View<'a> {
     pub now: Timestamp,
     /// True while a refresh is running; the footer says so and the pane keeps drawing.
     pub refreshing: bool,
+    /// Whether `r` would reach a provider now — the coordinator's own explicit rule,
+    /// asked before the key is offered. False only when no enabled account can be
+    /// reached; one blocked account must not disable a key that refreshes all of them.
+    pub refresh_ready: bool,
+    /// Which spinner glyph the running state draws.
+    pub spinner_frame: u8,
     /// What the last refresh said when it could not finish, if anything.
     pub notice: Option<&'a str>,
 }
@@ -1019,12 +1034,19 @@ fn cap(width: usize, hidden: usize) -> Line<'static> {
     Line::from(Span::styled(format!("{head}{}+", ".".repeat(dots)), dim()))
 }
 
-/// `r refresh   q close` on the left, when the data was read on the right.
+/// The keys on the left, the age of the data on the right.
+///
+/// The keys carry three states, and a pressed key that does nothing is the worst of
+/// them: `r refresh` says the request will happen, `r too soon` says the coordinator's
+/// interval has not elapsed, and `⠋ refreshing` says one is in flight. All three live
+/// in the left group so a narrow terminal drops the age rather than the state.
 fn footer(view: &View<'_>, width: u16) -> Line<'static> {
-    let left = "r refresh   q close";
-    let right = if view.refreshing {
-        "refreshing…".to_string()
-    } else if let Some(notice) = view.notice {
+    let left = keys(view);
+    let left_cells: usize = left
+        .iter()
+        .map(|span| width_of(span.content.as_ref()))
+        .sum();
+    let right = if let Some(notice) = view.notice {
         notice.to_string()
     } else {
         match newest(view.entries) {
@@ -1036,22 +1058,59 @@ fn footer(view: &View<'_>, width: u16) -> Line<'static> {
         }
     };
 
-    let room = (width as usize).saturating_sub(width_of(left));
+    let room = (width as usize).saturating_sub(left_cells);
     let right = if room >= width_of(&right) + 2 {
         right
     } else {
         String::new()
     };
 
-    let mut spans = vec![Span::styled(left, dim())];
+    let mut spans = left;
     if !right.is_empty() {
         spans.push(Span::raw(" ".repeat(
-            (width as usize).saturating_sub(width_of(left) + width_of(&right)),
+            (width as usize).saturating_sub(left_cells + width_of(&right)),
         )));
         spans.push(Span::styled(right, dim()));
     }
 
     Line::from(spans)
+}
+
+/// The key group in its three states.
+///
+/// The state word is the only text in the footer that is not dim, so a terminal
+/// without colour still reads the difference: a dim word is a key that acts, a plain
+/// one is why it will not. Running wins over unavailable — while a refresh is in
+/// flight, that is the state worth knowing.
+fn keys(view: &View<'_>) -> Vec<Span<'static>> {
+    let mut spans = if view.refreshing {
+        vec![
+            Span::styled(spin(view.spinner_frame), Style::default()),
+            Span::styled(" refreshing", Style::default()),
+        ]
+    } else if view.refresh_ready {
+        vec![Span::styled("r refresh", dim())]
+    } else {
+        vec![
+            Span::styled("r ", dim()),
+            Span::styled("too soon", Style::default()),
+        ]
+    };
+
+    // `q` is never gated, so it stays dim in every state.
+    spans.push(Span::raw("   "));
+    spans.push(Span::styled("q close", dim()));
+    spans
+}
+
+/// The spinner glyph for one frame; a large frame wraps rather than panics.
+fn spin(frame: u8) -> &'static str {
+    SPINNER[usize::from(frame) % SPINNER.len()]
+}
+
+/// The frame after `frame`. Ten glyphs, so the loop comes back to the first.
+fn next_frame(frame: u8) -> u8 {
+    ((usize::from(frame) + 1) % SPINNER.len()) as u8
 }
 
 fn newest(entries: &[Entry<'_>]) -> Option<Timestamp> {
@@ -1188,6 +1247,27 @@ fn degraded(environment: &Environment) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Whether pressing `r` would reach a provider now.
+///
+/// The rule itself is [`explicit_allowed`] — the same predicate the coordinator's
+/// explicit gate calls — so the label cannot promise a request the gate would refuse.
+/// The key is global: one account inside its interval must not disable a press that
+/// would refresh the others, so any reachable account makes it live.
+///
+/// An account without a policy is skipped, exactly as the worker skips it: nothing
+/// would be requested for it, so it cannot make the key honest.
+fn refresh_ready(
+    state: &CoordinationState,
+    accounts: &[Account],
+    config: &Config,
+    now: Timestamp,
+) -> bool {
+    accounts.iter().any(|account| {
+        crate::policy(config, account)
+            .is_some_and(|policy| explicit_allowed(state, account, policy, now))
+    })
+}
+
 /// The interactive half: cache first, one refresh behind it, then keep drawing.
 fn interactive(environment: &Environment) -> io::Result<()> {
     let accounts: Vec<Account> = environment
@@ -1202,11 +1282,13 @@ fn interactive(environment: &Environment) -> io::Result<()> {
     let worker = Worker::new(environment, accounts.clone());
 
     let mut refreshing = false;
+    let mut spinner_frame = 0u8;
     let mut opened = false;
     let mut notice: Option<String> = None;
     let mut screen = Screen::start()?;
 
     loop {
+        let now = Timestamp::now();
         let snapshots: Vec<Option<Snapshot>> = accounts
             .iter()
             .map(|account| environment.store.load(&account.id))
@@ -1226,8 +1308,15 @@ fn interactive(environment: &Environment) -> io::Result<()> {
         let view = View {
             entries: &entries,
             display: &environment.config.display,
-            now: Timestamp::now(),
+            now,
             refreshing,
+            refresh_ready: refresh_ready(
+                &environment.state.load(),
+                &accounts,
+                &environment.config,
+                now,
+            ),
+            spinner_frame,
             notice: notice.as_deref(),
         };
 
@@ -1258,16 +1347,32 @@ fn interactive(environment: &Environment) -> io::Result<()> {
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     // A second `r` while one refresh is running would only queue a
                     // duplicate; the lock would serialise it, but nothing would change.
-                    KeyCode::Char('r') if !refreshing => {
+                    // A press the interval blocks is a disabled key: it does nothing at
+                    // all. The gate is asked here rather than taken from the frame,
+                    // because the last worker's bookkeeping may have landed after that
+                    // frame was drawn.
+                    KeyCode::Char('r')
+                        if !refreshing
+                            && refresh_ready(
+                                &environment.state.load(),
+                                &accounts,
+                                &environment.config,
+                                Timestamp::now(),
+                            ) =>
+                    {
                         notice = None;
                         refreshing = true;
                         worker.start(sender.clone());
                     }
                     _ => {}
                 },
-                // A resize and a tick are both "draw again": the loop already does.
+                // A resize is a "draw again" the loop already does; a tick has no
+                // input and only the spinner moves. Neither is a keypress, so a held
+                // key cannot spin the glyph faster than the clock does.
                 _ => {}
             }
+        } else {
+            spinner_frame = next_frame(spinner_frame);
         }
     }
 
@@ -1438,12 +1543,25 @@ mod tests {
         }
     }
 
+    /// A parsed config, so each account carries the interval its provider declares
+    /// instead of a number invented here.
+    fn config_with(text: &str) -> Config {
+        quorgi_core::config::parse(
+            text,
+            std::path::Path::new("config.toml"),
+            quorgi_providers::PROVIDER_IDS,
+        )
+        .expect("the test config parses")
+    }
+
     fn pane<'a>(entries: &'a [Entry<'a>], display: &'a DisplayConfig) -> View<'a> {
         View {
             entries,
             display,
             now: now(),
             refreshing: false,
+            refresh_ready: true,
+            spinner_frame: 0,
             notice: None,
         }
     }
@@ -2243,8 +2361,155 @@ mod tests {
         let text = text(&view, 96, 8);
 
         assert!(text.contains("5-hour") && text.contains("43%"), "{text}");
-        assert!(text.contains("refreshing…"), "{text}");
-        assert!(!text.contains("updated"), "{text}");
+        assert!(text.contains("⠋ refreshing   q close"), "{text}");
+        assert!(
+            text.contains("updated 0s ago"),
+            "the age stays while the refresh runs: {text}"
+        );
+        assert!(!text.contains("refreshing…"), "{text}");
+    }
+
+    #[test]
+    fn a_key_that_the_interval_blocks_says_too_soon_instead_of_doing_nothing() {
+        let snapshot = snapshot("codex-main", "codex", Status::Ok);
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let ready = grid(&pane(&entries, &display), 96, 8);
+        assert!(ready[7].contains("r refresh   q close"), "{}", ready[7]);
+
+        let mut blocked = pane(&entries, &display);
+        blocked.refresh_ready = false;
+        let rows = grid(&blocked, 96, 8);
+        assert!(rows[7].contains("r too soon   q close"), "{}", rows[7]);
+        assert!(
+            rows[7].contains("updated 0s ago"),
+            "the blocked word must not push the age out: {}",
+            rows[7]
+        );
+    }
+
+    #[test]
+    fn a_running_refresh_outranks_the_blocked_word() {
+        let snapshot = snapshot("codex-main", "codex", Status::Ok);
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+        let mut view = pane(&entries, &display);
+        view.refresh_ready = false;
+        view.refreshing = true;
+
+        let rows = grid(&view, 96, 8);
+
+        assert!(rows[7].contains("⠋ refreshing   q close"), "{}", rows[7]);
+        assert!(!rows[7].contains("too soon"), "{}", rows[7]);
+        assert!(
+            !rows[7].contains("r refresh"),
+            "no key while one is already running: {}",
+            rows[7]
+        );
+    }
+
+    #[test]
+    fn the_spinner_glyph_follows_the_frame_and_every_glyph_is_one_cell() {
+        let snapshot = snapshot("codex-main", "codex", Status::Ok);
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+        let mut view = pane(&entries, &display);
+        view.refreshing = true;
+
+        let mut widths = Vec::new();
+        for frame in 0..SPINNER.len() as u8 {
+            view.spinner_frame = frame;
+            let row = grid(&view, 96, 8).remove(7);
+            let glyph = SPINNER[usize::from(frame)];
+
+            assert!(
+                row.contains(&format!("{glyph} refreshing   q close")),
+                "{row}"
+            );
+            // The group's own width, not the padded row: this is what could push the
+            // age out of a narrow terminal as the glyph changes.
+            widths.push(
+                keys(&view)
+                    .iter()
+                    .map(|span| width_of(span.content.as_ref()))
+                    .sum::<usize>(),
+            );
+        }
+
+        assert!(
+            widths.windows(2).all(|pair| pair[0] == pair[1]),
+            "the footer must not wobble as the spinner turns: {widths:?}"
+        );
+        for glyph in SPINNER {
+            assert_eq!(width_of(glyph), 1, "{glyph:?} is not one cell wide");
+        }
+    }
+
+    #[test]
+    fn the_spinner_wraps_after_ten_ticks() {
+        let mut frame = 0u8;
+        let mut seen = Vec::new();
+        for _ in 0..SPINNER.len() {
+            seen.push(spin(frame));
+            frame = next_frame(frame);
+        }
+
+        assert_eq!(seen, SPINNER, "one tick, one glyph, in order");
+        assert_eq!(frame, 0, "ten ticks come back to the first glyph");
+        assert_eq!(
+            spin(10),
+            SPINNER[0],
+            "a frame past the end wraps when drawn"
+        );
+    }
+
+    #[test]
+    fn the_key_is_blocked_only_while_no_account_is_reachable() {
+        let config = config_with(
+            "[[accounts]]\nid = \"codex-one\"\nprovider = \"codex\"\n\n\
+             [[accounts]]\nid = \"codex-two\"\nprovider = \"codex\"\n",
+        );
+        let accounts = &config.accounts;
+        let inside = now() - jiff::SignedDuration::from_secs(59);
+        let past = now() - jiff::SignedDuration::from_secs(60);
+
+        // Both attempted a minute-inclusive interval ago, one of them short of it.
+        let mut state = CoordinationState::default();
+        state.entry(&accounts[0].id).record_success(past);
+        state.entry(&accounts[1].id).record_success(inside);
+        assert!(
+            refresh_ready(&state, accounts, &config, now()),
+            "one reachable account is enough for a key that refreshes all of them"
+        );
+
+        let mut state = CoordinationState::default();
+        state.entry(&accounts[0].id).record_success(inside);
+        state.entry(&accounts[1].id).record_success(inside);
+        assert!(
+            !refresh_ready(&state, accounts, &config, now()),
+            "every account inside its interval means the request would be refused"
+        );
+    }
+
+    #[test]
+    fn a_failed_attempt_or_a_missing_record_leaves_the_key_ready() {
+        let config = config_with("[[accounts]]\nid = \"codex-one\"\nprovider = \"codex\"\n");
+        let accounts = &config.accounts;
+
+        assert!(
+            refresh_ready(&CoordinationState::default(), accounts, &config, now()),
+            "nothing was ever attempted, so nothing is holding the key"
+        );
+
+        let mut state = CoordinationState::default();
+        state
+            .entry(&accounts[0].id)
+            .record_failure(now() - jiff::SignedDuration::from_secs(1));
+        assert!(
+            refresh_ready(&state, accounts, &config, now()),
+            "a person retrying after a failure is asking whether the fix worked"
+        );
     }
 
     #[test]

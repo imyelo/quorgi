@@ -1312,6 +1312,8 @@ fn ledger_for_terminal(
         display,
         now,
         refreshing: false,
+        refresh_ready: true,
+        spinner_frame: 0,
         notice: None,
     };
 
@@ -1504,6 +1506,8 @@ fn draw_streamed(
         display: &environment.config.display,
         now: Timestamp::now(),
         refreshing: false,
+        refresh_ready: true,
+        spinner_frame: 0,
         notice: None,
     };
     redraw.draw(&ledger::lines(&view, redraw.width));

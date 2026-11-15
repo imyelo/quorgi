@@ -200,6 +200,33 @@ impl<'a> Coordinator<'a> {
     }
 }
 
+/// Whether an explicit refresh for this account would reach the provider now.
+///
+/// The same rule [`Coordinator::run`] applies to a [`Trigger::Explicit`], in one
+/// place: a failed last attempt lets the person retry at once, a successful one holds
+/// the minimum interval. The pane asks this before it offers the key, so a label that
+/// says "refresh" cannot promise a request the gate would refuse.
+///
+/// After a failure, a person asking again is asking "did my fix work": waiting out the
+/// interval (ten minutes for NewAPI) to find out is the wrong trade, so a failed last
+/// attempt lets an explicit refresh through. After a success the interval still holds,
+/// which is what keeps two people refreshing from doubling the load. The lock still
+/// serialises both cases.
+pub fn explicit_allowed(
+    state: &CoordinationState,
+    account: &Account,
+    policy: RefreshPolicy,
+    now: Timestamp,
+) -> bool {
+    match state.get(&account.id) {
+        Some(recorded) => {
+            recorded.last_failure_at.is_some()
+                || recorded.interval_elapsed(now, policy.min_interval_secs)
+        }
+        None => true,
+    }
+}
+
 /// Whether both the interval and (for implicit refreshes) the backoff allow a request.
 fn gates_open(
     state: &CoordinationState,
@@ -208,19 +235,13 @@ fn gates_open(
     policy: RefreshPolicy,
     now: Timestamp,
 ) -> bool {
+    if trigger == Trigger::Explicit {
+        return explicit_allowed(state, account, policy, now);
+    }
+
     let Some(recorded) = state.get(&account.id) else {
         return true;
     };
-
-    // After a failure, a person asking again is asking "did my fix work": waiting out the
-    // interval (ten minutes for NewAPI) to find out is the wrong trade, so a failed last
-    // attempt lets an explicit refresh through. After a success the interval still holds,
-    // which is what keeps two people refreshing from doubling the load. The lock still
-    // serialises both cases.
-    if trigger == Trigger::Explicit {
-        return recorded.last_failure_at.is_some()
-            || recorded.interval_elapsed(now, policy.min_interval_secs);
-    }
 
     if !recorded.interval_elapsed(now, policy.min_interval_secs) {
         return false;
@@ -235,10 +256,67 @@ fn gates_open(
 #[cfg(test)]
 mod tests {
     use super::RefreshPolicy;
+    use super::explicit_allowed;
+    use crate::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
+    use crate::state::CoordinationState;
     use jiff::Timestamp;
+    use toml_edit::Table;
 
     fn at(seconds: i64) -> Timestamp {
         Timestamp::from_second(1_794_528_000 + seconds).expect("timestamp")
+    }
+
+    fn account() -> Account {
+        Account {
+            id: AccountId::new("work"),
+            provider: ProviderId::new("codex"),
+            label: "work".to_string(),
+            credential: CredentialRef {
+                kind: CredentialKind::None,
+                name: None,
+            },
+            options: Table::new(),
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn an_explicit_refresh_after_a_success_waits_for_the_interval() {
+        let account = account();
+        let policy = RefreshPolicy::new(60, 300);
+        let mut state = CoordinationState::default();
+        state.entry(&account.id).record_success(at(0));
+
+        assert!(
+            !explicit_allowed(&state, &account, policy, at(59)),
+            "the pane must not offer a key the gate would refuse"
+        );
+        assert!(explicit_allowed(&state, &account, policy, at(60)));
+    }
+
+    #[test]
+    fn an_explicit_refresh_after_a_failure_does_not_wait() {
+        let account = account();
+        let policy = RefreshPolicy::new(600, 300);
+        let mut state = CoordinationState::default();
+        state.entry(&account.id).record_failure(at(0));
+
+        assert!(
+            explicit_allowed(&state, &account, policy, at(1)),
+            "a person asking again is asking whether the fix worked"
+        );
+    }
+
+    #[test]
+    fn an_account_that_was_never_attempted_is_allowed() {
+        let policy = RefreshPolicy::new(600, 300);
+
+        assert!(explicit_allowed(
+            &CoordinationState::default(),
+            &account(),
+            policy,
+            at(0)
+        ));
     }
 
     #[test]
