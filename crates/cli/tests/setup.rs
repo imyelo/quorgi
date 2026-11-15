@@ -738,19 +738,15 @@ fn the_dry_run_prints_the_manifest_the_binding_the_link_and_the_open_hint() {
         "{}",
         output.stdout
     );
-    assert!(
-        output.stdout.contains("pane: 80% x 70%"),
-        "{}",
-        output.stdout
-    );
+    assert!(output.stdout.contains("pane: 84 x 28"), "{}", output.stdout);
     for line in [
         "id = \"quorgi\"",
         "name = \"quorgi\"",
         &format!("version = \"{}\"", plugin::VERSION),
         "min_herdr_version = \"0.9.5\"",
         "placement = \"popup\"",
-        "width = \"80%\"",
-        "height = \"70%\"",
+        "width = 84",
+        "height = 28",
         &format!("command = [\"{binary}\", \"pane\"]"),
         "contexts = [\"global\"]",
         "command = [\"herdr\", \"plugin\", \"pane\", \"open\", \"--plugin\", \"quorgi\", \"--entrypoint\", \"pane\", \"--placement\", \"popup\"]",
@@ -887,7 +883,7 @@ fn a_pane_section_overrides_the_popup_size() {
     let manifest = fs::read_to_string(manifest_path(home.path())).expect("manifest");
     assert!(manifest.contains("width = 100\n"), "{manifest}");
     assert!(manifest.contains("height = \"50%\"\n"), "{manifest}");
-    assert!(!manifest.contains("width = \"80%\""), "{manifest}");
+    assert!(!manifest.contains("width = 84"), "{manifest}");
 }
 
 #[test]

@@ -116,11 +116,21 @@ pub fn is_builtin_key(key: &str) -> bool {
 /// What the keybinding list shows next to the key.
 pub const KEY_DESCRIPTION: &str = "Open quorgi usage";
 
-/// The popup width when `[pane] width` is not written.
-pub const DEFAULT_WIDTH: &str = "80%";
+/// The popup width when `[pane] width` is not written, in terminal cells.
+///
+/// Cells, not a percentage: the ledger is a fixed 80-cell table, so a share of a wide
+/// terminal would spend most of the popup on blank margins. 84 is those 80 cells plus
+/// two blank cells on each side of the frame. Herdr clamps the value to the terminal,
+/// so a narrow window still gets a smaller popup — and then the card fallback.
+pub const DEFAULT_WIDTH: &str = "84";
 
-/// The popup height when `[pane] height` is not written.
-pub const DEFAULT_HEIGHT: &str = "70%";
+/// The popup height when `[pane] height` is not written, in terminal cells.
+///
+/// Cells for the same reason as [`DEFAULT_WIDTH`]: the number of rows the ledger
+/// needs does not grow with the terminal. 28 rows cover the five accounts as they
+/// read today — the tallest state, a stale account adding a `state ~NNm` gutter row,
+/// is 25 content rows — plus the footer, and Herdr clamps it as it does the width.
+pub const DEFAULT_HEIGHT: &str = "28";
 
 /// The complete `herdr-plugin.toml` body.
 ///
@@ -190,7 +200,9 @@ fn size(size: Option<&PaneSize>, default: &str) -> String {
     match size {
         Some(PaneSize::Cells(cells)) => cells.to_string(),
         Some(PaneSize::Percent(text)) => format!("\"{text}\""),
-        None => format!("\"{default}\""),
+        // A default is always cells, so it is written bare: quoting it would ask
+        // Herdr for a percentage of the terminal.
+        None => default.to_string(),
     }
 }
 
@@ -247,8 +259,8 @@ mod tests {
             "id = \"pane\"",
             "title = \"quorgi\"",
             "placement = \"popup\"",
-            "width = \"80%\"",
-            "height = \"70%\"",
+            "width = 84",
+            "height = 28",
             "[[actions]]",
             "id = \"open\"",
             "title = \"Open quorgi\"",
@@ -299,6 +311,17 @@ mod tests {
     }
 
     #[test]
+    fn a_default_popup_size_is_written_as_cells_not_as_a_share() {
+        let text = generated(&PaneConfig::default());
+
+        // Bare numbers: a quoted `"84"` would ask Herdr for a percentage instead.
+        assert!(text.contains("\nwidth = 84\n"), "{text}");
+        assert!(text.contains("\nheight = 28\n"), "{text}");
+        assert!(!text.contains("\"84\""), "{text}");
+        assert!(!text.contains("\"28\""), "{text}");
+    }
+
+    #[test]
     fn configured_sizes_replace_the_defaults() {
         let pane = PaneConfig {
             width: Some(PaneSize::Cells(110)),
@@ -310,7 +333,7 @@ mod tests {
 
         assert!(text.contains("width = 110\n"), "{text}");
         assert!(text.contains("height = \"55%\"\n"), "{text}");
-        assert!(!text.contains("80%"), "{text}");
+        assert!(!text.contains("width = 84"), "{text}");
         assert!(toml_edit::Document::parse(text).is_ok());
     }
 

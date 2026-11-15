@@ -84,8 +84,9 @@ const LEDGER_INSET: usize = 2;
 /// compared down a column, and a longer bar would not add an answer.
 const LEDGER_CELLS: usize = 80;
 /// The account gutter: the title, and under it the plan and the state. Twenty-one
-/// cells hold `magpie · magpie / zai`, the longest title the providers produce, with
-/// nothing to spare.
+/// cells hold `magpie / zai · magpie`, the longest title the providers produce, with
+/// nothing to spare — the label keeps its text and the provider is the part that is
+/// cut when the two do not fit.
 const LEDGER_ACCOUNT_CELLS: usize = 21;
 /// The countdown column, right aligned under the header's `resets in`. Thirteen
 /// cells: `18h59m` and `6d23h` are the longest a countdown prints.
@@ -482,7 +483,7 @@ fn card_lines(
     style: &CardStyle,
     display: &DisplayConfig,
 ) -> Vec<Line<'static>> {
-    let title = title_of(item.entry);
+    let title = Title::of(item.entry).text();
     let plan = plan_of(item.entry);
     let mut lines: Vec<Line<'static>> = Vec::new();
 
@@ -527,13 +528,76 @@ fn card_lines(
     lines
 }
 
-/// `Codex · main`: the provider a person configured, and the label they gave it.
-fn title_of(entry: &Entry<'_>) -> String {
-    format!(
-        "{} · {}",
-        provider_name(entry.provider),
-        redact(entry.label).trim()
-    )
+/// One account's title, `label · provider`: the label a person gave it first, then
+/// the provider it belongs to.
+///
+/// Both renderers build the title here — the ledger gutter draws the parts at two
+/// weights, the narrow card fits the whole string into its top border — so the order
+/// and the "print it once" rule cannot drift apart.
+struct Title {
+    label: String,
+    provider: String,
+}
+
+impl Title {
+    fn of(entry: &Entry<'_>) -> Self {
+        Self {
+            label: redact(entry.label).trim().to_string(),
+            provider: provider_name(entry.provider).to_string(),
+        }
+    }
+
+    /// Whether the provider's display name already says the label. Compared whole and
+    /// before either is cut: `magpie` and `magpie / zai` are two different titles even
+    /// though one starts with the other.
+    fn merged(&self) -> bool {
+        self.provider == self.label
+    }
+
+    /// The title as one string in reading order, for a renderer that fits it whole.
+    fn text(&self) -> String {
+        if self.merged() {
+            self.label.clone()
+        } else {
+            format!("{} · {}", self.label, self.provider)
+        }
+    }
+
+    /// The title filling exactly `cells` cells of the ledger gutter: the label bold,
+    /// then a secondary ` · ` and the secondary provider.
+    ///
+    /// The label is the word a person looks for, so it keeps its text; the provider
+    /// takes what is left — `cells` minus the label minus the three cells of ` · ` —
+    /// and is cut with an ellipsis when it is longer. With not one cell left for it,
+    /// the separator goes too and the label alone is cut to the cell. Padding is
+    /// unstyled, so a bold title does not smear into the blanks after it.
+    fn gutter(&self, cells: usize) -> Vec<Span<'static>> {
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+
+        if self.merged() {
+            return filled(
+                vec![Span::styled(fit_cells(&self.label, cells), bold)],
+                cells,
+            );
+        }
+
+        let room = cells.saturating_sub(width_of(&self.label) + 3);
+        if room >= 1 {
+            return filled(
+                vec![
+                    Span::styled(self.label.clone(), bold),
+                    Span::styled(" · ", dim()),
+                    Span::styled(fit_cells(&self.provider, room), dim()),
+                ],
+                cells,
+            );
+        }
+
+        filled(
+            vec![Span::styled(fit_cells(&self.label, cells), bold)],
+            cells,
+        )
+    }
 }
 
 fn plan_of(entry: &Entry<'_>) -> String {
@@ -1186,38 +1250,10 @@ fn ledger_gutter(item: &Prepared<'_>) -> Vec<Vec<Span<'static>>> {
     rows
 }
 
-/// The account cell: a dim provider and a dim ` · `, then the label bold.
-///
-/// The label is measured first, because it is the word a person looks for; the
-/// provider takes what is left and is cut with an ellipsis when it is longer. When
-/// the provider's display name already says the label, the prefix would only repeat
-/// it, so the label stands alone. Padding is unstyled, so a bold title does not smear
-/// into the blanks after it.
+/// The account cell: [`Title::gutter`] in the gutter's own width, so the label leads,
+/// bold, and the provider follows it dim — or stands alone when the two are the same.
 fn ledger_title(entry: &Entry<'_>) -> Vec<Span<'static>> {
-    let provider = provider_name(entry.provider);
-    let label = redact(entry.label).trim().to_string();
-    let bold = Style::default().add_modifier(Modifier::BOLD);
-
-    // Compared before either is cut: `magpie` and `magpie / zai` are two different
-    // titles even though one starts with the other.
-    if provider != label.as_str() {
-        let room = LEDGER_ACCOUNT_CELLS.saturating_sub(width_of(&label) + 3);
-        if room >= 1 {
-            return filled(
-                vec![
-                    Span::styled(fit_cells(provider, room), dim()),
-                    Span::styled(" · ", dim()),
-                    Span::styled(label, bold),
-                ],
-                LEDGER_ACCOUNT_CELLS,
-            );
-        }
-    }
-
-    filled(
-        vec![Span::styled(fit_cells(&label, LEDGER_ACCOUNT_CELLS), bold)],
-        LEDGER_ACCOUNT_CELLS,
-    )
+    Title::of(entry).gutter(LEDGER_ACCOUNT_CELLS)
 }
 
 /// `state auth! ~12m` in the gutter: the label secondary, the marker at normal weight,
@@ -2065,16 +2101,16 @@ mod tests {
         "                 |                       | weekly       █████░░░░░    50% left        7h25m |",
         "                 |                       | monthly      █████░░░░░    48% left       18h59m |",
         "                 +-----------------------+--------------------------------------------------+",
-        "                 | Z.ai · GLM            | 5h           ██████░░░░    63% left         2h3m |",
+        "                 | GLM · Z.ai            | 5h           ██████░░░░    63% left         2h3m |",
         "                 | lite                  | 7d           ██████░░░░    55% left        2d19h |",
         "                 +-----------------------+--------------------------------------------------+",
         "                 | MiniMax               | general · 5h ████░░░░░░    42% left        4h25m |",
         "                 |                       | general · 7d █████████░    94% left        6d23h |",
         "                 +-----------------------+--------------------------------------------------+",
-        "                 | NewAPI · RelaySample  | balance      $64.99                              |",
+        "                 | RelaySample · NewAPI  | balance      $64.99                              |",
         "                 |                       | no windows reported                              |",
         "                 +-----------------------+--------------------------------------------------+",
-        "                 | magpie · magpie / zai | 5 hours      ██████░░░░    63% left         2h3m |",
+        "                 | magpie / zai · magpie | 5 hours      ██████░░░░    63% left         2h3m |",
         "                 | lite                  | 7 days       ██████░░░░    55% left        2d19h |",
         "                 +-----------------------+--------------------------------------------------+",
         "",
@@ -2109,16 +2145,16 @@ mod tests {
         "  |                       | weekly       █████░░░░░    50% left        7h25m |",
         "  |                       | monthly      █████░░░░░    48% left       18h59m |",
         "  +-----------------------+--------------------------------------------------+",
-        "  | Z.ai · GLM            | 5h           ██████░░░░    63% left         2h3m |",
+        "  | GLM · Z.ai            | 5h           ██████░░░░    63% left         2h3m |",
         "  | lite                  | 7d           ██████░░░░    55% left        2d19h |",
         "  +-----------------------+--------------------------------------------------+",
         "  | MiniMax               | general · 5h ████░░░░░░    42% left        4h25m |",
         "  |                       | general · 7d █████████░    94% left        6d23h |",
         "  +-----------------------+--------------------------------------------------+",
-        "  | NewAPI · RelaySample  | balance      $64.99                              |",
+        "  | RelaySample · NewAPI  | balance      $64.99                              |",
         "  |                       | no windows reported                              |",
         "  +-----------------------+--------------------------------------------------+",
-        "  | magpie · magpie / zai | 5 hours      ██████░░░░    63% left         2h3m |",
+        "  | magpie / zai · magpie | 5 hours      ██████░░░░    63% left         2h3m |",
         "  | lite                  | 7 days       ██████░░░░    55% left        2d19h |",
         "  +-----------------------+--------------------------------------------------+",
         "",
@@ -2276,7 +2312,7 @@ mod tests {
         let rows = grid(&pane(&entries, &display), 52, 7);
         let border = format!("+{}+", "-".repeat(50));
 
-        assert!(rows[0].starts_with("+- Codex · main"), "{}", rows[0]);
+        assert!(rows[0].starts_with("+- main · Codex"), "{}", rows[0]);
         assert!(rows[0].ends_with("plus -+"), "{}", rows[0]);
         assert!(
             rows[1].contains("5-hour") && rows[1].contains("43% left"),
@@ -2320,7 +2356,7 @@ mod tests {
 
         let text = text(&pane(&entries, &display), 64, 16);
 
-        let positions: Vec<usize> = ["Codex · main", "Codex · old", "Z.ai · work"]
+        let positions: Vec<usize> = ["main · Codex", "old · Codex", "work · Z.ai"]
             .iter()
             .map(|title| {
                 text.find(title)
@@ -2335,7 +2371,7 @@ mod tests {
             positions[2] > positions[1],
             "Z.ai keeps the order its first account appeared in: {text}"
         );
-        assert_eq!(text.matches("Codex ·").count(), 2, "{text}");
+        assert_eq!(text.matches("· Codex").count(), 2, "{text}");
     }
 
     #[test]
@@ -2346,7 +2382,7 @@ mod tests {
 
         let rows = grid(&pane(&entries, &display), 64, 5);
 
-        assert!(rows[0].starts_with("+- Codex · main"), "{}", rows[0]);
+        assert!(rows[0].starts_with("+- main · Codex"), "{}", rows[0]);
         assert_eq!(width_of(rows[0].trim_end()), 64, "{}", rows[0]);
         assert_eq!(
             at(&rows[0], 60),
@@ -2367,10 +2403,10 @@ mod tests {
         let rows = grid(&view, 64, 5);
         let buffer = drawn(&view, 64, 5);
 
-        assert!(rows[0].starts_with("+- Codex · main"), "{}", rows[0]);
+        assert!(rows[0].starts_with("+- main · Codex"), "{}", rows[0]);
         assert!(rows[0].trim_end().ends_with("plus -+"), "{}", rows[0]);
         assert!(
-            modifier_at(&buffer, 0, cell_of(&rows[0], "Codex")).contains(Modifier::BOLD),
+            modifier_at(&buffer, 0, cell_of(&rows[0], "main")).contains(Modifier::BOLD),
             "the title is the card's own weight: {}",
             rows[0]
         );
@@ -2597,7 +2633,7 @@ mod tests {
 
         let text = text(&pane(&entries, &display), 60, 6);
 
-        assert!(text.contains("Codex · main"), "{text}");
+        assert!(text.contains("main · Codex"), "{text}");
         assert!(text.contains("not refreshed yet"), "{text}");
     }
 
@@ -3161,11 +3197,11 @@ mod tests {
         assert!(!one.contains("Codex"), "one line is the footer: {one}");
 
         let two = grid(&pane(&entries, &display), 64, 2);
-        assert!(two[0].contains("Codex · main"), "{:?}", two);
+        assert!(two[0].contains("main · Codex"), "{:?}", two);
         assert!(two[1].contains("r refresh"), "{:?}", two);
 
         let four = grid(&pane(&entries, &display), 64, 4);
-        assert!(four[0].contains("Codex · main"), "{:?}", four);
+        assert!(four[0].contains("main · Codex"), "{:?}", four);
         assert!(four[1].contains("5-hour"), "{:?}", four);
         assert!(four[3].contains("r refresh"), "{:?}", four);
         assert!(
@@ -3329,42 +3365,45 @@ mod tests {
                 rows[row]
             );
             assert!(
-                !rows[row].contains(&format!("{title} ·")),
-                "{title} needs no prefix: {}",
+                !rows[row].contains(&format!("· {title}")),
+                "{title} needs no provider after it: {}",
                 rows[row]
             );
         }
 
-        // Z.ai · GLM and NewAPI · RelaySample: a dim provider, then the bold label.
-        for (row, label) in [(7usize, "GLM"), (13, "RelaySample")] {
+        // GLM · Z.ai and RelaySample · NewAPI: the bold label, then the dim provider.
+        for (row, label, provider) in [(7usize, "GLM", "Z.ai"), (13, "RelaySample", "NewAPI")] {
+            assert_eq!(cell_of(&rows[row], label), 4, "{}", rows[row]);
             assert!(
-                modifier_at(&buffer, row as u16, 4).contains(Modifier::DIM),
-                "the provider reads as secondary text: {}",
+                modifier_at(&buffer, row as u16, 4).contains(Modifier::BOLD),
+                "the label leads at the account's own weight: {}",
                 rows[row]
             );
-            let label_at = cell_of(&rows[row], label);
+            let provider_at = cell_of(&rows[row], provider);
             assert!(
-                modifier_at(&buffer, row as u16, label_at).contains(Modifier::BOLD),
-                "the label is the account's own weight: {}",
+                modifier_at(&buffer, row as u16, provider_at).contains(Modifier::DIM),
+                "the provider trails as secondary text: {}",
                 rows[row]
             );
             assert!(
-                !modifier_at(&buffer, row as u16, 4).contains(Modifier::BOLD),
-                "the prefix does not inherit the label's weight: {}",
+                !modifier_at(&buffer, row as u16, 4).contains(Modifier::DIM),
+                "the label does not inherit the provider's weight: {}",
                 rows[row]
             );
         }
 
-        // magpie differs from magpie / zai, so the prefix stays.
-        assert!(
-            cell_of(&rows[16], "magpie / zai") > cell_of(&rows[16], "magpie ·"),
-            "the prefix names the provider: {}",
+        // magpie differs from magpie / zai, so the provider is kept after the separator.
+        assert_eq!(cell_of(&rows[16], "magpie / zai"), 4, "{}", rows[16]);
+        assert_eq!(
+            cell_of(&rows[16], "· magpie"),
+            17,
+            "the provider names the service: {}",
             rows[16]
         );
     }
 
     #[test]
-    fn a_label_with_no_room_for_a_provider_drops_the_prefix() {
+    fn a_label_with_no_room_for_a_provider_drops_the_provider() {
         let snapshot = snapshot("minimax-lens", "minimax", Status::Ok);
         let entries = [entry("a label of twenty-one", "minimax", &snapshot)];
         let display = DisplayConfig::default();
@@ -3372,7 +3411,7 @@ mod tests {
         let rows = grid(&view, 80, 9);
         let buffer = drawn(&view, 80, 9);
 
-        // Twenty-one cells of label leave nothing for `MiniMax · `.
+        // Twenty-one cells of label leave nothing for ` · MiniMax`.
         assert!(!rows[3].contains('·'), "{}", rows[3]);
         assert!(
             modifier_at(&buffer, 3, 4).contains(Modifier::BOLD),
@@ -3397,6 +3436,15 @@ mod tests {
             let rows = grid(&pane(&entries, &display), 80, 7);
 
             assert_divider(&rows[3], 0);
+            let cell: usize = ledger_title(&entries[0])
+                .iter()
+                .map(|span| width_of(&span.content))
+                .sum();
+            assert_eq!(
+                cell, LEDGER_ACCOUNT_CELLS,
+                "{label} fills the gutter and not one cell more: {}",
+                rows[3]
+            );
             assert_eq!(
                 cell_of(&rows[3], "43%") + width_of("43%"),
                 58,
@@ -3405,7 +3453,7 @@ mod tests {
             );
         }
 
-        // A provider longer than its budget is cut with an ellipsis, before the label.
+        // A provider longer than its budget is cut with an ellipsis, after the label.
         let entries = [entry("main", "some-very-long-provider", &snapshot)];
         let display = DisplayConfig::default();
         let rows = grid(&pane(&entries, &display), 80, 7);
@@ -3413,13 +3461,13 @@ mod tests {
         assert!(rows[3].contains("main"), "{}", rows[3]);
 
         // The label is measured in cells, not bytes: seven Cyrillic characters are
-        // fourteen bytes but seven cells, so the provider keeps eleven cells and the
-        // label starts in the eighteenth.
+        // fourteen bytes but seven cells, so they hold cells 4 to 10 and the provider
+        // gets the eleven cells that follow the separator.
         let entries = [entry("рования", "some-very-long-provider", &snapshot)];
         let display = DisplayConfig::default();
         let rows = grid(&pane(&entries, &display), 80, 7);
-        assert_eq!(cell_of(&rows[3], "·"), 16, "{}", rows[3]);
-        assert_eq!(cell_of(&rows[3], "рования"), 18, "{}", rows[3]);
+        assert_eq!(cell_of(&rows[3], "·"), 12, "{}", rows[3]);
+        assert_eq!(cell_of(&rows[3], "рования"), 4, "{}", rows[3]);
     }
 
     #[test]
@@ -3454,7 +3502,7 @@ mod tests {
 
         // The gutter carries the account's own facts, the data column its numbers:
         // title, plan, state on the left; the note and the reset count on the right.
-        assert_eq!(cell_of(&rows[3], "Codex · main"), 4, "{}", rows[3]);
+        assert_eq!(cell_of(&rows[3], "main · Codex"), 4, "{}", rows[3]);
         assert!(rows[3].contains("no data: unauthenticated"), "{}", rows[3]);
         assert!(rows[4].contains("plus"), "{}", rows[4]);
         assert!(
