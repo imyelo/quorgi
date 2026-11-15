@@ -45,12 +45,18 @@
 //! conversion. Either call failing fails this account's refresh and no other — nothing
 //! is shared between accounts here.
 //!
-//! Account mode's balance is `quota / quota_per_unit`. Token mode's is
-//! `total_available / quota_per_unit`, clamped at zero — a negative remainder is an
-//! artefact of an unlimited key, not a debt — and omitted entirely when the account
-//! says it is uncapped: "unlimited" is not a number, and no quotient of it would mean
-//! anything. A key that reports itself unlimited therefore answers in one GET, because
-//! there is no number to convert.
+//! Account mode's balance is `quota / quota_per_unit`: money the account itself holds.
+//! Token mode's is `total_available / quota_per_unit`: the part of the account's money
+//! that this key was granted, clamped at zero — a negative remainder is an artefact of
+//! an unlimited key, not a debt — and omitted entirely when the key says it is uncapped.
+//! A key is a sub-account in all but name: the account allocates it a quota, the key
+//! spends from that allocation, and both figures are real balances answering different
+//! questions. Which one a person wants is why the mode is configured rather than
+//! detected.
+//!
+//! An uncapped key has no allocation of its own, so its spending falls on the account
+//! balance and no quotient of it would mean anything. That is the one case where a mode
+//! reports no number, and it answers in one GET because there is nothing to convert.
 //!
 //! Unlimited is a fact of its own, so it travels as one (`Observation::unlimited`)
 //! rather than as an empty balance: "the amount is unknown" and "there is no upper

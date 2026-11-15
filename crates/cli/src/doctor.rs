@@ -944,14 +944,18 @@ fn newapi_mode_check(
 /// NewAPI's split runs deeper than the endpoint choice: the balance is not obtainable
 /// from an API key at all.
 ///
+/// A site hands out two credentials that are two balances, not two spellings of one: an
+/// access token reads the money the account holds, and an API key reads the quota the
+/// account allocated to that key. Both are supported (`options.mode`), and a person
+/// configures the one they want to watch.
+///
 /// Every account endpoint (`/api/user/self`, `/api/user/dashboard`, `/api/data/self`,
 /// `/api/token/`, `/api/log/self`, `/api/user/aff`, `/api/user/topup/self`) answers an
 /// `sk-` key with `401 Unauthorized, invalid access token`, and nothing on the site
-/// exchanges one credential for the other. So a token-mode account whose key reports
-/// itself uncapped has no money answer at all, and that is invisible from the snapshot
-/// alone: `unlimited` is a truthful answer to a question nobody asked. The row says so
-/// once, because the fix is one copy from the site's own settings page and no amount of
-/// retrying or reconfiguring will produce it.
+/// exchanges one credential for the other. So the one thing an `sk-` key cannot do is
+/// read the account balance, which is exactly what a key without a quota of its own
+/// spends. The row says so once, because the fix is one copy from the site's settings
+/// page and no amount of retrying will produce it.
 fn newapi_unlimited_check(
     account: &Account,
     credential_id: Option<&str>,
@@ -978,7 +982,7 @@ fn newapi_unlimited_check(
 
     Some(Check::warn(
         "account.newapi_balance",
-        "this key reports itself uncapped, so the account has no money figure to show; a balance needs a system access token copied from the site's settings, which an sk- key cannot obtain — set options.mode = \"account\" and use that token",
+        "this key has no quota of its own, so it spends the account's balance; that balance needs a system access token copied from the site's settings, which an sk- key cannot obtain — set options.mode = \"account\" and use that token",
     ))
 }
 
