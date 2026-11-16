@@ -88,7 +88,7 @@ label = "Codex CLI"
 
 [[accounts]]
 id = "glm-work"
-provider = "codex"
+provider = "zai"
 label = "GLM"
 
 [[accounts]]
@@ -142,7 +142,7 @@ fn the_default_two_account_line_is_exactly_these_bytes() {
     let output = run(home.path(), &["tabbar"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "CC 57% · GLM 95% ~\n");
+    assert_eq!(output.stdout, "CX 57% · GLM 95% ~\n");
     assert!(output.stderr.is_empty(), "stderr: {}", output.stderr);
 }
 
@@ -198,7 +198,7 @@ fn no_credential_is_read_and_no_connection_is_made() {
     let output = run(home.path(), &["tabbar"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "CC 57%\n");
+    assert_eq!(output.stdout, "CX 57%\n");
     assert_eq!(server.hits(), 0, "the tab bar must never open a socket");
     assert!(
         !home.path().join("secrets.toml").exists(),
@@ -251,8 +251,11 @@ fn every_account_failing_or_stale_is_still_exit_zero() {
             "\n",
             "[[accounts]]\n",
             "id = \"glm-work\"\n",
-            "provider = \"codex\"\n",
+            "provider = \"zai\"\n",
             "label = \"GLM\"\n",
+            "\n",
+            "[providers.zai]\n",
+            "ttl_secs = 1\n",
         ),
     );
     write_snapshot(
@@ -272,7 +275,7 @@ fn every_account_failing_or_stale_is_still_exit_zero() {
     let output = run(home.path(), &["tabbar"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "CC 57% auth! ~ · GLM 95% ! ~\n");
+    assert_eq!(output.stdout, "CX 57% auth! ~ · GLM 95% ! ~\n");
 }
 
 #[test]
@@ -291,7 +294,7 @@ fn the_accounts_list_selects_the_subset_and_its_order() {
     let output = run(home.path(), &["tabbar"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "GLM 95% ~ · CC 57%\n");
+    assert_eq!(output.stdout, "GLM 95% ~ · CX 57%\n");
     assert!(output.stderr.is_empty(), "stderr: {}", output.stderr);
 }
 
@@ -304,7 +307,7 @@ fn show_stale_false_drops_the_tilde() {
     let output = run(home.path(), &["tabbar"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "CC 57% · GLM 95%\n");
+    assert_eq!(output.stdout, "CX 57% · GLM 95%\n");
 }
 
 #[test]

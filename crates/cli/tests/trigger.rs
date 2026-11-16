@@ -161,7 +161,7 @@ fn a_stale_account_is_refreshed_after_the_old_line_is_printed() {
 
     // The line is the stored value, byte for byte: the child was started after it.
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "CW 57% ~\n");
+    assert_eq!(output.stdout, "CX 57% ~\n");
     assert!(output.stderr.is_empty(), "stderr: {}", output.stderr);
 
     // The endpoint is the witness that a child existed, and the snapshot moving is
@@ -226,7 +226,7 @@ fn a_slow_endpoint_does_not_delay_the_line() {
     let elapsed = started.elapsed();
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "CW 57% ~\n");
+    assert_eq!(output.stdout, "CX 57% ~\n");
     assert!(
         elapsed < Duration::from_millis(500),
         "the line must not wait for a one-second endpoint (waited {elapsed:?})"
@@ -252,7 +252,7 @@ fn a_fresh_account_starts_no_child() {
 
     let output = run(home.path(), &["tabbar"]);
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "CW 57%\n");
+    assert_eq!(output.stdout, "CX 57%\n");
 
     // A child that existed would have reached this loopback endpoint by now.
     thread::sleep(GRACE);
@@ -281,7 +281,7 @@ fn trigger_refresh_false_is_a_pure_read_again() {
     let elapsed = started.elapsed();
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "CW 57% ~\n");
+    assert_eq!(output.stdout, "CX 57% ~\n");
     assert!(output.stderr.is_empty(), "stderr: {}", output.stderr);
     assert!(
         elapsed < Duration::from_millis(500),
@@ -323,7 +323,7 @@ fn a_held_lock_means_no_second_refresh_and_no_wait() {
     let elapsed = started.elapsed();
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "CW 57% ~\n");
+    assert_eq!(output.stdout, "CX 57% ~\n");
     assert!(
         elapsed < Duration::from_millis(500),
         "a held lock is skipped, not waited for (waited {elapsed:?})"
@@ -525,7 +525,7 @@ fn a_failing_child_changes_neither_the_bytes_nor_the_exit_code() {
     let output = run(home.path(), &["tabbar"]);
 
     assert_eq!(output.code, 0, "a failed refresh is not a failed tab bar");
-    assert_eq!(output.stdout, "CW 57% ~\n", "the old value is still shown");
+    assert_eq!(output.stdout, "CX 57% ~\n", "the old value is still shown");
     assert!(output.stderr.is_empty(), "stderr: {}", output.stderr);
 
     // The child's failure is observable where it belongs: in the snapshot, which now

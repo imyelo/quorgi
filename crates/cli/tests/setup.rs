@@ -59,7 +59,7 @@ fn write_quorgi_config(home: &Path) {
             "\n",
             "[[accounts]]\n",
             "id = \"glm-work\"\n",
-            "provider = \"codex\"\n",
+            "provider = \"zai\"\n",
             "label = \"GLM\"\n",
         ),
     )
@@ -293,14 +293,14 @@ fn a_dry_run_prints_the_plan_and_writes_nothing() {
     assert!(output.stdout.contains("timeout_seconds = 2"));
     assert!(output.stdout.contains("tab_bar_right_separator = \" · \""));
     assert!(
-        output
-            .stdout
-            .contains("accounts:\n  codex-main  Codex CLI  codex  snapshot\n  glm-work  GLM  codex  snapshot\n"),
+        output.stdout.contains(
+            "accounts:\n  codex-main  Codex CLI  codex  snapshot\n  glm-work  GLM  zai  snapshot\n"
+        ),
         "the dry run must list the accounts the preview draws from: {}",
         output.stdout
     );
     assert!(
-        output.stdout.contains("preview: CC 57% · GLM 95%"),
+        output.stdout.contains("preview: CX 57% · GLM 95%"),
         "{}",
         output.stdout
     );
@@ -332,13 +332,13 @@ fn the_dry_run_says_which_accounts_have_a_snapshot() {
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
     assert!(
         output.stdout.contains(
-            "accounts:\n  codex-main  Codex CLI  codex  snapshot\n  glm-work  GLM  codex  no snapshot\n"
+            "accounts:\n  codex-main  Codex CLI  codex  snapshot\n  glm-work  GLM  zai  no snapshot\n"
         ),
         "{}",
         output.stdout
     );
     assert!(
-        output.stdout.contains("preview: CC 57%"),
+        output.stdout.contains("preview: CX 57%"),
         "only the stored account is on the preview: {}",
         output.stdout
     );

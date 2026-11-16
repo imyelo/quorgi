@@ -67,8 +67,17 @@ fn entry<'a>(label: &'a str, snapshot: &'a Snapshot, ttl_secs: Option<u64>) -> E
     Entry {
         label,
         provider: "codex",
+        short: None,
         snapshot: Some(snapshot),
         ttl_secs,
+    }
+}
+
+/// The same entry, with the provider stating `CX` for its product.
+fn stated<'a>(label: &'a str, snapshot: &'a Snapshot) -> Entry<'a> {
+    Entry {
+        short: Some("CX"),
+        ..entry(label, snapshot, Some(300))
     }
 }
 
@@ -108,7 +117,7 @@ fn one_template_reads_well_for_a_quota_and_for_a_balance() {
         ..TabbarConfig::default()
     };
 
-    assert_eq!(line(&entries, &config), "GLM 100% · AnyRouter $64.99");
+    assert_eq!(line(&entries, &config), "GLM 100% · AR $64.99");
 }
 
 #[test]
@@ -141,6 +150,64 @@ fn the_short_name_is_the_initials_of_a_multi_word_label() {
     );
 
     assert_eq!(rendered, "OG · GLM");
+}
+
+#[test]
+fn a_one_word_label_shrinks_to_its_initials_or_two_letters() {
+    let main = codex("codex-main");
+    let short = |label: &str| line(&[entry(label, &main, Some(300))], &format("{short}"));
+
+    // The casing names the parts, so the initials are the person's own abbreviation.
+    assert_eq!(short("MiniMax"), "MM");
+    assert_eq!(short("RelaySample"), "RS");
+    assert_eq!(short("HTTPServer"), "HS");
+    // More parts than a short name has room for stop at two.
+    assert_eq!(short("OneTwoThree"), "OT");
+
+    // With no casing to read, the first two letters are the best a label can offer.
+    assert_eq!(short("Qwen"), "QW");
+    assert_eq!(short("Copilot"), "CO");
+
+    // An abbreviation the person wrote is already short and keeps its meaning.
+    assert_eq!(short("GLM"), "GLM");
+    assert_eq!(short("Z.AI"), "ZA");
+}
+
+#[test]
+fn a_short_name_the_provider_states_beats_the_one_a_label_would_suggest() {
+    let main = codex("codex-main");
+
+    // People write Codex as `CX`; initials would say `CC`, which is Claude Code.
+    assert_eq!(line(&[stated("Codex", &main)], &format("{short}")), "CX");
+
+    // A provider that states nothing leaves the label to decide.
+    assert_eq!(
+        line(&[entry("Codex", &main, Some(300))], &format("{short}")),
+        "CO"
+    );
+}
+
+#[test]
+fn a_stated_short_name_prints_no_twice_so_two_accounts_fall_back_to_their_labels() {
+    let main = codex("codex-main");
+    let work = codex("codex-work");
+
+    // One Codex account is `CX`; a second would print the same three columns, so both
+    // accounts are told apart by their labels instead.
+    assert_eq!(
+        line(
+            &[stated("Codex", &main), entry("GLM", &work, Some(300))],
+            &format("{short}")
+        ),
+        "CX · GLM"
+    );
+    assert_eq!(
+        line(
+            &[stated("Codex main", &main), stated("Codex work", &work)],
+            &format("{short}")
+        ),
+        "CM · CW"
+    );
 }
 
 #[test]
@@ -487,6 +554,7 @@ fn an_account_with_no_snapshot_is_skipped_entirely() {
     let missing = Entry {
         label: "Codex CLI",
         provider: "codex",
+        short: None,
         snapshot: None,
         ttl_secs: Some(300),
     };
@@ -673,14 +741,20 @@ fn width_is_counted_in_display_columns_so_a_wide_character_is_two() {
 
 #[test]
 fn no_line_ever_exceeds_eighty_columns_even_with_a_huge_budget() {
-    let long = "a".repeat(120);
-    let main = codex("codex-main");
+    let snapshots: Vec<Snapshot> = (0..40)
+        .map(|index| codex(&format!("codex-{index}")))
+        .collect();
+    let entries: Vec<Entry<'_>> = snapshots
+        .iter()
+        .map(|snapshot| entry("Codex CLI", snapshot, Some(300)))
+        .collect();
 
     let config = TabbarConfig {
         budget_cells: 10_000,
-        ..format("{account}")
+        max_accounts: 40,
+        ..TabbarConfig::default()
     };
-    let rendered = line(&[entry(&long, &main, Some(300))], &config);
+    let rendered = line(&entries, &config);
 
     assert!(
         UnicodeWidthStr::width(rendered.as_str()) <= MAX_CELLS,
@@ -703,7 +777,7 @@ fn a_format_with_space_around_a_token_is_trimmed_not_padded() {
             ],
             &format("{short} {primary.left}")
         ),
-        "CC 57% · Bare"
+        "CC 57% · BA"
     );
 }
 

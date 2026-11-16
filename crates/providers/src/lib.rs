@@ -6,7 +6,8 @@
 //!
 //! # The registry
 //!
-//! Which providers this build can accept is one static table: id, default
+//! Which providers this build can accept is one static table: id, the short name
+//! people write for the product (when its letters do not suggest one), default
 //! [`RefreshPolicy`], and the function that refreshes an account. [`PROVIDER_IDS`] is
 //! derived from that same list, so config validation, the CLI's policy lookup and
 //! dispatch cannot disagree about which ids exist. Adding a provider means one module
@@ -41,6 +42,9 @@ pub struct FetchContext<'a> {
 /// One registered provider: what it is called, when it should be refreshed, and how.
 struct Registration {
     id: &'static str,
+    /// The short name people write for the product, when its letters do not suggest
+    /// one. `None` leaves the tab bar to derive a short name from the account label.
+    short: Option<&'static str>,
     default_min_interval_secs: u64,
     default_ttl_secs: u64,
     options: &'static [&'static str],
@@ -55,7 +59,14 @@ struct Registration {
 /// vocabularies and the fetch entry — is read from the module's own constants, so the
 /// id a config accepts and the function that runs for it cannot drift apart.
 macro_rules! registry {
-    ($($module:ident),* $(,)?) => {
+    (@short) => {
+        None
+    };
+    (@short $short:literal) => {
+        Some($short)
+    };
+
+    ($($module:ident $(=> $short:literal)?),* $(,)?) => {
         /// Provider ids this build can validate and query, in registry order.
         pub const PROVIDER_IDS: &[&str] = &[$($module::ID),*];
 
@@ -63,6 +74,7 @@ macro_rules! registry {
         static REGISTRY: &[Registration] = &[
             $(Registration {
                 id: $module::ID,
+                short: registry!(@short $($short)?),
                 default_min_interval_secs: $module::DEFAULT_MIN_INTERVAL_SECS,
                 default_ttl_secs: $module::DEFAULT_TTL_SECS,
                 options: $module::OPTIONS,
@@ -73,7 +85,7 @@ macro_rules! registry {
     };
 }
 
-registry!(codex, zai, opencode_go, minimax, newapi, magpie, qianwen);
+registry!(codex => "CX", zai, opencode_go, minimax, newapi, magpie, qianwen);
 
 /// The registry entry for one id, if this build registers it.
 fn registration(id: &str) -> Option<&'static Registration> {
@@ -92,6 +104,13 @@ pub fn limits(id: &str, overrides: Option<&ProviderConfig>) -> Option<RefreshPol
         entry.default_ttl_secs,
         overrides,
     ))
+}
+
+/// The short name people write for one provider's product, when the registry states
+/// one: Codex is `CX`, since initials would say `CC` and `CC` is Claude Code. The tab
+/// bar prints it in `{short}` ahead of anything it would derive from a label.
+pub fn short(id: &str) -> Option<&'static str> {
+    registration(id)?.short
 }
 
 /// The `options` keys one provider reads.

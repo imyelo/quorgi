@@ -49,6 +49,12 @@ pub struct Entry<'a> {
     pub label: &'a str,
     /// The provider id, `{provider}`.
     pub provider: &'a str,
+    /// The short name the provider states for its own product, if it states one:
+    /// `codex` says `CX`, since people write the name a certain way and no rule over
+    /// its letters recovers that. It names the product, not the account, so a line
+    /// holding two accounts of one provider falls back to their labels (see
+    /// [`disambiguate`]).
+    pub short: Option<&'a str>,
     pub snapshot: Option<&'a Snapshot>,
     /// The provider's freshness target, used to decide whether the account is stale.
     pub ttl_secs: Option<u64>,
@@ -59,7 +65,7 @@ pub fn render(entries: &[Entry<'_>], config: &TabbarConfig, now: Timestamp) -> S
     let budget = config.budget_cells.min(MAX_CELLS);
     let format = config.format.as_str();
 
-    let accounts: Vec<Account<'_>> = entries
+    let mut accounts: Vec<Account<'_>> = entries
         .iter()
         .filter_map(|entry| Account::new(entry, config, now))
         .filter(|account| !account.render(Form::Label, format).is_empty())
@@ -69,6 +75,8 @@ pub fn render(entries: &[Entry<'_>], config: &TabbarConfig, now: Timestamp) -> S
     if accounts.is_empty() {
         return String::new();
     }
+
+    disambiguate(&mut accounts);
 
     let total = accounts.len();
     let mut count = total;
@@ -88,6 +96,35 @@ pub fn render(entries: &[Entry<'_>], config: &TabbarConfig, now: Timestamp) -> S
     }
 
     cut(&accounts[0].minimal(), budget)
+}
+
+/// Drops a stated short name when the line would print it twice.
+///
+/// `CX` says Codex, and says nothing about which Codex account: two of them would draw
+/// the same three columns. The labels are the only thing that tells those accounts
+/// apart, so on a repeated short name they take the line back. One account of a
+/// provider keeps the name people write for it.
+fn disambiguate(accounts: &mut [Account<'_>]) {
+    let mut stated: Vec<&str> = accounts
+        .iter()
+        .filter_map(|account| account.stated)
+        .collect();
+    stated.sort_unstable();
+
+    let repeated: Vec<&str> = stated
+        .windows(2)
+        .filter(|pair| pair[0] == pair[1])
+        .map(|pair| pair[0])
+        .collect();
+
+    for account in accounts.iter_mut() {
+        if account
+            .stated
+            .is_some_and(|short| repeated.contains(&short))
+        {
+            account.short = short_name(account.label);
+        }
+    }
 }
 
 /// How much of the label survives. The ladder walks these in order.
@@ -123,6 +160,9 @@ struct Account<'a> {
     snapshot: &'a Snapshot,
     label: &'a str,
     short: String,
+    /// The short name the provider states for its product, kept so [`disambiguate`] can
+    /// fall back to the label when that name would print twice.
+    stated: Option<&'a str>,
     provider: &'a str,
     plan: String,
     balances: String,
@@ -160,7 +200,11 @@ impl<'a> Account<'a> {
         Some(Self {
             snapshot,
             label: entry.label,
-            short: short_name(entry.label),
+            short: entry
+                .short
+                .map(str::to_string)
+                .unwrap_or_else(|| short_name(entry.label)),
+            stated: entry.short,
             provider: entry.provider,
             plan: snapshot.plan.as_deref().map(redact).unwrap_or_default(),
             balances: balances(snapshot),
@@ -450,31 +494,120 @@ fn balances(snapshot: &Snapshot) -> String {
     balances.join(" · ")
 }
 
-/// A compact name for a label: the initials of a multi-word label, the word itself
-/// when there is only one. `Codex CLI` becomes `CC`, `GLM` stays `GLM`.
+/// The widest a short name may be, in display columns.
+const SHORT_CELLS: usize = 3;
+
+/// A compact name for a label, at most [`SHORT_CELLS`] columns wide.
+///
+/// Every label is treated the same way, however many words it has: the casing the
+/// person wrote says where a name can be cut. Words split on anything that is not
+/// alphanumeric, so a multi-word label keeps their initials (`Codex CLI` becomes `CC`,
+/// `OpenCode Go` becomes `OG`). A one-word label is left alone when it is already an
+/// abbreviation (`GLM`); one whose capitals mark sub-words keeps their initials
+/// (`MiniMax` becomes `MM`, `RelaySample` becomes `RS`); and one with nothing to read
+/// keeps its first two letters (`Copilot` becomes `CO`). Without the last two steps a
+/// label like `MiniMax` would reach the tab bar in full, which is the label, not its
+/// short form. A product whose own name resists those rules states its short name
+/// ([`Entry::short`]) and this function is not asked.
 fn short_name(label: &str) -> String {
-    let mut words = label
+    let words: Vec<&str> = label
         .split(|character: char| !character.is_alphanumeric())
-        .filter(|word| !word.is_empty());
-    let Some(first) = words.next() else {
-        return label.trim().to_string();
-    };
+        .filter(|word| !word.is_empty())
+        .collect();
 
-    let mut short = String::new();
-    initial(&mut short, first);
-    let mut multi_word = false;
-    for word in words {
-        multi_word = true;
-        initial(&mut short, word);
+    match words.as_slice() {
+        [] => label.trim().to_string(),
+        [word] => abbreviated(word),
+        words => cap(&words.iter().map(|word| letter(word)).collect::<String>()),
     }
-
-    if multi_word { short } else { first.to_string() }
 }
 
-fn initial(out: &mut String, word: &str) {
+/// One word on its own: its initials when the casing draws the parts, two letters
+/// otherwise, untouched when it is already an abbreviation.
+fn abbreviated(word: &str) -> String {
+    let segments = camel_segments(word);
+
+    if segments.len() > 1 {
+        return cap(&segments
+            .iter()
+            .take(2)
+            .map(|segment| letter(segment))
+            .collect::<String>());
+    }
+
+    // An all-capitals word no wider than a short name is the person's own
+    // abbreviation: `GLM` and `AI` mean what they say, and cutting them again would
+    // only lose that meaning.
+    let width: usize = word
+        .chars()
+        .map(|character| character.width().unwrap_or(0))
+        .sum();
+    if width <= SHORT_CELLS && !word.chars().any(char::is_lowercase) {
+        return word.to_string();
+    }
+
+    cap(&word
+        .chars()
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect::<String>())
+}
+
+/// A word cut where its casing starts a new part: `MiniMax` splits into `Mini` and
+/// `Max`, and an acronym before a word splits too (`HTTPServer` into `HTTP` and
+/// `Server`). A run of capitals is one part otherwise, so `GLM` stays whole.
+fn camel_segments(word: &str) -> Vec<&str> {
+    let characters: Vec<(usize, char)> = word.char_indices().collect();
+    let mut segments = Vec::new();
+    let mut start = 0;
+
+    for index in 1..characters.len() {
+        let (offset, current) = characters[index];
+        let previous = characters[index - 1].1;
+        let next = characters.get(index + 1).map(|(_, next)| *next);
+
+        let opens_word = previous.is_lowercase() && current.is_uppercase();
+        let closes_acronym = previous.is_uppercase()
+            && current.is_uppercase()
+            && next.is_some_and(char::is_lowercase);
+
+        if opens_word || closes_acronym {
+            segments.push(&word[start..offset]);
+            start = offset;
+        }
+    }
+
+    if !word.is_empty() {
+        segments.push(&word[start..]);
+    }
+
+    segments
+}
+
+/// The first character of a word, uppercased.
+fn letter(word: &str) -> String {
+    let mut out = String::new();
     if let Some(character) = word.chars().next() {
         out.extend(character.to_uppercase());
     }
+    out
+}
+
+/// The text cut to [`SHORT_CELLS`] display columns, never splitting a wide character.
+fn cap(text: &str) -> String {
+    let mut out = String::new();
+    let mut used = 0;
+
+    for character in text.chars() {
+        let width = character.width().unwrap_or(0);
+        if used + width > SHORT_CELLS {
+            break;
+        }
+        out.push(character);
+        used += width;
+    }
+
+    out
 }
 
 fn joined(accounts: &[Account<'_>], form: Form, format: &str, dropped: bool) -> String {

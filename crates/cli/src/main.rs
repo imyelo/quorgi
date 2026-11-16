@@ -52,7 +52,7 @@ use quorgi_core::store::SnapshotStore;
 use quorgi_core::tabbar;
 use quorgi_core::trigger;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
-use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch};
+use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch, short as provider_short};
 
 const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]";
 
@@ -373,6 +373,7 @@ fn entries<'a>(
         .map(|(account, snapshot)| tabbar::Entry {
             label: &account.label,
             provider: account.provider.as_str(),
+            short: provider_short(account.provider.as_str()),
             snapshot: snapshot.as_ref(),
             ttl_secs: policy(config, account).map(|policy| policy.ttl_secs),
         })
