@@ -47,6 +47,16 @@
 //! all. An absent status is unknown rather than not applicable, and unknown is
 //! rendered.
 //!
+//! # Credits
+//!
+//! MiniMax shows a credit balance (积分) in its console, and no API key can read it.
+//! The token-plan body carries windows only; `/account/query_balance` answers in money,
+//! where `credit_balance` is a currency amount beside `cash_balance`; and the console's
+//! own `/backend/account/token_plan_credit` answers a Bearer key with `401 not login`.
+//! Reading a credit count would mean holding a browser session and scraping an
+//! undocumented endpoint, which is a different product from "read a key, report
+//! quota". So no credit field is read here, and no zero is invented in its place.
+//!
 //! # Provider errors
 //!
 //! A non-zero `base_resp.status_code` is the provider's own verdict and outranks
