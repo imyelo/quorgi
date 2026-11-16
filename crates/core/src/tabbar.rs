@@ -12,6 +12,11 @@
 //! is cut to the budget. Nothing else is ever invented — an account without a
 //! snapshot is skipped, an unknown window id renders empty, an unknown token is left
 //! exactly as it was written.
+//!
+//! One token trades digits for shape: `{bars}` draws each window as a column whose
+//! height, not length, is the percentage. It costs one column per window, so an
+//! account with a single window and one with three both read truthfully, and the
+//! width of the block says how many cycles the provider runs.
 
 use jiff::Timestamp;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -30,6 +35,10 @@ const SEPARATOR: &str = " · ";
 
 /// Shown in place of accounts that did not fit.
 const ELLIPSIS: char = '…';
+
+/// The heights one column can take, lowest first: `▁` fills an eighth of the cell,
+/// `█` all of it. A height is eight steps, which is the finest a cell can say.
+const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 /// One account as the renderer sees it. The caller has already chosen which
 /// accounts are candidates, in priority order; `snapshot` is `None` when nothing was
@@ -261,12 +270,33 @@ impl Tokens<'_> {
             "tight.left" => {
                 window_field(tight_window(self.snapshot), Field::Left, self.keep_percent)
             }
+            "primary.bar" => window_bar(primary_window(self.snapshot)),
+            "tight.bar" => window_bar(tight_window(self.snapshot)),
+            "bars" => self.bars(),
             "balance" => self.balances.to_string(),
             "reset" => self.reset.to_string(),
             "plan" => self.plan.to_string(),
             "stale" => self.stale.to_string(),
             other => return named_window(self.snapshot, other, self.keep_percent),
         })
+    }
+
+    /// One column per window, in the order the provider reported them, with nothing
+    /// between them: a separator would cost one cell per window, and the widths
+    /// already say how many there are. Two equal neighbours therefore draw as one
+    /// wider column, which is the price of the tighter line.
+    ///
+    /// A window with no finite remaining percentage leaves no column rather than a
+    /// gap, so the width never claims a cycle the provider did not report.
+    fn bars(&self) -> String {
+        self.snapshot
+            .windows
+            .iter()
+            .filter_map(|window| {
+                let column = column(window);
+                (!column.is_empty()).then_some(column)
+            })
+            .collect()
     }
 }
 
@@ -301,10 +331,12 @@ fn substitute(format: &str, tokens: &Tokens<'_>) -> String {
     out
 }
 
-/// Which side of a window a token asks for.
+/// Which part of a window a numeric token asks for.
 #[derive(Debug, Clone, Copy)]
 enum Field {
+    /// The percentage still available.
     Left,
+    /// The percentage already spent.
     Used,
 }
 
@@ -326,22 +358,45 @@ fn window_field(window: Option<&Window>, field: Field, keep_percent: bool) -> St
     }
 }
 
-/// `{win:<id>.left}` and `{win:<id>.used}`.
+/// `{primary.bar}`, `{tight.bar}` and `{win:<id>.bar}`: one window as a column.
+fn window_bar(window: Option<&Window>) -> String {
+    window.map(column).unwrap_or_default()
+}
+
+/// A window's remaining percentage as a column of height, or nothing when the window
+/// reports no finite one.
 ///
-/// An id nobody reports renders empty; a token whose suffix is not `left` or `used`
+/// The level is the nearest eighth. A window with nothing left keeps the lowest
+/// column instead of vanishing: a missing column would read as a window that was
+/// never reported, and "empty" is an answer worth showing.
+fn column(window: &Window) -> String {
+    let Some(percent) = window
+        .remaining_percent
+        .filter(|percent| percent.is_finite())
+    else {
+        return String::new();
+    };
+
+    let level = (percent / 100.0 * LEVELS.len() as f64).round();
+    let index = (level as i64).clamp(1, LEVELS.len() as i64) as usize - 1;
+    LEVELS[index].to_string()
+}
+
+/// `{win:<id>.left}`, `{win:<id>.used}` and `{win:<id>.bar}`.
+///
+/// An id nobody reports renders empty; a token whose suffix is not one of those three
 /// is not a token at all and keeps its braces. The id is everything before the last
 /// dot, so an id may itself contain one.
 fn named_window(snapshot: &Snapshot, name: &str, keep_percent: bool) -> Option<String> {
     let rest = name.strip_prefix("win:")?;
     let (id, suffix) = rest.rsplit_once('.')?;
-    let field = match suffix {
-        "left" => Field::Left,
-        "used" => Field::Used,
-        _ => return None,
-    };
-
     let window = snapshot.windows.iter().find(|window| window.id == id);
-    Some(window_field(window, field, keep_percent))
+    match suffix {
+        "left" => Some(window_field(window, Field::Left, keep_percent)),
+        "used" => Some(window_field(window, Field::Used, keep_percent)),
+        "bar" => Some(window_bar(window)),
+        _ => None,
+    }
 }
 
 fn primary_window(snapshot: &Snapshot) -> Option<&Window> {

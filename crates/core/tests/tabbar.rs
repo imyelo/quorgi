@@ -9,7 +9,7 @@ use quorgi_core::config::TabbarConfig;
 use quorgi_core::domain::{
     AccountId, Balance, ErrorInfo, ProviderId, Snapshot, Status, Unit, Window, WindowKind,
 };
-use quorgi_core::tabbar::{Entry, MAX_CELLS, render};
+use quorgi_core::tabbar::{Entry, MAX_CELLS, display_width, render};
 use unicode_width::UnicodeWidthStr;
 
 fn at(text: &str) -> Timestamp {
@@ -222,6 +222,111 @@ fn an_unknown_window_id_renders_nothing_and_an_unknown_token_keeps_its_braces() 
             &format("{win:9d.left}|{nosuch}|{win:5h.foo}")
         ),
         "|{nosuch}|{win:5h.foo}"
+    );
+}
+
+#[test]
+fn bars_are_one_column_per_window_in_the_order_the_provider_reported_them() {
+    // Two cycles on one account: a column each, butted together so the block costs
+    // exactly two cells. The heights are the remaining percentages.
+    let main = codex("codex-main");
+
+    assert_eq!(
+        line(&[entry("Codex CLI", &main, Some(300))], &format("{bars}")),
+        "▅▂"
+    );
+}
+
+#[test]
+fn two_equal_columns_draw_as_one_wider_column() {
+    // Without a separator, neighbours of the same height merge. The block's width
+    // still says there are two windows, and the shapes still say how much is left.
+    let mut main = codex("codex-main");
+    main.windows[1].remaining_percent = Some(57.0);
+
+    assert_eq!(
+        line(&[entry("Codex CLI", &main, Some(300))], &format("{bars}")),
+        "▅▅"
+    );
+}
+
+#[test]
+fn a_column_is_the_nearest_eighth_of_the_remaining_percent() {
+    // Every glyph is exactly as tall as the number it stands for: half left is half
+    // a cell, all left is a full cell.
+    for (left, expected) in [
+        (0.0, "▁"),
+        (6.0, "▁"),
+        (25.0, "▂"),
+        (50.0, "▄"),
+        (57.0, "▅"),
+        (75.0, "▆"),
+        (88.0, "▇"),
+        (100.0, "█"),
+    ] {
+        let mut main = codex("codex-main");
+        main.windows.truncate(1);
+        main.windows[0].remaining_percent = Some(left);
+        main.windows[0].used_percent = Some(100.0 - left);
+
+        assert_eq!(
+            line(&[entry("Codex CLI", &main, Some(300))], &format("{bars}")),
+            expected,
+            "{left}% left"
+        );
+    }
+}
+
+#[test]
+fn an_account_with_one_window_draws_one_column_and_an_empty_one_still_shows() {
+    // Qianwen reports a single monthly window; an exhausted window keeps the lowest
+    // column rather than disappearing into a blank.
+    let only = |left: f64| {
+        snapshot(
+            "qianwen",
+            Status::Ok,
+            vec![window("monthly", true, 100.0 - left, left)],
+        )
+    };
+
+    assert_eq!(
+        line(&[entry("Qwen", &only(100.0), Some(300))], &format("{bars}")),
+        "█"
+    );
+    assert_eq!(
+        line(&[entry("Qwen", &only(0.0), Some(300))], &format("{bars}")),
+        "▁"
+    );
+}
+
+#[test]
+fn a_window_without_a_remaining_percentage_leaves_no_column() {
+    let mut main = codex("codex-main");
+    main.windows[0].remaining_percent = None;
+
+    assert_eq!(
+        line(&[entry("Codex CLI", &main, Some(300))], &format("{bars}")),
+        "▂"
+    );
+}
+
+#[test]
+fn a_column_counts_as_one_display_column() {
+    // The budget is measured in display columns, so a column a terminal drew double
+    // wide would make Herdr's own layout disagree with the budget.
+    assert_eq!(display_width("▁▂▃▄▅▆▇█"), 8);
+}
+
+#[test]
+fn one_window_can_be_read_as_a_column_on_its_own() {
+    let main = codex("codex-main");
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("{primary.bar}/{win:7d.bar}/{tight.bar}|{win:9d.bar}")
+        ),
+        "▅/▂/▂|"
     );
 }
 
