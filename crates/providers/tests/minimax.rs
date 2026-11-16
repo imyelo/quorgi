@@ -196,6 +196,7 @@ fn with_key(key: Option<&str>) -> ResolvedCredential {
     ResolvedCredential {
         access_token: key.map(str::to_string),
         account_id: None,
+        expires_at: None,
     }
 }
 

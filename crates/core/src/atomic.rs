@@ -13,6 +13,22 @@ static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 /// Writes `bytes` to `dir/file_name` by way of a temporary file in `dir`.
 pub(crate) fn write(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
+    write_with_mode(dir, file_name, bytes, None)
+}
+
+/// The same write, with the file readable by its owner only on Unix.
+pub(crate) fn write_private(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        write_with_mode(dir, file_name, bytes, Some(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        write_with_mode(dir, file_name, bytes, None)
+    }
+}
+
+fn write_with_mode(dir: &Path, file_name: &str, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
     fs::create_dir_all(dir)?;
 
     let target = dir.join(file_name);
@@ -24,7 +40,14 @@ pub(crate) fn write(dir: &Path, file_name: &str, bytes: &[u8]) -> io::Result<()>
 
     // Close the file before renaming: the rename must not race the flush.
     {
-        let mut file = fs::File::create(&temp)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(mode);
+        }
+        let mut file = options.open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
     }

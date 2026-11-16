@@ -525,7 +525,12 @@ fn block(
     }
 
     checks.push(credential_check(account, secrets, &read));
-    checks.push(expiry_check(token, now));
+    checks.push(expiry_check(
+        token,
+        read.as_ref().ok().and_then(|stored| stored.expires_at),
+        account.credential.kind,
+        now,
+    ));
     checks.push(status_check(&stored, &redactor));
     checks.push(last_success_check(&stored, config, account, now));
     if let Some(reason) =
@@ -593,6 +598,16 @@ fn source(account: &Account, secrets: &Path) -> String {
             Some(name) => format!("kind = secret, key \"{name}\" in {}", secrets.display()),
             None => format!("kind = secret, no key configured in {}", secrets.display()),
         },
+        CredentialKind::Keychain => match name {
+            Some(name) => format!("kind = keychain, entry {name}"),
+            None => "kind = keychain, no entry configured".to_string(),
+        },
+        CredentialKind::Managed => {
+            let path = credential::managed_path(&account.credential, secrets)
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|_| "no name configured".to_string());
+            format!("kind = managed, {path}")
+        }
         CredentialKind::None => "kind = none".to_string(),
     }
 }
@@ -601,15 +616,22 @@ fn source(account: &Account, secrets: &Path) -> String {
 ///
 /// A token that is not a JWT cannot be judged: it is `skip`, not `ok`, so a reader
 /// knows the question was not answered rather than answered well.
-fn expiry_check(token: Option<&str>, now: Timestamp) -> Check {
-    let Some(token) = token else {
-        return Check::skip("account.token", "no token to read an expiry from");
-    };
-
-    let Some(expiry) = credential::expiry(token) else {
+fn expiry_check(
+    token: Option<&str>,
+    stated: Option<Timestamp>,
+    kind: CredentialKind,
+    now: Timestamp,
+) -> Check {
+    let stated_expiry = stated;
+    let expiry = stated_expiry.or_else(|| token.and_then(credential::expiry));
+    let Some(expiry) = expiry else {
         return Check::skip(
             "account.token",
-            "not a JWT, so its expiry cannot be read from the token",
+            if token.is_some() {
+                "the credential states no expiry and the token is not a JWT"
+            } else {
+                "no token to read an expiry from"
+            },
         );
     };
 
@@ -618,16 +640,24 @@ fn expiry_check(token: Option<&str>, now: Timestamp) -> Check {
         Check::fail(
             "account.token",
             format!(
-                "expired at {expiry} ({} ago); quorgi does not refresh tokens",
-                duration(-remaining)
+                "expired at {expiry} ({} ago); quorgi does not refresh tokens{}",
+                duration(-remaining),
+                match kind {
+                    CredentialKind::Managed => {
+                        "; run `quorgi auth login` for this account"
+                    }
+                    CredentialKind::Keychain => "; run the owning tool's login again",
+                    _ => "",
+                }
             ),
         )
     } else if remaining <= EXPIRING_SOON_SECS {
         Check::warn(
             "account.token",
             format!(
-                "expires at {expiry} (in {}); reopen the tool that owns it to renew",
-                duration(remaining)
+                "expires at {expiry} (in {}); {}",
+                duration(remaining),
+                renew_hint(kind)
             ),
         )
     } else {
@@ -639,6 +669,14 @@ fn expiry_check(token: Option<&str>, now: Timestamp) -> Check {
 }
 
 /// The stored status, with the last error attached because that is what explains it.
+fn renew_hint(kind: CredentialKind) -> &'static str {
+    match kind {
+        CredentialKind::Managed => "run `quorgi auth login` for this account to renew",
+        CredentialKind::Keychain => "run the owning tool's login to renew",
+        _ => "reopen the tool that owns it to renew",
+    }
+}
+
 fn status_check(stored: &StoredSnapshot, redactor: &Redactor) -> Check {
     let (status, error) = match stored {
         StoredSnapshot::Absent => {
@@ -762,9 +800,8 @@ fn unauthenticated_reason(
         ));
     }
 
-    if let Some(token) = token
-        && let Some(expiry) = credential::expiry(token)
-    {
+    let stated_expiry = read.as_ref().ok().and_then(|stored| stored.expires_at);
+    if let Some(expiry) = stated_expiry.or_else(|| token.and_then(credential::expiry)) {
         if expiry.as_second() <= now.as_second() {
             return Some(format!(
                 "the access token expired at {expiry}, and quorgi never refreshes tokens (ADR-0001): the provider was not asked and a new token is the fix"

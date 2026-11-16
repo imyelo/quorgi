@@ -74,6 +74,7 @@ fn token() -> ResolvedCredential {
     ResolvedCredential {
         access_token: Some(TOKEN.to_string()),
         account_id: None,
+        expires_at: None,
     }
 }
 

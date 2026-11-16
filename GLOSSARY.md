@@ -13,7 +13,7 @@ One explicitly declared, individually queryable unit belonging to exactly one pr
 _Avoid_: profile, connection, credential
 
 **Credential**:
-A statement of where an account's secret is read from: an environment variable, this project's own secret store, an explicitly named external file, or nothing.
+A statement of where an account's secret is read from: an environment variable, this project's own secret store, an explicitly named external file, the OS keychain, a credential quorgi obtained itself, or nothing.
 _Avoid_: auth, auto, import
 
 **Discovery**:

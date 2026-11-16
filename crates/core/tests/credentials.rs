@@ -1,4 +1,4 @@
-//! Credential resolution: the four kinds, in one place, with no adapter involved.
+//! Credential resolution: every kind, in one place, with no adapter involved.
 //!
 //! Every case here is a credential that cannot be used. The point of each assertion is
 //! what the user is told: the path (needed to fix it, C24), never a value or any other
@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use jiff::Timestamp;
-use quorgi_core::credential::{ResolvedCredential, resolve};
+use quorgi_core::credential::{ResolvedCredential, managed_path, read, resolve, write_managed};
 use quorgi_core::domain::{CredentialKind, CredentialRef, Failure, Status};
 use tempfile::TempDir;
 
@@ -45,6 +45,7 @@ fn a_secret_key_resolves_to_its_token() {
         ResolvedCredential {
             access_token: Some("redacted-access-token".to_string()),
             account_id: None,
+            expires_at: None,
         },
         "a secret is a token, and names no account"
     );
@@ -199,4 +200,100 @@ fn base64url_encode(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+#[test]
+fn a_managed_credential_round_trips_and_expires() {
+    let directory = TempDir::new().expect("temp dir");
+    let secrets = directory.path().join("secrets.toml");
+    let expires_at: Timestamp = "2026-12-01T00:00:00Z".parse().expect("timestamp");
+
+    let path = write_managed(
+        &secrets,
+        "qianwen-personal",
+        "managed-access-token",
+        Some(expires_at),
+        Some("user-1"),
+    )
+    .expect("the managed credential writes");
+    assert_eq!(
+        path,
+        directory
+            .path()
+            .join("credentials")
+            .join("qianwen-personal.json")
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the token file is readable by its owner only");
+    }
+
+    let credential = CredentialRef {
+        kind: CredentialKind::Managed,
+        name: Some("qianwen-personal".to_string()),
+    };
+    let stored = read(&credential, &secrets).expect("the managed credential reads");
+    assert_eq!(stored.access_token.as_deref(), Some("managed-access-token"));
+    assert_eq!(stored.account_id.as_deref(), Some("user-1"));
+    assert_eq!(stored.expires_at, Some(expires_at));
+
+    let before = "2026-11-30T00:00:00Z".parse().expect("timestamp");
+    let resolved = resolve(&credential, &secrets, before).expect("not expired yet");
+    assert_eq!(resolved.expires_at, Some(expires_at));
+
+    let after: Timestamp = "2026-12-02T00:00:00Z".parse().expect("timestamp");
+    let failure = resolve(&credential, &secrets, after).expect_err("expired");
+    assert_eq!(failure.status, quorgi_core::domain::Status::Unauthenticated);
+    assert!(
+        failure.message.contains("quorgi auth login"),
+        "{}",
+        failure.message
+    );
+}
+
+#[test]
+fn a_managed_name_cannot_escape_its_directory() {
+    let directory = TempDir::new().expect("temp dir");
+    let secrets = directory.path().join("secrets.toml");
+
+    for name in ["../qianwen", "a/b", ".hidden", "..", "."] {
+        let credential = CredentialRef {
+            kind: CredentialKind::Managed,
+            name: Some(name.to_string()),
+        };
+        assert!(
+            managed_path(&credential, &secrets).is_err(),
+            "{name} must not be a managed credential name"
+        );
+    }
+}
+
+#[test]
+fn a_plaintext_cli_file_carries_a_root_access_token_and_expiry() {
+    let directory = TempDir::new().expect("temp dir");
+    let path = directory.path().join("credentials");
+    std::fs::write(
+        &path,
+        r#"{"access_token":"plaintext-token","expires_at":"2026-12-01T00:00:00Z","user":{"aliyunId":"user-1"}}"#,
+    )
+    .expect("write the CLI's plaintext fallback");
+
+    let credential = CredentialRef {
+        kind: CredentialKind::File,
+        name: Some(path.display().to_string()),
+    };
+    let stored = read(&credential, Path::new("/nonexistent/secrets.toml")).expect("reads");
+
+    assert_eq!(stored.access_token.as_deref(), Some("plaintext-token"));
+    assert_eq!(
+        stored.expires_at,
+        Some("2026-12-01T00:00:00Z".parse().expect("timestamp"))
+    );
 }

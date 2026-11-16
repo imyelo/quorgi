@@ -287,6 +287,7 @@ fn credential() -> ResolvedCredential {
     ResolvedCredential {
         access_token: Some(API_KEY.to_string()),
         account_id: None,
+        expires_at: None,
     }
 }
 
@@ -432,6 +433,7 @@ fn a_missing_or_blank_key_is_misconfigured_before_any_request() {
     let none = ResolvedCredential {
         access_token: None,
         account_id: None,
+        expires_at: None,
     };
     let failure = refresh_with(&account, &none, &wire).expect_err("no key");
     assert_eq!(failure.status, Status::Misconfigured);
@@ -442,6 +444,7 @@ fn a_missing_or_blank_key_is_misconfigured_before_any_request() {
         let credential = ResolvedCredential {
             access_token: Some(blank.to_string()),
             account_id: None,
+            expires_at: None,
         };
         let wire = Site::load("newapi-ok").wire(SITE_A);
         let failure = refresh_with(&account, &credential, &wire).expect_err("blank key");
@@ -581,6 +584,7 @@ fn the_user_id_comes_from_the_account_option_then_from_the_credential() {
     let credential = ResolvedCredential {
         access_token: Some(API_KEY.to_string()),
         account_id: Some("99".to_string()),
+        expires_at: None,
     };
     refresh_with(&account, &credential, &wire).expect("healthy body");
     assert_eq!(wire.requests()[0].header_value("New-Api-User"), Some("7"));

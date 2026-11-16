@@ -54,6 +54,8 @@ fn kind_name(kind: CredentialKind) -> &'static str {
         CredentialKind::Env => "env",
         CredentialKind::Secret => "secret",
         CredentialKind::File => "file",
+        CredentialKind::Keychain => "keychain",
+        CredentialKind::Managed => "managed",
         CredentialKind::None => "none",
     }
 }

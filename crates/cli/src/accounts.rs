@@ -36,7 +36,7 @@ use quorgi_providers as providers;
 use quorgi_providers::discover::{self, Availability, Context};
 use quorgi_providers::http::ReqwestClient;
 
-const USAGE: &str = "usage: quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [--label <label>] [--credential-kind env|secret|file|none] [--credential-name <name>] [--option key=value]...\n       quorgi accounts discover [--json]";
+const USAGE: &str = "usage: quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [--label <label>] [--credential-kind env|secret|file|keychain|managed|none] [--credential-name <name>] [--option key=value]...\n       quorgi accounts discover [--json]";
 
 /// Where discovery looks for the local magpie service unless told otherwise.
 const MAGPIE_URL_VAR: &str = "QUORGI_MAGPIE_URL";
@@ -194,11 +194,15 @@ fn add(arguments: impl Iterator<Item = String>) -> ExitCode {
         "env" => CredentialKind::Env,
         "secret" => CredentialKind::Secret,
         "file" => CredentialKind::File,
+        "keychain" => CredentialKind::Keychain,
+        "managed" => CredentialKind::Managed,
         "none" => CredentialKind::None,
         other => {
             return refuse(
                 "--credential-kind",
-                &format!("\"{other}\" is not a kind; expected one of: env, secret, file, none"),
+                &format!(
+                    "\"{other}\" is not a kind; expected one of: env, secret, file, keychain, managed, none"
+                ),
             );
         }
     };
@@ -279,6 +283,14 @@ fn add(arguments: impl Iterator<Item = String>) -> ExitCode {
         }
         CredentialKind::File => println!(
             "credential: file {}; quorgi reads it and never writes it",
+            name.as_deref().unwrap_or_default()
+        ),
+        CredentialKind::Keychain => println!(
+            "credential: keychain {}; quorgi reads it from the OS keychain",
+            name.as_deref().unwrap_or_default()
+        ),
+        CredentialKind::Managed => println!(
+            "credential: managed {}; run `quorgi auth login {id}` to obtain it",
             name.as_deref().unwrap_or_default()
         ),
         CredentialKind::None => {
@@ -418,6 +430,48 @@ fn credential_name(kind: CredentialKind, name: Option<String>) -> Result<Option<
             })?;
             if name.trim().is_empty() {
                 return Err(refuse("--credential-name", "a file path must not be empty"));
+            }
+            Ok(Some(name))
+        }
+        CredentialKind::Keychain => {
+            let name = name.ok_or_else(|| {
+                refuse(
+                    "--credential-name",
+                    "is required when --credential-kind is keychain (service/account)",
+                )
+            })?;
+            let Some((service, account)) = name.rsplit_once('/') else {
+                return Err(refuse(
+                    "--credential-name",
+                    "a keychain entry is named `service/account`",
+                ));
+            };
+            if service.trim().is_empty() || account.trim().is_empty() {
+                return Err(refuse(
+                    "--credential-name",
+                    "a keychain entry is named `service/account`, with both parts non-empty",
+                ));
+            }
+            Ok(Some(name))
+        }
+        CredentialKind::Managed => {
+            let name = name.ok_or_else(|| {
+                refuse(
+                    "--credential-name",
+                    "is required when --credential-kind is managed",
+                )
+            })?;
+            if name.trim().is_empty()
+                || name == "."
+                || name == ".."
+                || name.starts_with('.')
+                || name.contains('/')
+                || name.contains('\\')
+            {
+                return Err(refuse(
+                    "--credential-name",
+                    "a managed credential name is one file-name component, not a path",
+                ));
             }
             Ok(Some(name))
         }

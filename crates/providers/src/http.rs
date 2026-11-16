@@ -10,6 +10,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpMethod {
     Get,
+    Post,
 }
 
 /// One request, fully built by an adapter.
@@ -18,6 +19,9 @@ pub struct HttpRequest {
     pub method: HttpMethod,
     pub url: String,
     pub headers: Vec<(String, String)>,
+    /// A request body, already encoded. `None` is a bodyless request, which is every
+    /// GET this build sends and a POST a provider asked for without one.
+    pub body: Option<Vec<u8>>,
 }
 
 impl HttpRequest {
@@ -26,6 +30,16 @@ impl HttpRequest {
             method: HttpMethod::Get,
             url: url.into(),
             headers: Vec::new(),
+            body: None,
+        }
+    }
+
+    pub fn post(url: impl Into<String>, body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            method: HttpMethod::Post,
+            url: url.into(),
+            headers: Vec::new(),
+            body: Some(body.into()),
         }
     }
 
@@ -103,11 +117,15 @@ impl HttpClient for ReqwestClient {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, HttpError> {
         let method = match request.method {
             HttpMethod::Get => reqwest::Method::GET,
+            HttpMethod::Post => reqwest::Method::POST,
         };
 
         let mut builder = self.client.request(method, &request.url);
         for (name, value) in &request.headers {
             builder = builder.header(name, value);
+        }
+        if let Some(body) = &request.body {
+            builder = builder.body(body.clone());
         }
 
         let response = builder.send().map_err(|error| {

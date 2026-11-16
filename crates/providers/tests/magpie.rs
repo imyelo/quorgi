@@ -843,6 +843,7 @@ fn a_configured_credential_does_not_error_and_is_not_sent() {
     let credential = ResolvedCredential {
         access_token: Some("redacted-magpie-gateway-key".to_string()),
         account_id: None,
+        expires_at: None,
     };
     let account = account(Some("zai/plan"));
     let replay = Replay::new(vec![Ok(HttpResponse::new(200, recorded_body()))]);

@@ -16,7 +16,12 @@
 //! what makes a failure fixable (C24). No diagnostic quotes a value or any other part
 //! of a file's content.
 
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use wait_timeout::ChildExt;
 
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -34,6 +39,8 @@ use crate::domain::{CredentialKind, CredentialRef, Failure};
 pub struct ResolvedCredential {
     pub access_token: Option<String>,
     pub account_id: Option<String>,
+    /// The expiry the credential source states, when it states one.
+    pub expires_at: Option<Timestamp>,
 }
 
 /// What one credential source holds, before expiry is judged.
@@ -46,6 +53,8 @@ pub struct ResolvedCredential {
 pub struct StoredCredential {
     pub access_token: Option<String>,
     pub account_id: Option<String>,
+    /// The expiry the credential source states, when it states one.
+    pub expires_at: Option<Timestamp>,
 }
 
 /// Reads one account's credential source without judging expiry.
@@ -58,6 +67,8 @@ pub fn read(credential: &CredentialRef, secrets_file: &Path) -> Result<StoredCre
         CredentialKind::File => read_file(credential),
         CredentialKind::Env => read_env(credential),
         CredentialKind::Secret => read_secret(credential, secrets_file),
+        CredentialKind::Keychain => read_keychain(credential),
+        CredentialKind::Managed => read_managed(credential, secrets_file),
         CredentialKind::None => Ok(StoredCredential::default()),
     }
 }
@@ -73,6 +84,15 @@ pub fn resolve(
 ) -> Result<ResolvedCredential, Failure> {
     let stored = read(credential, secrets_file)?;
 
+    if let Some(expires_at) = stored.expires_at
+        && expires_at <= now
+    {
+        return Err(Failure::unauthenticated(expired_message(
+            credential,
+            secrets_file,
+        )));
+    }
+
     if let Some(token) = stored.access_token.as_deref()
         && jwt_expired(token, now)
     {
@@ -85,6 +105,7 @@ pub fn resolve(
     Ok(ResolvedCredential {
         access_token: stored.access_token,
         account_id: stored.account_id,
+        expires_at: stored.expires_at,
     })
 }
 
@@ -99,6 +120,14 @@ fn expired_message(credential: &CredentialRef, secrets_file: &Path) -> String {
         CredentialKind::Secret => {
             format!("access token in {} is expired", secrets_file.display())
         }
+        CredentialKind::Keychain => format!(
+            "the keychain entry {} holds an expired access token; run the owning tool's login again",
+            credential.name.as_deref().unwrap_or("<unnamed>")
+        ),
+        CredentialKind::Managed => format!(
+            "the managed credential {} is expired; run `quorgi auth login` for the account that uses it",
+            credential.name.as_deref().unwrap_or("<unnamed>")
+        ),
         CredentialKind::None => "access token is expired".to_string(),
     }
 }
@@ -121,6 +150,7 @@ fn read_file(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
     let tokens = file.tokens.unwrap_or_default();
     let access_token = tokens
         .access_token
+        .or(file.access_token)
         .filter(|token| !token.trim().is_empty())
         .ok_or_else(|| {
             Failure::misconfigured(format!("credential file {path} has no access token"))
@@ -128,8 +158,346 @@ fn read_file(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
 
     Ok(StoredCredential {
         access_token: Some(access_token),
-        account_id: tokens.account_id.filter(|id| !id.trim().is_empty()),
+        account_id: tokens
+            .account_id
+            .or(file.account_id)
+            .filter(|id| !id.trim().is_empty()),
+        expires_at: parse_expiry(tokens.expires_at.as_deref().or(file.expires_at.as_deref())),
     })
+}
+
+/// One keychain entry's value: JSON with an access token, or the token itself.
+///
+/// The official `qianwen` CLI writes `{access_token, expires_at, user}`; a raw token
+/// is accepted so a keychain entry written by another tool still works. The value is
+/// never quoted in a diagnostic.
+fn read_keychain(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
+    let (service, account) = keychain_parts(credential)?;
+    let output = keychain_output(service, account)?;
+    let text = String::from_utf8(output).map_err(|_| {
+        Failure::misconfigured(format!(
+            "keychain entry {}/{} is not valid UTF-8",
+            service, account
+        ))
+    })?;
+
+    parse_keychain_value(&text, credential)
+}
+
+/// The `service/account` parts of a keychain credential's name.
+fn keychain_parts(credential: &CredentialRef) -> Result<(&str, &str), Failure> {
+    let Some(name) = credential.name.as_deref() else {
+        return Err(Failure::misconfigured(
+            "keychain credential name is not configured (expected `service/account`)",
+        ));
+    };
+    let Some((service, account)) = name.rsplit_once('/') else {
+        return Err(Failure::misconfigured(format!(
+            "keychain credential \"{name}\" is not `service/account`"
+        )));
+    };
+    let service = service.trim();
+    let account = account.trim();
+    if service.is_empty() || account.is_empty() {
+        return Err(Failure::misconfigured(format!(
+            "keychain credential \"{name}\" is not `service/account`"
+        )));
+    }
+
+    Ok((service, account))
+}
+
+/// A keychain reader that never blocks a refresh for more than five seconds.
+///
+/// The official CLI uses the same bound for its own keychain calls. A locked or
+/// unresponsive keychain must become a diagnostic, not a hung `get`.
+const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn run_keychain(mut command: Command, entry: &str, platform: &str) -> Result<Vec<u8>, Failure> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| {
+        Failure::misconfigured(format!(
+            "cannot run the {platform} keychain reader: {}",
+            error.kind()
+        ))
+    })?;
+
+    let status = child.wait_timeout(KEYCHAIN_TIMEOUT).map_err(|error| {
+        Failure::misconfigured(format!(
+            "cannot wait for the {platform} keychain reader: {}",
+            error.kind()
+        ))
+    })?;
+
+    match status {
+        Some(status) => {
+            let mut stdout = Vec::new();
+            if let Some(mut stream) = child.stdout.take() {
+                let _ = stream.read_to_end(&mut stdout);
+            }
+            if !status.success() {
+                return Err(Failure::misconfigured(format!(
+                    "the keychain has no readable entry for {entry}; is the owning tool logged in?"
+                )));
+            }
+            Ok(stdout)
+        }
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(Failure::misconfigured(format!(
+                "the {platform} keychain reader did not answer within five seconds; unlock the keychain or run the owning tool's login again"
+            )))
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn keychain_output(service: &str, account: &str) -> Result<Vec<u8>, Failure> {
+    let mut command = Command::new("security");
+    command.args(["find-generic-password", "-s", service, "-a", account, "-w"]);
+
+    run_keychain(command, &format!("{service}/{account}"), "macOS")
+}
+
+#[cfg(target_os = "linux")]
+fn keychain_output(service: &str, account: &str) -> Result<Vec<u8>, Failure> {
+    let mut command = Command::new("secret-tool");
+    command.args(["lookup", "service", service, "account", account]);
+
+    run_keychain(command, &format!("{service}/{account}"), "Linux")
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn keychain_output(_service: &str, _account: &str) -> Result<Vec<u8>, Failure> {
+    Err(Failure::misconfigured(
+        "keychain credentials are not supported on this platform; use kind = \"managed\"",
+    ))
+}
+
+/// A keychain value as a credential: JSON with `access_token`, or the raw token.
+fn parse_keychain_value(
+    text: &str,
+    credential: &CredentialRef,
+) -> Result<StoredCredential, Failure> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(Failure::misconfigured(
+            "the keychain entry is empty; is the owning tool logged in?",
+        ));
+    }
+
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Ok(StoredCredential {
+            access_token: Some(text.to_string()),
+            account_id: None,
+            expires_at: None,
+        });
+    };
+
+    let access_token = value
+        .get("access_token")
+        .or_else(|| {
+            value
+                .get("tokens")
+                .and_then(|tokens| tokens.get("access_token"))
+        })
+        .and_then(scalar_text)
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| {
+            Failure::misconfigured(format!(
+                "the keychain entry {} holds no access token",
+                credential.name.as_deref().unwrap_or("<unnamed>")
+            ))
+        })?;
+
+    let expires_at = value
+        .get("expires_at")
+        .or_else(|| {
+            value
+                .get("tokens")
+                .and_then(|tokens| tokens.get("expires_at"))
+        })
+        .and_then(scalar_text);
+    let account_id = value
+        .get("account_id")
+        .or_else(|| {
+            value
+                .get("tokens")
+                .and_then(|tokens| tokens.get("account_id"))
+        })
+        .or_else(|| value.get("user").and_then(|user| user.get("aliyunId")))
+        .or_else(|| value.get("user").and_then(|user| user.get("id")))
+        .and_then(scalar_text)
+        .filter(|id| !id.trim().is_empty());
+
+    Ok(StoredCredential {
+        access_token: Some(access_token),
+        account_id,
+        expires_at: parse_expiry(expires_at.as_deref()),
+    })
+}
+
+/// A managed credential: the file quorgi writes after its own login.
+///
+/// The file lives beside `secrets.toml`, under `credentials/<name>.json`, and is
+/// created with mode 0600. Its `expires_at` is judged by [`resolve`], so an expired
+/// managed credential never becomes a request.
+fn read_managed(
+    credential: &CredentialRef,
+    secrets_file: &Path,
+) -> Result<StoredCredential, Failure> {
+    let path = managed_path(credential, secrets_file)?;
+    let text = std::fs::read_to_string(&path).map_err(|error| {
+        Failure::misconfigured(format!(
+            "cannot read managed credential {}: {}",
+            path.display(),
+            error.kind()
+        ))
+    })?;
+
+    let file: ManagedFile = serde_json::from_str(&text).map_err(|_| {
+        Failure::misconfigured(format!(
+            "cannot parse managed credential {}",
+            path.display()
+        ))
+    })?;
+
+    let access_token = file
+        .access_token
+        .filter(|token| !token.trim().is_empty())
+        .ok_or_else(|| {
+            Failure::misconfigured(format!(
+                "managed credential {} has no access token",
+                path.display()
+            ))
+        })?;
+
+    Ok(StoredCredential {
+        access_token: Some(access_token),
+        account_id: file
+            .account_id
+            .or_else(|| file.user.as_ref().and_then(user_id)),
+        expires_at: parse_expiry(file.expires_at.as_deref()),
+    })
+}
+
+/// The path of a managed credential, checked so a name cannot escape its directory.
+///
+/// Public because the login command and a diagnosis both need to name the file.
+pub fn managed_path(credential: &CredentialRef, secrets_file: &Path) -> Result<PathBuf, Failure> {
+    let name = credential
+        .name
+        .as_deref()
+        .ok_or_else(|| Failure::misconfigured("managed credential name is not configured"))?;
+    validate_managed_name(name)?;
+
+    let directory = secrets_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(directory.join("credentials").join(format!("{name}.json")))
+}
+
+fn validate_managed_name(name: &str) -> Result<(), Failure> {
+    let name = name.trim();
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+    {
+        return Err(Failure::misconfigured(format!(
+            "managed credential name \"{name}\" must be one file-name component"
+        )));
+    }
+    Ok(())
+}
+
+/// Writes a managed credential for `name`, atomically and readable by its owner only.
+///
+/// The login command is the only caller. It never writes a token it did not obtain
+/// itself; core still never refreshes a credential another tool owns (ADR-0001).
+pub fn write_managed(
+    secrets_file: &Path,
+    name: &str,
+    access_token: &str,
+    expires_at: Option<Timestamp>,
+    account_id: Option<&str>,
+) -> Result<PathBuf, Failure> {
+    validate_managed_name(name)?;
+    let directory = secrets_file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("credentials");
+
+    std::fs::create_dir_all(&directory).map_err(|error| {
+        Failure::misconfigured(format!(
+            "cannot create the managed credential directory {}: {}",
+            directory.display(),
+            error.kind()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut object = serde_json::Map::new();
+    object.insert(
+        "access_token".to_string(),
+        serde_json::Value::String(access_token.to_string()),
+    );
+    if let Some(expires_at) = expires_at {
+        object.insert(
+            "expires_at".to_string(),
+            serde_json::Value::String(expires_at.to_string()),
+        );
+    }
+    if let Some(account_id) = account_id.filter(|id| !id.trim().is_empty()) {
+        object.insert(
+            "account_id".to_string(),
+            serde_json::Value::String(account_id.to_string()),
+        );
+    }
+    let text = serde_json::to_string_pretty(&serde_json::Value::Object(object))
+        .expect("a managed credential is serialisable");
+
+    let file_name = format!("{name}.json");
+    crate::atomic::write_private(&directory, &file_name, text.as_bytes()).map_err(|error| {
+        Failure::misconfigured(format!(
+            "cannot write managed credential {}: {}",
+            directory.join(&file_name).display(),
+            error.kind()
+        ))
+    })?;
+
+    Ok(directory.join(file_name))
+}
+
+fn parse_expiry(text: Option<&str>) -> Option<Timestamp> {
+    text.map(str::trim)
+        .filter(|text| !text.is_empty())
+        .and_then(|text| text.parse().ok())
+}
+
+fn scalar_text(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(text) => Some(text.trim().to_string()),
+        serde_json::Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn user_id(value: &serde_json::Value) -> Option<String> {
+    value
+        .get("aliyunId")
+        .or_else(|| value.get("id"))
+        .and_then(scalar_text)
+        .filter(|id| !id.trim().is_empty())
 }
 
 fn read_env(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
@@ -150,6 +518,7 @@ fn read_env(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
     Ok(StoredCredential {
         access_token: Some(access_token),
         account_id: None,
+        expires_at: None,
     })
 }
 
@@ -171,6 +540,7 @@ fn read_secret(
     Ok(StoredCredential {
         access_token: Some(secret_value(secrets_file, name)?),
         account_id: None,
+        expires_at: None,
     })
 }
 
@@ -203,12 +573,25 @@ fn secret_value(secrets_file: &Path, name: &str) -> Result<String, Failure> {
 #[derive(Debug, Default, Deserialize)]
 struct AuthFile {
     tokens: Option<AuthTokens>,
+    /// The qianwen CLI's plaintext fallback writes the token at the root.
+    access_token: Option<String>,
+    account_id: Option<String>,
+    expires_at: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct AuthTokens {
     access_token: Option<String>,
     account_id: Option<String>,
+    expires_at: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ManagedFile {
+    access_token: Option<String>,
+    expires_at: Option<String>,
+    account_id: Option<String>,
+    user: Option<serde_json::Value>,
 }
 
 /// An expired JWT is `unauthenticated`; anything that is not a JWT cannot be judged.
@@ -269,7 +652,7 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64url_decode, expiry, jwt_expired, read};
+    use super::{base64url_decode, expiry, jwt_expired, parse_keychain_value, read};
     use crate::domain::{CredentialKind, CredentialRef};
     use jiff::Timestamp;
 
@@ -352,6 +735,54 @@ mod tests {
         assert_eq!(
             base64url_decode(&base64url_encode(b"{\"exp\":123}")),
             Some(b"{\"exp\":123}".to_vec())
+        );
+    }
+    #[test]
+    fn a_keychain_json_value_carries_the_token_and_its_expiry() {
+        let credential = CredentialRef {
+            kind: CredentialKind::Keychain,
+            name: Some("qianwen-cli/cli_credentials".to_string()),
+        };
+        let value = r#"{"access_token":"keychain-token","expires_at":"2026-12-01T00:00:00Z","user":{"aliyunId":"user-1"}}"#;
+
+        let stored = parse_keychain_value(value, &credential).expect("the JSON reads");
+
+        assert_eq!(stored.access_token.as_deref(), Some("keychain-token"));
+        assert_eq!(stored.account_id.as_deref(), Some("user-1"));
+        assert_eq!(
+            stored.expires_at,
+            Some("2026-12-01T00:00:00Z".parse().expect("timestamp"))
+        );
+    }
+
+    #[test]
+    fn a_raw_keychain_value_is_the_token() {
+        let credential = CredentialRef {
+            kind: CredentialKind::Keychain,
+            name: Some("some-tool/default".to_string()),
+        };
+
+        let stored = parse_keychain_value("raw-token\n", &credential).expect("raw values read");
+
+        assert_eq!(stored.access_token.as_deref(), Some("raw-token"));
+        assert_eq!(stored.expires_at, None);
+    }
+
+    #[test]
+    fn a_keychain_json_without_a_token_is_misconfigured() {
+        let credential = CredentialRef {
+            kind: CredentialKind::Keychain,
+            name: Some("qianwen-cli/cli_credentials".to_string()),
+        };
+
+        let failure = parse_keychain_value(r#"{"expires_at":"2026-12-01T00:00:00Z"}"#, &credential)
+            .expect_err("no token");
+
+        assert_eq!(failure.status, crate::domain::Status::Misconfigured);
+        assert!(
+            failure.message.contains("no access token"),
+            "{}",
+            failure.message
         );
     }
 }

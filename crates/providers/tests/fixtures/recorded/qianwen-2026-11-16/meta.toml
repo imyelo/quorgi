@@ -1,0 +1,10 @@
+# A real capture, not a design example. Recorded with no credential at all.
+synthetic = false
+recorded = true
+recorded_on = "2026-11-16"
+source = "two live POSTs from this machine: the mint at https://cli.qianwenai.com/data/v2/api.json with no Authorization header, and the console gateway at https://cs-data.qianwenai.com/cli/api.json with a deliberately bogus Bearer token. Both bodies are byte-for-byte what the services sent; only the long request ids are kept as they arrived."
+request_header = "none on the mint; Authorization: Bearer <bogus> on the gateway"
+http_status = 200
+redaction = "none required: no key, account id, email or token appears; the api field is the public dispatch string"
+note = "These are the two failure shapes, not a success capture. The mint answers HTTP 200 with successResponse=false and code=ConsoleNeedLogin; the gateway answers HTTP 200 with successResponse=true but data.success=false and errorCode=BailianGateway.Login.NotLogined. Both must classify as unauthenticated; the adapter's success-shape fixtures are synthetic because no Qianwen account exists on this machine"
+referenced_by = ["QW-01", "QW-02"]

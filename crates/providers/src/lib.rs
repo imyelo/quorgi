@@ -73,7 +73,7 @@ macro_rules! registry {
     };
 }
 
-registry!(codex, zai, opencode_go, minimax, newapi, magpie);
+registry!(codex, zai, opencode_go, minimax, newapi, magpie, qianwen);
 
 /// The registry entry for one id, if this build registers it.
 fn registration(id: &str) -> Option<&'static Registration> {
@@ -155,6 +155,7 @@ pub mod magpie;
 pub mod minimax;
 pub mod newapi;
 pub mod opencode_go;
+pub mod qianwen;
 pub mod zai;
 
 #[cfg(test)]
@@ -162,8 +163,16 @@ mod tests {
     use super::{PROVIDER_IDS, limits};
     use quorgi_core::config::ProviderConfig;
 
-    /// The five ids this ticket adds, plus the one adapter that was already here.
-    const EXPECTED: &[&str] = &["codex", "zai", "opencode-go", "minimax", "newapi", "magpie"];
+    /// The ids this build registers, in registry order.
+    const EXPECTED: &[&str] = &[
+        "codex",
+        "zai",
+        "opencode-go",
+        "minimax",
+        "newapi",
+        "magpie",
+        "qianwen",
+    ];
 
     #[test]
     fn the_id_list_is_the_registry_in_order() {

@@ -392,6 +392,7 @@ fn a_missing_or_blank_key_is_misconfigured_before_any_request() {
         let credential = ResolvedCredential {
             access_token: Some(blank.to_string()),
             account_id: None,
+            expires_at: None,
         };
         let replay = scenario.replay();
         let context = FetchContext {

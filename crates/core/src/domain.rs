@@ -88,6 +88,10 @@ pub enum CredentialKind {
     Secret,
     /// An explicitly named external file, read only.
     File,
+    /// An entry the operating system's keychain, named `service/account`.
+    Keychain,
+    /// A credential quorgi obtained itself and stores under its config directory.
+    Managed,
     /// No secret: the provider is queried anonymously.
     None,
 }
@@ -95,7 +99,8 @@ pub enum CredentialKind {
 #[derive(Debug, Clone)]
 pub struct CredentialRef {
     pub kind: CredentialKind,
-    /// Variable name, secret key or file path. Absent only for [`CredentialKind::None`].
+    /// Variable name, secret key, file path, keychain `service/account`, or managed
+    /// credential name. Absent only for [`CredentialKind::None`].
     pub name: Option<String>,
 }
 

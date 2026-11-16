@@ -483,6 +483,8 @@ fn kind_name(kind: CredentialKind) -> &'static str {
         CredentialKind::Env => "env",
         CredentialKind::Secret => "secret",
         CredentialKind::File => "file",
+        CredentialKind::Keychain => "keychain",
+        CredentialKind::Managed => "managed",
         CredentialKind::None => "none",
     }
 }
@@ -1159,6 +1161,8 @@ fn parse_credential(
         "env" => CredentialKind::Env,
         "secret" => CredentialKind::Secret,
         "file" => CredentialKind::File,
+        "keychain" => CredentialKind::Keychain,
+        "managed" => CredentialKind::Managed,
         "none" => CredentialKind::None,
         other => {
             let kind_span = credential.get("kind").and_then(item_span).or(span);
@@ -1168,7 +1172,7 @@ fn parse_credential(
                 &field("kind"),
                 kind_span,
                 format!(
-                    "unknown credential kind \"{other}\"; expected one of: env, secret, file, none"
+                    "unknown credential kind \"{other}\"; expected one of: env, secret, file, keychain, managed, none"
                 ),
             ));
         }
@@ -1191,6 +1195,41 @@ fn parse_credential(
             ));
         }
     };
+
+    if kind == CredentialKind::Keychain {
+        let valid = name.rsplit_once('/').is_some_and(|(service, account)| {
+            !service.trim().is_empty() && !account.trim().is_empty()
+        });
+        if !valid {
+            let name_span = credential.get("name").and_then(item_span).or(span);
+            return Err(invalid(
+                text,
+                path,
+                &field("name"),
+                name_span,
+                "a keychain entry is named `service/account`, with both parts non-empty",
+            ));
+        }
+    }
+
+    if kind == CredentialKind::Managed {
+        let invalid_name = name.trim().is_empty()
+            || name == "."
+            || name == ".."
+            || name.starts_with('.')
+            || name.contains('/')
+            || name.contains('\\');
+        if invalid_name {
+            let name_span = credential.get("name").and_then(item_span).or(span);
+            return Err(invalid(
+                text,
+                path,
+                &field("name"),
+                name_span,
+                "a managed credential name is one file-name component, not a path",
+            ));
+        }
+    }
 
     Ok(CredentialRef {
         kind,
@@ -1316,7 +1355,7 @@ provider = "codex"
     }
 
     #[test]
-    fn all_four_credential_kinds_parse() {
+    fn every_credential_kind_parses() {
         let text = r#"
 [[accounts]]
 id = "a"
@@ -1337,6 +1376,16 @@ credential = { kind = "file", name = "/tmp/auth.json" }
 id = "d"
 provider = "codex"
 credential = { kind = "none" }
+
+[[accounts]]
+id = "e"
+provider = "codex"
+credential = { kind = "keychain", name = "qianwen-cli/cli_credentials" }
+
+[[accounts]]
+id = "f"
+provider = "codex"
+credential = { kind = "managed", name = "qianwen-personal" }
 "#;
 
         let config = parse(text, config_path(), PROVIDERS).expect("valid config");
@@ -1353,6 +1402,8 @@ credential = { kind = "none" }
                 CredentialKind::Secret,
                 CredentialKind::File,
                 CredentialKind::None,
+                CredentialKind::Keychain,
+                CredentialKind::Managed,
             ]
         );
         assert_eq!(
@@ -1392,6 +1443,35 @@ credential = { kind = "none" }
         assert_eq!(error.line, 4);
         assert_eq!(error.field, "accounts[0].credential.name");
         assert!(error.detail.contains("file"), "{}", error.detail);
+    }
+
+    #[test]
+    fn a_keychain_name_must_be_service_slash_account() {
+        let text = r#"
+[[accounts]]
+id = "a"
+provider = "codex"
+credential = { kind = "keychain", name = "qianwen-cli" }
+"#;
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("no account part");
+        let message = error.to_string();
+
+        assert!(message.contains("service/account"), "{message}");
+    }
+
+    #[test]
+    fn a_managed_name_must_be_one_file_name_component() {
+        for name in ["../qianwen", "a/b", ".hidden"] {
+            let text = format!(
+                "[[accounts]]\nid = \"a\"\nprovider = \"codex\"\ncredential = {{ kind = \"managed\", name = \"{name}\" }}\n"
+            );
+
+            let error = parse(&text, config_path(), PROVIDERS).expect_err("a path is not a name");
+            let message = error.to_string();
+
+            assert!(message.contains("one file-name component"), "{message}");
+        }
     }
 
     #[test]

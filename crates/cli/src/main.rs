@@ -18,8 +18,12 @@
 //!
 //! `doctor` is the exception: it diagnoses the same files without opening a socket,
 //! and `setup` installs the tab bar and the popup plugin into Herdr.
+//!
+//! `auth login` is the only command that obtains a credential instead of reading one:
+//! it runs the provider's device flow and writes a managed credential (ADR-0006).
 
 mod accounts;
+mod auth;
 mod doctor;
 mod ledger;
 mod pane;
@@ -50,7 +54,7 @@ use quorgi_core::trigger;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch};
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -72,6 +76,7 @@ fn main() -> ExitCode {
         }
         "tabbar" => tabbar(arguments),
         "accounts" => accounts::run(arguments),
+        "auth" => auth::run(arguments),
         "setup" => setup(arguments),
         "doctor" => doctor::run(arguments),
         "help" | "--help" | "-h" => {

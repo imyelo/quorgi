@@ -4,7 +4,7 @@
 //! "please make an account". No function here writes a file, and the CLI turns a
 //! candidate into configuration only when a person runs `accounts add` (PRD §4.7).
 //!
-//! Two providers can answer in this build:
+//! Three providers can answer in this build:
 //!
 //! - **codex** enumerates `CODEX_HOME` and `~/.codex`, looks for `auth.json` in each,
 //!   canonicalises the path and keeps one candidate per distinct file. Canonicalising
@@ -14,6 +14,9 @@
 //!   candidate per `provider/kind`. The request is allowed because `discover` is an
 //!   explicit command: the tab bar remains the product's only *implicit* query (C1).
 //!   A service that is not running is a per-source `unavailable` note, not an error.
+//! - **qianwen** reports one keychain candidate when the official CLI's `~/.qianwen`
+//!   directory exists. It does not read the keychain entry; the candidate names the
+//!   `qianwen-cli/cli_credentials` item for the user to confirm.
 //!
 //! Every other registered provider answers [`Availability::Unsupported`], so the
 //! command says "not in this build" instead of staying silent.
@@ -34,7 +37,7 @@ use quorgi_core::redact::Redactor;
 
 use crate::common::{endpoint_url, lenient_text};
 use crate::http::{HttpClient, HttpError, HttpRequest, USER_AGENT};
-use crate::{codex, magpie};
+use crate::{codex, magpie, qianwen};
 
 /// Everything discovery can look at. Nothing here is used to write.
 pub struct Context<'a> {
@@ -86,6 +89,7 @@ pub fn discover(provider: &'static str, ctx: &Context<'_>) -> Report {
     match provider {
         codex::ID => codex_homes(ctx),
         magpie::ID => magpie_upstreams(ctx),
+        qianwen::ID => qianwen_cli(ctx),
         _ => Report {
             provider,
             availability: Availability::Unsupported,
@@ -161,6 +165,46 @@ fn codex_id(home: &Path) -> String {
     } else {
         format!("{}-{slug}", codex::ID)
     }
+}
+
+// --- qianwen -----------------------------------------------------------------
+
+/// The official CLI keeps its login under `~/.qianwen` and its credential in the
+/// OS keychain. The directory is the signal; reading the entry is a separate,
+/// explicit step, so discovery can offer it without touching the secret.
+fn qianwen_cli(ctx: &Context<'_>) -> Report {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = ctx;
+        return unavailable(
+            qianwen::ID,
+            "keychain credentials are not supported on this platform; use `quorgi auth login`"
+                .to_string(),
+        );
+    }
+
+    let Some(home) = ctx.home else {
+        return report(qianwen::ID, Vec::new());
+    };
+    let directory = home.join(".qianwen");
+    if !directory.is_dir() {
+        return report(qianwen::ID, Vec::new());
+    }
+
+    report(
+        qianwen::ID,
+        vec![Candidate {
+            provider: qianwen::ID,
+            source: format!(
+                "{} (keychain qianwen-cli/cli_credentials)",
+                directory.display()
+            ),
+            suggested_id: "qianwen-personal".to_string(),
+            credential_kind: CredentialKind::Keychain,
+            credential_name: Some("qianwen-cli/cli_credentials".to_string()),
+            options: Vec::new(),
+        }],
+    )
 }
 
 // --- magpie -------------------------------------------------------------------

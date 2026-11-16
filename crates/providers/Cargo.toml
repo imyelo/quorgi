@@ -7,6 +7,8 @@ rust-version.workspace = true
 
 [dependencies]
 jiff = { workspace = true, features = ["serde"] }
+getrandom = "0.3"
+sha2 = "0.10"
 quorgi-core = { version = "0.1.0", path = "../core" }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
 serde = { workspace = true, features = ["derive"] }
