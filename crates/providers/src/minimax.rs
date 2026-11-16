@@ -47,6 +47,24 @@
 //! all. An absent status is unknown rather than not applicable, and unknown is
 //! rendered.
 //!
+//! # Credits
+//!
+//! MiniMax shows a credit balance in its console, and this endpoint does not carry
+//! one for this account: the 2026-11-14 capture is `base_resp` plus `model_remains`,
+//! and nothing else. Its own `mmx` CLI has no credit call for a plan key either, so
+//! there is no endpoint to ask.
+//!
+//! What this adapter can do is read a credit count when a body happens to carry one:
+//! [`CREDIT_FIELDS`] is tried at the root and under `data`, and a number found there
+//! becomes one [`Balance`] measured in [`Unit::Credits`]. A body without the field
+//! yields no balance, never a zero — "not reported" and "none left" are different
+//! facts. The field name is unverified against a live account; a wrong guess costs one
+//! absent balance, never the windows beside it.
+//!
+//! The `current_*_total_count` and `current_*_usage_count` fields are **not** credits:
+//! they are request counts on the older prompt-metered plans, and they are all zero on
+//! this one while its percentages move.
+//!
 //! # Provider errors
 //!
 //! A non-zero `base_resp.status_code` is the provider's own verdict and outranks
@@ -65,14 +83,16 @@ use std::collections::HashSet;
 use jiff::Timestamp;
 use serde::{Deserialize, Deserializer};
 
-use quorgi_core::domain::{Account, Failure, Observation, Status, Window, WindowKind};
+use quorgi_core::domain::{
+    Account, Balance, Failure, Observation, Status, Unit, Window, WindowKind,
+};
 use quorgi_core::normalise::{dedupe_id, percentages, slug};
 use quorgi_core::redact::Redactor;
 
 use crate::FetchContext;
 use crate::common::{
     base_url_override, classify_status, describe_http_error, endpoint_url, failure_with_snippet,
-    integer_value, lenient_integer, lenient_number, lenient_text, redacted_snippet,
+    integer_value, lenient_integer, lenient_number, lenient_text, number_value, redacted_snippet,
     refusal_message, status_location, timestamp_from_milliseconds, truncate, unavailable,
 };
 use crate::http::{HttpRequest, USER_AGENT};
@@ -177,7 +197,20 @@ fn refresh_from(
         return Err(provider_failure(response.status, &response.body, redactor));
     }
 
-    let parsed: RemainsResponse = match serde_json::from_slice(&response.body) {
+    // The body is read twice: once as a value, so the credit count can be found
+    // wherever it sits, and once as the typed shape the windows come from. Both read
+    // the same bytes, so neither can disagree with the other.
+    let body: serde_json::Value = match serde_json::from_slice(&response.body) {
+        Ok(body) => body,
+        Err(_) => {
+            return Err(unavailable(format!(
+                "provider returned HTTP {} with malformed JSON",
+                response.status
+            )));
+        }
+    };
+    let credits = credits_of(&body);
+    let parsed: RemainsResponse = match serde_json::from_value(body) {
         Ok(parsed) => parsed,
         Err(_) => {
             return Err(unavailable(format!(
@@ -198,7 +231,40 @@ fn refresh_from(
         )));
     };
 
-    Ok(normalise(models))
+    Ok(normalise(models, credits))
+}
+
+/// The field names a credit count has been seen under, in the order they are tried.
+///
+/// `points_balance` is the one a real implementation reads (`steipete/CodexBar`'s
+/// MiniMax provider labels it "MiniMax points balance"); the rest are aliases that
+/// provider accepts beside it. None of them appears in this account's capture, and no
+/// MiniMax documentation names the field, so they are tried and never required.
+const CREDIT_FIELDS: &[&str] = &[
+    "points_balance",
+    "point_balance",
+    "credits_balance",
+    "credit_balance",
+];
+
+/// The account's credit count, when the body carries one.
+///
+/// The capture of this account (2026-11-14) has no such field: MiniMax shows credits
+/// in its console, and its own `mmx` CLI has no credit call for a plan key. A body
+/// that carries none therefore yields no balance — never a zero, which would claim the
+/// account had spent everything it never had.
+fn credits_of(body: &serde_json::Value) -> Option<f64> {
+    let wrapped = body.get("data");
+    // The field sits at the root of the capture's flat body; a wrapped body is tried
+    // too because the provider has answered both ways on its own endpoints.
+    [Some(body), wrapped]
+        .into_iter()
+        .flatten()
+        .find_map(|scope| {
+            CREDIT_FIELDS
+                .iter()
+                .find_map(|name| scope.get(*name).and_then(number_value))
+        })
 }
 
 /// The failure of a refresh that outlived every attempt.
@@ -391,7 +457,7 @@ struct Span {
     remaining_percent: Option<f64>,
 }
 
-fn normalise(models: Vec<ModelRemains>) -> Observation {
+fn normalise(models: Vec<ModelRemains>, credits: Option<f64>) -> Observation {
     let mut used_ids = HashSet::new();
     let windows: Vec<Window> = models
         .iter()
@@ -403,6 +469,15 @@ fn normalise(models: Vec<ModelRemains>) -> Observation {
         // that name is already on every window.
         plan: None,
         windows,
+        // Credits are a count, not money: one number for the whole account, and only
+        // when the body stated one.
+        balances: credits
+            .map(|value| Balance {
+                value,
+                unit: Unit::Credits,
+            })
+            .into_iter()
+            .collect(),
         ..Observation::default()
     }
 }
@@ -501,7 +576,7 @@ mod tests {
 
     use super::{
         DOMESTIC_BASE_URL, FIVE_HOUR_SECS, INTERNATIONAL_BASE_URL, ModelRemains, REMAINS_PATH,
-        WEEK_SECS, base_urls, host_of, host_role, model_windows,
+        WEEK_SECS, base_urls, credits_of, host_of, host_role, model_windows,
     };
     use crate::common::endpoint_url;
     use quorgi_core::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
@@ -538,6 +613,24 @@ mod tests {
             base_urls(&account(options)),
             vec!["https://minimax.example.com/"]
         );
+    }
+
+    #[test]
+    fn a_credit_count_is_read_wherever_the_body_puts_it() {
+        for (body, expected) in [
+            (r#"{"points_balance":"14000"}"#, Some(14_000.0)),
+            (r#"{"point_balance":0}"#, Some(0.0)),
+            (r#"{"credits_balance":"250.5"}"#, Some(250.5)),
+            (r#"{"data":{"credit_balance":8}}"#, Some(8.0)),
+            (r#"{"model_remains":[]}"#, None),
+            (r#"{"points_balance":null}"#, None),
+            (r#"{"points_balance":"not a number"}"#, None),
+            // The request counts sit beside credits in the same body and are not them.
+            (r#"{"current_interval_total_count":7}"#, None),
+        ] {
+            let body: serde_json::Value = serde_json::from_str(body).expect("json");
+            assert_eq!(credits_of(&body), expected, "{body}");
+        }
     }
 
     #[test]
