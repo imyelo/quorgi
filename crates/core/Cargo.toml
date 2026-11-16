@@ -4,6 +4,7 @@ description = "Domain model, configuration and filesystem layout for quorgi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 jiff.workspace = true

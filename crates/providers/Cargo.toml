@@ -4,6 +4,7 @@ description = "Provider adapters for quorgi"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 jiff = { workspace = true, features = ["serde"] }
