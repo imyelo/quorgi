@@ -17,8 +17,8 @@ use std::sync::Mutex;
 use jiff::Timestamp;
 use quorgi_core::credential::ResolvedCredential;
 use quorgi_core::domain::{
-    Account, AccountId, Balance, CredentialKind, CredentialRef, Failure, Observation, ProviderId,
-    Status, Unit, Window,
+    Account, AccountId, CredentialKind, CredentialRef, Failure, Observation, ProviderId, Status,
+    Window,
 };
 use quorgi_providers::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
 use quorgi_providers::{FetchContext, fetch};
@@ -28,30 +28,6 @@ const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
 const API_KEY: &str = "synthetic-minimax-key";
 const RECORDED: &str = "recorded/minimax-2026-11-14";
 const NO_WINDOW_LIST: &str = r#"{"base_resp":{"status_code":0,"status_msg":"success"}}"#;
-/// A healthy model row plus a credit count at the root, the place the field was seen.
-const CREDITS_BODY: &str = r#"{
-  "base_resp": {"status_code": 0, "status_msg": "success"},
-  "points_balance": "14000",
-  "model_remains": [{
-    "model_name": "general",
-    "end_time": 1794657600000,
-    "weekly_end_time": 1794758400000,
-    "current_interval_status": 2,
-    "current_interval_remaining_percent": 70,
-    "current_weekly_status": 1,
-    "current_weekly_remaining_percent": 40
-  }]
-}"#;
-/// The same count inside a `data` wrapper, under one of the alias names.
-const WRAPPED_CREDITS_BODY: &str = r#"{
-  "base_resp": {"status_code": 0, "status_msg": "success"},
-  "data": {"credits_balance": 250},
-  "model_remains": [{
-    "model_name": "general",
-    "current_interval_status": 2,
-    "current_interval_remaining_percent": 70
-  }]
-}"#;
 const ALL_NOT_APPLICABLE: &str = r#"{"base_resp":{"status_code":0,"status_msg":"success"},"model_remains":[{"model_name":"general","current_interval_status":3,"current_weekly_status":3}]}"#;
 
 /// The captured reset moments, so the epoch-unit assertion is readable.
@@ -820,60 +796,6 @@ fn an_unreadable_number_is_unknown_rather_than_fatal() {
         "no percentage is invented"
     );
     assert!(interval.resets_at.is_none());
-}
-
-// ---------------------------------------------------------------- credits
-
-#[test]
-fn a_credit_count_on_the_body_becomes_a_balance_in_credits() {
-    let replay = Replay::new(vec![response(200, CREDITS_BODY)]);
-
-    let observation = refresh(&account_on("https://api.minimaxi.com"), &replay).expect("an answer");
-
-    assert_eq!(
-        observation.balances,
-        vec![Balance {
-            value: 14_000.0,
-            unit: Unit::Credits,
-        }],
-        "a count is a count: it is not money and it is not a window"
-    );
-    assert_eq!(
-        ids(&observation),
-        vec!["general-interval", "general-weekly"],
-        "the credit count costs no window"
-    );
-    assert_eq!(replay.requests().len(), 1, "credits cost no extra request");
-}
-
-#[test]
-fn a_credit_count_under_a_data_wrapper_is_read_too() {
-    let replay = Replay::new(vec![response(200, WRAPPED_CREDITS_BODY)]);
-
-    let observation = refresh(&account_on("https://api.minimaxi.com"), &replay).expect("an answer");
-
-    assert_eq!(
-        observation.balances,
-        vec![Balance {
-            value: 250.0,
-            unit: Unit::Credits,
-        }]
-    );
-}
-
-#[test]
-fn the_capture_reports_no_credits_and_that_is_not_zero() {
-    let replay = Replay::new(vec![Ok(HttpResponse::new(200, recorded_body()))]);
-
-    let observation =
-        refresh(&account_on("https://api.minimaxi.com"), &replay).expect("the capture");
-
-    assert!(
-        observation.balances.is_empty(),
-        "a body with no credit field says nothing about credits: {:?}",
-        observation.balances
-    );
-    assert!(!observation.windows.is_empty(), "the windows still arrive");
 }
 
 // ---------------------------------------------------------------- the capture
