@@ -85,7 +85,7 @@ macro_rules! registry {
     };
 }
 
-registry!(codex => "CX", zai, opencode_go, minimax, newapi, magpie, qianwen);
+registry!(codex => "CX", zai, opencode_go, minimax, newapi, magpie, qianwen, deepseek);
 
 /// The registry entry for one id, if this build registers it.
 fn registration(id: &str) -> Option<&'static Registration> {
@@ -168,6 +168,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
 mod common;
 
 pub mod codex;
+pub mod deepseek;
 pub mod discover;
 pub mod http;
 pub mod magpie;
@@ -191,6 +192,7 @@ mod tests {
         "newapi",
         "magpie",
         "qianwen",
+        "deepseek",
     ];
 
     #[test]

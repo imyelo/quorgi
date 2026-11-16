@@ -1,0 +1,11 @@
+# A real capture, not a design example. Recorded with no credential at all, and again
+# with a deliberately invalid key.
+synthetic = false
+recorded = true
+recorded_on = "2026-11-16"
+source = "two live GETs from this machine to https://api.deepseek.com/user/balance: one with no Authorization header, one with a deliberately bogus Bearer token. Both bodies are byte-for-byte what the service sent; only the request ids are kept as they arrived."
+request_header = "none; then Authorization: Bearer <bogus>"
+http_status = 401
+redaction = "none required: the service masks the key itself (****alid) and no email, account id or usable token appears"
+note = "These are the two failure shapes, not a success capture. Both answer HTTP 401 with type=authentication_error and a string code, and must classify as unauthenticated. The success shape is synthetic and lives in tests/deepseek.rs rather than in this directory: no DeepSeek key exists on this machine, so the 200 body is documented by the provider rather than captured, and a directory that says synthetic = false must not hold an invented body"
+referenced_by = ["DS-01", "DS-02"]
