@@ -24,6 +24,13 @@
 //! `r refresh` hint: the pane offers a key only while it would work, and a press it
 //! would refuse is ignored without a word.
 //!
+//! The Herdr popup cannot grow at runtime — 84 × 29 outer cells, 27 rows in the pane —
+//! so a frame shorter than the list scrolls rather than dropping accounts: `j` and `k`
+//! move the fold one account at a time between pinned chrome, and the row held back for
+//! the count names what is on screen (`3-5 of 6 accounts`). The frame keeps one blank
+//! row between the table and the footer, so the bottom rule never sits against it. A
+//! key is offered only while it would move, exactly like `r`.
+//!
 //! When stdout is not a terminal there is nothing to draw on, so the command degrades
 //! to the same text `get` prints and exits 0: a pipe gets bytes, not escape codes.
 
@@ -113,6 +120,11 @@ const LEDGER_RULE_JUNCTIONS: [usize; 3] = [
 ];
 /// `| ` and ` |`: what a card spends on its border.
 const CARD_BORDER_CELLS: usize = 4;
+/// The ledger's pinned rows: the top rule, the header, the underline and the bottom
+/// rule. They frame the accounts at every offset, so scrolling moves the blocks and
+/// never the table itself — a person reads the same columns at row three whatever the
+/// fold is doing.
+const LEDGER_CHROME_ROWS: usize = 4;
 /// Narrower than this and there is no card left to draw.
 const CARD_MIN_WIDTH: usize = 8;
 /// How often the loop wakes up with no input, to move countdowns along and to turn
@@ -158,6 +170,10 @@ pub struct View<'a> {
     pub spinner_frame: u8,
     /// What the last refresh said when it could not finish, if anything.
     pub notice: Option<&'a str>,
+    /// The index of the first account drawn, in drawn order. The loop owns the number
+    /// and the renderer clamps it to what the frame can hold: a resize may leave it
+    /// past the end, and every frame must still draw.
+    pub scroll: usize,
 }
 
 /// The whole frame: one ledger from the top, the footer on the last line.
@@ -169,6 +185,9 @@ pub struct View<'a> {
 /// [`LEDGER_CELLS`] and wider the accounts share one ruled table, centred on the
 /// terminal; narrower, the single-column card is laid out to the longest time in the
 /// frame, which decides whether a window can carry its countdown on the same row.
+///
+/// The scroll, and the clamp that keeps it inside the list, come from [`scroll_plan`]
+/// — the same helper the event loop asks before it moves anything.
 pub fn render(view: &View<'_>, width: u16, height: u16) -> Vec<Line<'static>> {
     let cells = width as usize;
     let lines = height as usize;
@@ -178,23 +197,26 @@ pub fn render(view: &View<'_>, width: u16, height: u16) -> Vec<Line<'static>> {
     }
 
     if cells < CARD_MIN_WIDTH {
-        return fit(Vec::new(), footer(view, width), lines);
+        return fit(Vec::new(), footer(view, width, false), lines);
     }
+
+    let plan = scroll_plan(view, cells, lines);
+    let footer_line = footer(view, width, plan.scrolls());
 
     if cells >= LEDGER_CELLS {
-        return ledger(view, cells, lines);
+        return ledger(view, cells, lines, &plan);
     }
 
-    let footer_line = footer(view, width);
     let frame = frame(view, cells);
 
-    // Too short for a whole card: the first account's title and as much of it as
-    // fits, without a border. A box cut down to one line says nothing a title does not.
+    // Too short for a whole card: the account at the fold, its title and as much of it
+    // as fits, without a border. A box cut down to one line says nothing a title does
+    // not.
     if lines < 5 {
         let style = CardStyle::plain(cells, &frame.geometry);
         let first: Vec<Line<'static>> = frame
             .prepared
-            .first()
+            .get(plan.first)
             .map(|item| card_lines(item, &style, view.display))
             .unwrap_or_default();
         return fit(
@@ -205,45 +227,222 @@ pub fn render(view: &View<'_>, width: u16, height: u16) -> Vec<Line<'static>> {
     }
 
     let mut content: Vec<Line<'static>> = Vec::new();
-    let mut room = lines - 1;
-    let mut at = 0;
-    let mut counted = false;
+    let mut room = plan.budget;
 
-    while at < frame.cards.len() {
+    for at in plan.first..(plan.first + plan.visible) {
         let card = &frame.cards[at];
-        // One spare line is what tells a person that more accounts exist, so a card
-        // that would swallow it is not placed at all.
-        let reserve = usize::from(at + 1 < frame.cards.len());
 
-        if card.len() + reserve <= room {
+        if card.len() <= room {
             content.extend(card.iter().cloned());
             room -= card.len();
-            at += 1;
             continue;
         }
 
-        // Taller than what is left. A card that starts the frame is cut and says so;
-        // one that would come after other cards is not started at all.
-        if content.is_empty() {
-            content.extend(cut_card(card, &frame.styles[at], room));
-            room = 0;
-            counted = true;
-        }
+        // Only the card the fold stopped on can be taller than the whole budget, and
+        // it is cut rather than skipped: it is the account a person scrolled to, and
+        // its cap says how many rows the cut cost.
+        content.extend(cut_card(card, &frame.styles[at], room));
         break;
     }
 
-    if !counted && at < frame.cards.len() && room > 0 {
-        content.push(dim_line(
-            0,
-            &format!(
-                "\u{2026} {} hidden",
-                plural(frame.cards.len() - at, "account")
-            ),
-            width,
-        ));
+    if plan.held {
+        content.push(dim_line(0, &scroll_note(&plan, frame.cards.len()), width));
     }
 
     fit(content, footer_line, lines)
+}
+
+// --- scrolling ------------------------------------------------------------------
+
+/// One frame's scroll arithmetic: where the accounts start, how many the frame holds,
+/// how far the list can go, and the rows the accounts may fill.
+///
+/// The arithmetic lives here and nowhere else, because two callers need the same
+/// answer: [`render`] asks where to start drawing, and the event loop asks whether a
+/// `j` or `k` press would move anything. A hint and a key handler that each worked out
+/// their own budget would disagree at the edges, and the edges are exactly where a
+/// person is looking.
+///
+/// The budget is a function of the data and the frame size, never of the scroll, so
+/// the layout does not shift as a person scrolls: one row is kept as air between the
+/// last content row and the footer, and the row held back for the count is held back
+/// at every offset. Both are decided from the data and the frame size, which keeps the
+/// number of visible accounts the same from the first frame to the last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScrollPlan {
+    /// The clamped index of the first account drawn.
+    first: usize,
+    /// How many accounts the frame draws from `first`; one of them may be cut.
+    visible: usize,
+    /// The furthest index the list can start at; 0 when nothing is below the fold.
+    max: usize,
+    /// The rows the accounts may fill, the air row and the held-back count already
+    /// taken.
+    budget: usize,
+    /// Whether a row is held back for the count of visible accounts.
+    held: bool,
+}
+
+impl ScrollPlan {
+    /// A frame with nothing to scroll: too narrow for a card, or too short for the
+    /// ledger's chrome. Nothing that is not drawn can be scrolled.
+    fn still() -> Self {
+        Self {
+            first: 0,
+            visible: 0,
+            max: 0,
+            budget: 0,
+            held: false,
+        }
+    }
+
+    /// Whether a press of `j` would move the frame. The footer offers the keys on this
+    /// and only this: at the furthest offset every account is already on screen, and a
+    /// hint that would do nothing is a promise the pane never makes.
+    fn scrolls(&self) -> bool {
+        self.first < self.max
+    }
+}
+
+fn scroll_plan(view: &View<'_>, cells: usize, lines: usize) -> ScrollPlan {
+    let Some((heights, separator, space)) = scroll_measure(view, cells, lines) else {
+        return ScrollPlan::still();
+    };
+
+    // A frame with less than three rows for its accounts has no room for a count and
+    // no room to keep the air row either: it draws what it can, as it always has.
+    let (held, budget) = if space < 3 {
+        (false, space)
+    } else {
+        // One row is air, outside the accounts' budget: the table's bottom rule must
+        // never sit on the row above the footer. Taking the row from the budget instead
+        // would let a block eat it and bring the flush frame back.
+        let whole = needed(&heights, separator) < space;
+        // A single account cannot scroll, so it is not made to pay for its own count:
+        // the cut row, or the card's cap, already says what is missing, and a line
+        // reading `1 of 1 account` would cost a row to say nothing.
+        let held = !whole && heights.len() > 1;
+        (held, space - 1 - usize::from(held))
+    };
+
+    // Without a row for an account there is nothing to start at, and a scroll that
+    // moved would change a frame that draws no account at all.
+    let max = if budget == 0 {
+        0
+    } else {
+        furthest(&heights, separator, budget)
+    };
+    let first = view.scroll.min(max);
+
+    ScrollPlan {
+        first,
+        visible: fitting(&heights, separator, budget, first),
+        max,
+        budget,
+        held,
+    }
+}
+
+/// What scrolling needs to know about one frame: every account's height in drawn
+/// order, the row a separator costs between two of them, and the rows left for
+/// accounts once the footer and the pinned rows are taken.
+///
+/// The heights come from the same functions that draw the frame, so a change to a
+/// block or a card cannot silently change what "one account" costs. Measuring is pure
+/// and cheap, and it is worth doing twice to keep one plan rather than two copies of
+/// the same arithmetic.
+fn scroll_measure(
+    view: &View<'_>,
+    cells: usize,
+    lines: usize,
+) -> Option<(Vec<usize>, usize, usize)> {
+    // The footer keeps the last row at every offset; the accounts never take it.
+    let room = lines.saturating_sub(1);
+
+    if cells >= LEDGER_CELLS {
+        let space = room.checked_sub(LEDGER_CHROME_ROWS)?;
+        let inset = (cells - LEDGER_CELLS) / 2;
+        let heights = groups(view.entries)
+            .into_iter()
+            .flatten()
+            .map(|entry| ledger_block(&prepare(entry, view.now), view.display, inset).len())
+            .collect();
+        // A ledger block is closed by a rule, and that same rule separates it from the
+        // block before it; a card carries its own border and needs no row between.
+        return Some((heights, 1, space));
+    }
+
+    if cells < CARD_MIN_WIDTH {
+        return None;
+    }
+
+    let frame = frame(view, cells);
+    Some((frame.cards.iter().map(Vec::len).collect(), 0, room))
+}
+
+/// The rows every account needs, drawn whole and separated.
+fn needed(heights: &[usize], separator: usize) -> usize {
+    heights.iter().sum::<usize>() + separator * heights.len().saturating_sub(1)
+}
+
+/// The smallest index whose tail fits `budget`.
+///
+/// The walk starts at the last account rather than looking for a fit that may not
+/// exist: an account taller than the frame is still reachable, because the frame can
+/// cut it and say so, and refusing to scroll to it would leave it unreadable.
+fn furthest(heights: &[usize], separator: usize, budget: usize) -> usize {
+    let Some(last) = heights.last() else {
+        return 0;
+    };
+
+    let mut used = *last;
+    let mut at = heights.len() - 1;
+    while at > 0 && used + heights[at - 1] + separator <= budget {
+        used += heights[at - 1] + separator;
+        at -= 1;
+    }
+
+    at
+}
+
+/// How many accounts are drawn from `first`. One taller than the whole budget still
+/// counts as visible: it is cut, not skipped, because it is what the fold stopped on.
+fn fitting(heights: &[usize], separator: usize, budget: usize, first: usize) -> usize {
+    if budget == 0 || first >= heights.len() {
+        return 0;
+    }
+
+    let mut used = 0;
+    let mut count = 0;
+    for (offset, height) in heights[first..].iter().enumerate() {
+        let need = height + if offset == 0 { 0 } else { separator };
+
+        if used + need > budget {
+            return count.max(1);
+        }
+
+        used += need;
+        count += 1;
+    }
+
+    count
+}
+
+/// `3-5 of 6 accounts`: which accounts the frame shows and how many there are, in
+/// drawn order. A lone visible account is named alone; a frame that holds the whole
+/// list draws no count at all, because the whole list is its own answer.
+fn scroll_note(plan: &ScrollPlan, total: usize) -> String {
+    let first = plan.first + 1;
+
+    if plan.visible > 1 {
+        format!(
+            "{first}-{} of {}",
+            plan.first + plan.visible,
+            plural(total, "account")
+        )
+    } else {
+        format!("{first} of {}", plural(total, "account"))
+    }
 }
 
 /// One frame's cards before they are placed (named for the cards, not the ratatui
@@ -1082,17 +1281,24 @@ fn dim_line(indent: usize, text: &str, width: u16) -> Line<'static> {
 /// and 200 columns. The width is spent once, in the constants, and every row below
 /// is built to the parts they spell out.
 ///
-/// Rows are whole or absent. A rule closes the header and every account, so a block
-/// that does not fit is not started: a `+` with nothing under it, or a title without
-/// its underline, would read as a broken table rather than as a short one. The count
-/// of what is missing follows the closed table as its last content line, which leaves
-/// the footer on the terminal's last row, where it has always been.
-fn ledger(view: &View<'_>, width: usize, lines: usize) -> Vec<Line<'static>> {
-    let inset = (width - LEDGER_CELLS) / 2;
+/// Rows are whole or absent. A rule closes every account, so a block that does not fit
+/// is not started — except the block the fold stopped on, which is cut and says how
+/// many rows that cost. The pattern is the same at every offset: the top rule, the
+/// header and its underline stay pinned, the first visible block needs no rule above
+/// it, and the bottom rule closes the visible table even when the last account in it
+/// is not the last account there is. The count of what the frame is showing follows
+/// the closed table as its last content line, and one blank row is kept between that
+/// line and the footer: the table never sits flush against it.
+fn ledger(view: &View<'_>, cells: usize, lines: usize, plan: &ScrollPlan) -> Vec<Line<'static>> {
+    let inset = (cells - LEDGER_CELLS) / 2;
     // The footer belongs to the frame, not to the terminal's edge: it starts under the
     // left border and its age ends under the right one, at every width.
     let footer = indented(
-        footer(view, (LEDGER_CELLS - 2 * LEDGER_INSET) as u16),
+        footer(
+            view,
+            (LEDGER_CELLS - 2 * LEDGER_INSET) as u16,
+            plan.scrolls(),
+        ),
         inset + LEDGER_INSET,
     );
 
@@ -1115,42 +1321,39 @@ fn ledger(view: &View<'_>, width: usize, lines: usize) -> Vec<Line<'static>> {
     if room >= 3 {
         content.push(rule_line(inset));
     }
-    if room < 4 {
+    if room < LEDGER_CHROME_ROWS {
         // Not even a header and a bottom border: the rules are all there is room for.
         return fit(content, footer, lines);
     }
 
-    // What is left after the top border, the header, its underline and the bottom
-    // border. One line is held back for the count of the accounts that do not fit,
-    // because a person needs to know the table is short before they need one more
-    // account in it.
-    let budget = room - 4;
-    let mut placed = 0;
+    // The visible blocks and the rule between them. The first one has no rule above
+    // it: the header's underline is that divider, which is why the table looks the
+    // same at every offset.
     let mut used = 0;
-    for (index, block) in blocks.iter().enumerate() {
-        let divider = usize::from(placed > 0);
-        let reserve = usize::from(index + 1 < blocks.len());
+    for (offset, at) in (plan.first..plan.first + plan.visible).enumerate() {
+        let block = &blocks[at];
 
-        if used + divider + block.len() + reserve <= budget {
-            if divider == 1 {
-                content.push(rule_line(inset));
-            }
+        if offset > 0 {
+            content.push(rule_line(inset));
+            used += 1;
+        }
+
+        if used + block.len() <= plan.budget {
             content.extend(block.iter().cloned());
-            used += divider + block.len();
-            placed += 1;
+            used += block.len();
         } else {
+            content.extend(cut_block(block, plan.budget.saturating_sub(used), inset));
             break;
         }
     }
 
     content.push(rule_line(inset));
 
-    let hidden = blocks.len() - placed;
-    if hidden > 0 {
+    if plan.held {
         content.push(dim_line(
             inset + LEDGER_INSET,
-            &format!("\u{2026} {} hidden", plural(hidden, "account")),
-            width as u16,
+            &scroll_note(plan, blocks.len()),
+            cells as u16,
         ));
     }
 
@@ -1482,15 +1685,50 @@ fn cap(width: usize, hidden: usize) -> Line<'static> {
     Line::from(Span::styled(format!("{head}{}+", ".".repeat(dots)), dim()))
 }
 
+/// A ledger block cut to the rows that are left, closed by the row that counts what
+/// was lost. The rules around it are the promise that a block is whole, and a cut
+/// block must not keep that promise by silence — so the last row it does draw says
+/// how many it does not.
+fn cut_block(lines: &[Line<'static>], rows: usize, inset: usize) -> Vec<Line<'static>> {
+    if rows == 0 || lines.len() <= rows {
+        return lines.to_vec();
+    }
+
+    let keep = rows - 1;
+    let mut cut: Vec<Line<'static>> = lines[..keep].to_vec();
+    cut.push(ledger_cut_row(lines.len() - keep, inset));
+    cut
+}
+
+/// `|              | … 3 rows hidden                               |`: the count of the
+/// rows a cut block lost, in the column where its own rows would have been.
+fn ledger_cut_row(hidden: usize, inset: usize) -> Line<'static> {
+    let text = format!("\u{2026} {} hidden", plural(hidden, "row"));
+    let mut spans = vec![
+        Span::raw(" ".repeat(inset + LEDGER_INSET)),
+        Span::styled("| ", dim()),
+        Span::raw(" ".repeat(LEDGER_ACCOUNT_CELLS)),
+        Span::styled(" | ", dim()),
+    ];
+    spans.extend(filled(
+        vec![Span::styled(fit_cells(&text, LEDGER_DATA_CELLS), dim())],
+        LEDGER_DATA_CELLS,
+    ));
+    spans.push(Span::styled(" |", dim()));
+
+    Line::from(spans)
+}
+
 /// The keys on the left, the age of the data on the right.
 ///
 /// The key group has three states, and a hint the pane cannot honour is worse than no
 /// hint at all: `r refresh` is offered only while a refresh would reach a provider,
 /// `⠋ refreshing` says one is in flight, and while the interval blocks the request the
-/// hint is simply gone. All three live in the left group so a narrow terminal drops
-/// the age rather than the state.
-fn footer(view: &View<'_>, width: u16) -> Line<'static> {
-    let left = keys(view);
+/// hint is simply gone. `j k scroll` joins them only while an account waits below the
+/// fold, and for the same reason. All of them live in the left group so a narrow
+/// terminal drops the age rather than the state.
+fn footer(view: &View<'_>, width: u16, scrolls: bool) -> Line<'static> {
+    let left = keys(view, scrolls, width as usize);
     let left_cells: usize = left
         .iter()
         .map(|span| width_of(span.content.as_ref()))
@@ -1525,7 +1763,7 @@ fn footer(view: &View<'_>, width: u16) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The key group in its three states.
+/// The key group in its states.
 ///
 /// Every word here is dim, like the rest of the footer: a strip of hints carries one
 /// weight, and a word that shines louder than its neighbours takes the frame away
@@ -1533,29 +1771,55 @@ fn footer(view: &View<'_>, width: u16) -> Line<'static> {
 /// refresh` is a key that acts, `refreshing` is what is happening, and a request the
 /// interval blocks says nothing at all.
 ///
-/// The group shrinks when the hint is gone, so `q close` moves left by the width of
-/// the missing word. That happens once per provider interval, not once per frame, and
-/// a hole held open in the footer would say less than the keys that move.
-fn keys(view: &View<'_>) -> Vec<Span<'static>> {
-    let mut spans = if view.refreshing {
-        vec![
+/// The group shrinks when a hint is gone, so `q close` moves left by the width of the
+/// missing word. That happens once per provider interval, or once per scroll to the
+/// end, not once per frame, and a hole held open in the footer would say less than the
+/// keys that move. A frame too narrow for the whole group drops the same segments in
+/// the same order — `r refresh` and its spinner first, then `j k scroll` — because the
+/// age is on the right and is the first thing lost, and `q close` is never lost.
+fn keys(view: &View<'_>, scrolls: bool, room: usize) -> Vec<Span<'static>> {
+    let mut parts: Vec<Vec<Span<'static>>> = Vec::new();
+
+    if view.refreshing {
+        parts.push(vec![
             Span::styled(spin(view.spinner_frame), dim()),
             Span::styled(" refreshing", dim()),
-        ]
+        ]);
     } else if view.refresh_ready {
-        vec![Span::styled("r refresh", dim())]
-    } else {
-        // The interval holds the request, so the pane offers no key at all. A word
-        // standing in for the missing one would be a promise it cannot keep.
-        Vec::new()
-    };
-
-    if !spans.is_empty() {
-        spans.push(Span::raw("   "));
+        parts.push(vec![Span::styled("r refresh", dim())]);
     }
-    // `q` is never gated, so it stays dim in every state.
-    spans.push(Span::styled("q close", dim()));
+
+    if scrolls {
+        parts.push(vec![Span::styled("j k scroll", dim())]);
+    }
+
+    // `q` is never gated, so it stays dim in every state and is never dropped.
+    parts.push(vec![Span::styled("q close", dim())]);
+
+    while group_width(&parts) > room && parts.len() > 1 {
+        parts.remove(0);
+    }
+
+    let mut spans = Vec::new();
+    for (index, part) in parts.into_iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::raw("   "));
+        }
+        spans.extend(part);
+    }
+
     spans
+}
+
+/// The cells a group of key segments takes, the three blanks between them included.
+fn group_width(parts: &[Vec<Span<'static>>]) -> usize {
+    let words: usize = parts
+        .iter()
+        .flatten()
+        .map(|span| width_of(span.content.as_ref()))
+        .sum();
+
+    words + 3 * parts.len().saturating_sub(1)
 }
 
 /// The spinner glyph for one frame; a large frame wraps rather than panics.
@@ -1740,6 +2004,10 @@ fn interactive(environment: &Environment) -> io::Result<()> {
     let mut spinner_frame = 0u8;
     let mut opened = false;
     let mut notice: Option<String> = None;
+    // The first account drawn. The loop owns it and nothing else moves it: a refresh,
+    // its completion and a resize all leave it where the person put it, and the
+    // renderer clamps it to whatever the new frame can hold.
+    let mut scroll = 0usize;
     let mut screen = Screen::start()?;
 
     loop {
@@ -1773,9 +2041,19 @@ fn interactive(environment: &Environment) -> io::Result<()> {
             ),
             spinner_frame,
             notice: notice.as_deref(),
+            scroll,
         };
 
         screen.terminal.draw(|frame| draw(frame, &view))?;
+
+        // The furthest the list can start at this frame size, so a key can only ask
+        // for something the next drawing would show. It is measured here, once per
+        // frame, because the event handling below outlives the view — reloading a
+        // notice would fight a live borrow of it — and a few measured rows cost less
+        // than a key handler that guessed.
+        let size = screen.terminal.size()?;
+        let scroll_limit =
+            scroll_plan(&view, usize::from(size.width), usize::from(size.height)).max;
 
         // Opening the pane asks only for what the cache cannot answer: one implicit
         // refresh starts behind the first frame, so fresh data costs no request and
@@ -1819,6 +2097,23 @@ fn interactive(environment: &Environment) -> io::Result<()> {
                         notice = None;
                         refreshing = true;
                         worker.start(sender.clone(), Trigger::Explicit);
+                    }
+                    // Scrolling moves the accounts, not the table: one press, one
+                    // account, and a press that would not move the frame is ignored
+                    // rather than held, like a blocked `r`. The limit is the frame's
+                    // own, so a key cannot ask for something the drawing would not
+                    // show; a resize may have left the index past the end, so it is
+                    // clamped before it moves.
+                    KeyCode::Char('j') | KeyCode::Down | KeyCode::Char('k') | KeyCode::Up => {
+                        scroll = scroll.min(scroll_limit);
+
+                        match key.code {
+                            KeyCode::Char('j') | KeyCode::Down if scroll < scroll_limit => {
+                                scroll += 1
+                            }
+                            KeyCode::Char('k') | KeyCode::Up if scroll > 0 => scroll -= 1,
+                            _ => {}
+                        }
                     }
                     _ => {}
                 },
@@ -2037,6 +2332,7 @@ mod tests {
             refresh_ready: true,
             spinner_frame: 0,
             notice: None,
+            scroll: 0,
         }
     }
 
@@ -2045,6 +2341,19 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         terminal.draw(|f| draw(f, view)).expect("draw");
         terminal.backend().buffer().clone()
+    }
+
+    /// A view at an offset, so a frame can be drawn where a person scrolled to
+    /// without a terminal to press keys in.
+    fn scrolled<'a>(
+        entries: &'a [Entry<'a>],
+        display: &'a DisplayConfig,
+        scroll: usize,
+    ) -> View<'a> {
+        View {
+            scroll,
+            ..pane(entries, display)
+        }
     }
 
     /// Every row of the frame, padded to the frame's width.
@@ -2285,6 +2594,35 @@ mod tests {
         ]
     }
 
+    /// The mockup's five accounts and one more: a frame that cannot hold them all has
+    /// an account past the fold at its first offset, so the count reads `1-5 of 6`
+    /// rather than naming a single block.
+    fn six_accounts() -> Vec<Fixture> {
+        let observed = now() - jiff::SignedDuration::from_secs(16);
+        let mut fixtures = ledger_accounts();
+        fixtures.push(Fixture {
+            label: "main",
+            provider: "codex",
+            snapshot: Snapshot {
+                account: AccountId::new("codex-main"),
+                provider: ProviderId::new("codex"),
+                status: Status::Ok,
+                plan: None,
+                windows: vec![
+                    ledger_window("5h", 71.0, 7_200),
+                    ledger_window("7d", 33.0, 302_400),
+                ],
+                balances: Vec::new(),
+                unlimited: false,
+                reset_cards: None,
+                observed_at: Some(observed),
+                source_time: None,
+                error: None,
+            },
+        });
+        fixtures
+    }
+
     /// The fixtures as the renderer takes them, borrowing the snapshots they own.
     fn entries_of(fixtures: &[Fixture]) -> Vec<Entry<'_>> {
         fixtures
@@ -2331,7 +2669,7 @@ mod tests {
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let rows = grid(&pane(&entries, &display), 52, 7);
+        let rows = grid(&pane(&entries, &display), 52, 8);
         let border = format!("+{}+", "-".repeat(50));
 
         assert!(rows[0].starts_with("+- main · Codex"), "{}", rows[0]);
@@ -2359,8 +2697,8 @@ mod tests {
             rows[3]
         );
         assert_eq!(rows[5].trim_end(), border);
-        assert!(rows[6].contains("r refresh   q close"), "{}", rows[6]);
-        assert!(rows[6].contains("updated 0s ago"), "{}", rows[6]);
+        assert!(rows[7].contains("r refresh   q close"), "{}", rows[7]);
+        assert!(rows[7].contains("updated 0s ago"), "{}", rows[7]);
     }
 
     #[test]
@@ -2469,7 +2807,7 @@ mod tests {
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let rows = grid(&pane(&entries, &display), 64, 5);
+        let rows = grid(&pane(&entries, &display), 64, 6);
 
         assert_eq!(
             cell_of(&rows[1], "█"),
@@ -2501,7 +2839,7 @@ mod tests {
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let rows = grid(&pane(&entries, &display), 64, 5);
+        let rows = grid(&pane(&entries, &display), 64, 6);
 
         assert!(rows[2].contains("--"), "{}", rows[2]);
         assert!(
@@ -2524,7 +2862,7 @@ mod tests {
 
         // Under the numbers the `left` slot stays open even when there is no number to
         // put in it, so the time does not slide left on one row.
-        let tall = grid(&pane(&entries, &display), 52, 7);
+        let tall = grid(&pane(&entries, &display), 52, 8);
         assert_eq!(
             cell_of(&tall[4], "resets"),
             cell_of(&tall[2], "resets"),
@@ -2543,7 +2881,7 @@ mod tests {
         let entries = [entry("lens", "minimax", &snapshot)];
         let display = DisplayConfig::default();
 
-        let rows = grid(&pane(&entries, &display), 64, 5);
+        let rows = grid(&pane(&entries, &display), 64, 6);
 
         assert_eq!(
             rows[1].matches('░').count(),
@@ -2571,8 +2909,8 @@ mod tests {
         let display = DisplayConfig::default();
 
         let view = pane(&entries, &display);
-        let rows = grid(&view, 64, 9);
-        let buffer = drawn(&view, 64, 9);
+        let rows = grid(&view, 64, 10);
+        let buffer = drawn(&view, 64, 10);
 
         // The percentage ends in one column whatever its digits, and the bar starts
         // in one column whatever its fill; both carry the tier.
@@ -2909,8 +3247,8 @@ mod tests {
         let entries = [entry("router", "newapi", &snapshot)];
         let display = DisplayConfig::default();
         let view = pane(&entries, &display);
-        let rows = grid(&view, 64, 9);
-        let buffer = drawn(&view, 64, 9);
+        let rows = grid(&view, 64, 10);
+        let buffer = drawn(&view, 64, 10);
 
         // The balance bar starts where the window bar starts, and the money moves to
         // its own row so a long conversion cannot squeeze the bar.
@@ -3175,7 +3513,7 @@ mod tests {
             // The group's own width, not the padded row: this is what could push the
             // age out of a narrow terminal as the glyph changes.
             widths.push(
-                keys(&view)
+                keys(&view, false, LEDGER_CELLS - 2 * LEDGER_INSET)
                     .iter()
                     .map(|span| width_of(span.content.as_ref()))
                     .sum::<usize>(),
@@ -3289,7 +3627,7 @@ mod tests {
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
 
-        let rows = grid(&pane(&entries, &display), 64, 5);
+        let rows = grid(&pane(&entries, &display), 64, 6);
 
         // Five rows of card, four of them available: three kept, two counted.
         assert!(rows[3].starts_with("+... "), "{}", rows[3]);
@@ -3300,11 +3638,11 @@ mod tests {
             "the cap closes the card: {}",
             rows[3]
         );
-        assert!(rows[4].contains("r refresh"), "{}", rows[4]);
+        assert!(rows[5].contains("r refresh"), "{}", rows[5]);
     }
 
     #[test]
-    fn accounts_that_do_not_fit_are_counted_in_one_line() {
+    fn accounts_beyond_the_fold_are_named_on_one_held_back_line() {
         let one = snapshot("one", "codex", Status::Ok);
         let two = snapshot("two", "zai", Status::Ok);
         let three = snapshot("three", "opencode-go", Status::Ok);
@@ -3320,9 +3658,15 @@ mod tests {
         ];
         let display = DisplayConfig::default();
 
-        let text = text(&pane(&entries, &display), 64, 12);
+        let rows = grid(&pane(&entries, &display), 64, 12);
 
-        assert!(text.contains("… 3 accounts hidden"), "{text}");
+        // Two of five cards fit, and the row held back for the count says which two.
+        assert!(rows[8].starts_with("1-2 of 5 accounts"), "{}", rows[8]);
+        assert!(
+            rows[11].contains("j k scroll"),
+            "an account waits below the fold: {}",
+            rows[11]
+        );
     }
 
     #[test]
@@ -3334,21 +3678,21 @@ mod tests {
         let rows = grid(&pane(&entries, &display), 80, 10);
 
         // Nine rows for the table: the header, the one account that fits whole, the
-        // bottom border and the count of the four that did not. The count is the last
-        // content line, so the footer keeps the last row.
+        // bottom border and the count of the accounts the frame is showing. The count
+        // is the last content line, so the footer keeps the last row.
         assert_eq!(rows[2], rows[0], "the underline under the header");
         assert!(rows[3].contains("rolling"), "{}", rows[3]);
         assert!(rows[4].contains("weekly"), "{}", rows[4]);
         assert!(rows[5].contains("monthly"), "{}", rows[5]);
         assert_eq!(rows[6], rows[0], "the bottom border closes the account");
         assert!(
-            rows[7].starts_with("  … 4 accounts hidden"),
+            rows[7].starts_with("  1 of 5 accounts"),
             "the count sits under the closed table: {}",
             rows[7]
         );
         assert_eq!(rows[8].trim(), "", "the blanks are left before the footer");
         assert!(
-            rows[9].contains("r refresh   q close"),
+            rows[9].contains("r refresh   j k scroll   q close"),
             "the footer keeps the last row: {}",
             rows[9]
         );
@@ -3568,8 +3912,8 @@ mod tests {
         let entries = [entry("main", "codex", &snapshot)];
         let display = DisplayConfig::default();
         let view = pane(&entries, &display);
-        let rows = grid(&view, 80, 8);
-        let buffer = drawn(&view, 80, 8);
+        let rows = grid(&view, 80, 9);
+        let buffer = drawn(&view, 80, 9);
 
         // The gutter carries the account's own facts, the data column its numbers:
         // title, plan, state on the left; the note and the reset count on the right.
@@ -3640,6 +3984,266 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_that_holds_every_account_offers_no_scroll_keys_and_no_count() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        // The default popup's pane, 84 × 27: every account, the air row and the footer.
+        let rows = grid(&pane(&entries, &display), 84, 27);
+
+        assert!(!rows[26].contains("j k scroll"), "{}", rows[26]);
+        assert!(rows[26].contains("r refresh   q close"), "{}", rows[26]);
+        assert!(
+            !rows.iter().any(|row| row.contains("of 6 accounts")),
+            "a frame that holds the list does not count it: {rows:#?}"
+        );
+        assert!(
+            rows[19].contains("main · Codex"),
+            "the last account is drawn whole: {}",
+            rows[19]
+        );
+        assert_eq!(rows[21], rows[0], "the bottom rule closes the last account");
+        assert!(
+            rows[25].trim().is_empty(),
+            "the frame keeps a blank row above the footer: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_frame_one_row_short_of_the_list_counts_what_it_shows() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        // The fixture's six accounts need 18 table rows, so 84 × 24 is the last frame
+        // that holds them all. One row shorter, and the count row appears directly
+        // under the closed table while the footer offers the scroll keys.
+        let rows = grid(&pane(&entries, &display), 84, 23);
+
+        assert!(rows[19].contains("1-5 of 6 accounts"), "{}", rows[19]);
+        assert!(rows[22].contains("j k scroll"), "{}", rows[22]);
+        assert!(
+            !rows.join("\n").contains("main · Codex"),
+            "the sixth account is below the fold: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn a_clipped_ledger_names_what_it_shows_between_its_pinned_rules() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        let rows = grid(&pane(&entries, &display), 84, 22);
+
+        // The top rule, the header and its underline stay pinned; the first visible
+        // block needs no rule above it, and the bottom rule closes the table even
+        // though the last account in it is not the last account there is.
+        assert_eq!(rows[0], rows[2], "the header keeps its underline");
+        assert!(rows[1].contains("account"), "{}", rows[1]);
+        assert!(
+            rows[3].contains("OpenCode Go"),
+            "the first block starts under the underline: {}",
+            rows[3]
+        );
+        assert_eq!(
+            rows[18], rows[0],
+            "the bottom rule closes the visible table"
+        );
+        assert!(rows[19].contains("1-5 of 6 accounts"), "{}", rows[19]);
+        assert!(rows[21].contains("j k scroll"), "{}", rows[21]);
+        assert!(
+            !rows.join("\n").contains("main · Codex"),
+            "the sixth account is below the fold: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn one_account_at_the_fold_is_named_alone() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        // Three rows for accounts: one two-row block, the air row and the count.
+        let rows = grid(&scrolled(&entries, &display, 2), 84, 9);
+
+        assert!(rows[3].contains("MiniMax"), "{}", rows[3]);
+        assert_eq!(rows[5], rows[0], "the bottom rule still closes the table");
+        assert!(rows[6].contains("3 of 6 accounts"), "{}", rows[6]);
+    }
+
+    #[test]
+    fn the_last_account_is_reachable_from_the_furthest_offset() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        let far = scrolled(&entries, &display, 2);
+        assert_eq!(
+            scroll_plan(&far, 84, 18).max,
+            2,
+            "two accounts are below the fold at the first offset"
+        );
+
+        let rows = grid(&far, 84, 18);
+        assert!(rows[12].contains("main · Codex"), "{}", rows[12]);
+        assert_eq!(rows[14], rows[0], "the bottom rule closes the last account");
+        assert!(rows[15].contains("3-6 of 6 accounts"), "{}", rows[15]);
+    }
+
+    #[test]
+    fn a_scroll_past_the_end_draws_the_frame_at_the_furthest_offset() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        // A resize can leave the index past the end of the list; the drawing clamps
+        // it instead of trusting it.
+        let far = scrolled(&entries, &display, 99);
+        let last = scrolled(&entries, &display, 2);
+
+        assert_eq!(scroll_plan(&far, 84, 18).first, 2);
+        assert_eq!(trimmed(&far, 84, 18), trimmed(&last, 84, 18));
+    }
+
+    #[test]
+    fn the_footer_offers_the_scroll_keys_only_while_an_account_waits_below() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        let whole = grid(&pane(&entries, &display), 84, 27);
+        assert!(!whole[26].contains("j k scroll"), "{}", whole[26]);
+
+        let clipped = grid(&pane(&entries, &display), 84, 22);
+        assert!(
+            clipped[21].contains("r refresh   j k scroll   q close"),
+            "{}",
+            clipped[21]
+        );
+
+        // A blocked refresh takes only its own hint away: the two keys are gated
+        // separately, and one of them still works.
+        let mut blocked = pane(&entries, &display);
+        blocked.refresh_ready = false;
+        let rows = grid(&blocked, 84, 22);
+        assert_eq!(cell_of(&rows[21], "j k scroll"), 4, "{}", rows[21]);
+        assert!(!rows[21].contains("r refresh"), "{}", rows[21]);
+
+        // At the last offset every card is on screen, so the key goes: a hint that
+        // would do nothing is a promise the pane does not make.
+        let end = grid(&scrolled(&entries, &display, 2), 84, 18);
+        assert!(!end[17].contains("j k scroll"), "{}", end[17]);
+        assert!(end[17].contains("q close"), "{}", end[17]);
+    }
+
+    #[test]
+    fn the_table_never_sits_flush_against_the_footer() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        let view = pane(&entries, &display);
+
+        // The ledger at its default and at every smaller frame, and the card fallback:
+        // whatever the fold is doing, one row is kept blank above the footer.
+        for (width, height) in [(84, 27), (84, 26), (84, 24), (84, 22), (84, 18), (76, 24)] {
+            let rows = grid(&view, width, height);
+            let above = &rows[usize::from(height) - 2];
+            assert!(
+                above.trim().is_empty(),
+                "the row above the footer is not blank at {width} x {height}: {rows:#?}"
+            );
+        }
+
+        // At 84 × 24 the fixture fills the frame, so the air row is the only row
+        // between the bottom rule and the footer.
+        let full = grid(&view, 84, 24);
+        assert_eq!(full[21], full[0], "the bottom rule closes the table");
+        assert!(full[22].trim().is_empty(), "{full:#?}");
+        assert!(full[23].contains("q close"), "{}", full[23]);
+    }
+
+    #[test]
+    fn a_narrow_footer_drops_the_refresh_key_before_the_scroll_key() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        // 28 cells hold the scroll key and the close key, not the refresh key.
+        let rows = grid(&pane(&entries, &display), 28, 7);
+        assert!(rows[6].contains("j k scroll   q close"), "{}", rows[6]);
+        assert!(!rows[6].contains("r refresh"), "{}", rows[6]);
+    }
+
+    #[test]
+    fn a_ledger_block_taller_than_the_content_is_cut_and_counts_its_lost_rows() {
+        // Six windows in one account: a block of six rows in a three-row budget.
+        let mut tall = snapshot("codex-main", "codex", Status::Ok);
+        tall.windows = (0..6)
+            .map(|index| window(&format!("w{index}"), 50.0))
+            .collect();
+        let other = snapshot("glm-work", "zai", Status::Ok);
+        let entries = [entry("main", "codex", &tall), entry("work", "zai", &other)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 80, 10);
+
+        // Rows 3 and 4 are the block's, row 5 counts the four it lost, and the table
+        // still closes: the block after it is never started.
+        assert!(rows[3].contains("w0"), "{}", rows[3]);
+        assert!(rows[4].contains("w1"), "{}", rows[4]);
+        assert!(rows[5].contains("… 4 rows hidden"), "{}", rows[5]);
+        assert_eq!(rows[6], rows[0], "the bottom rule closes the cut block");
+        assert!(rows[7].contains("1 of 2 accounts"), "{}", rows[7]);
+        assert!(
+            !rows.join("\n").contains("Z.ai"),
+            "nothing is drawn after a cut block: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn cards_scroll_one_account_at_a_time() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        // Five whole cards, then the count on the held-back row.
+        let first = grid(&pane(&entries, &display), 76, 24);
+        assert!(first[0].starts_with("+- OpenCode Go"), "{}", first[0]);
+        assert!(first[21].contains("1-5 of 6 accounts"), "{}", first[21]);
+        assert!(first[23].contains("j k scroll"), "{}", first[23]);
+
+        // One press moves the fold by a card, not by a row.
+        let next = grid(&scrolled(&entries, &display, 1), 76, 24);
+        assert!(next[0].starts_with("+- GLM · Z.ai"), "{}", next[0]);
+        assert!(next[20].contains("2-6 of 6 accounts"), "{}", next[20]);
+        assert!(!next[23].contains("j k scroll"), "{}", next[23]);
+        assert!(
+            !next.iter().any(|row| row.contains("OpenCode Go")),
+            "the card above the fold is not drawn: {next:#?}"
+        );
+    }
+
+    #[test]
+    fn the_plan_never_offers_a_move_that_would_not_change_the_frame() {
+        let heights = [3, 2, 2, 2, 2, 2];
+
+        assert_eq!(
+            furthest(&heights, 1, 18),
+            0,
+            "everything fits, so there is nowhere to go"
+        );
+        assert_eq!(furthest(&heights, 1, 16), 1);
+        assert_eq!(furthest(&heights, 1, 12), 2);
+        assert_eq!(fitting(&heights, 1, 16, 0), 5);
+        assert_eq!(fitting(&heights, 1, 12, 2), 4);
+
+        // An account taller than the budget is still one the fold can land on: it is
+        // cut and counted, not refused.
+        assert_eq!(furthest(&[9, 9], 1, 4), 1);
+        assert_eq!(fitting(&[9, 9], 1, 4, 0), 1);
+    }
+
+    #[test]
     fn every_frame_fits_its_box_at_the_breakpoints() {
         let codex = snapshot("codex-main", "codex", Status::Ok);
         let zai = snapshot("glm-work", "zai", Status::Ok);
@@ -3675,7 +4279,7 @@ mod tests {
                 );
             }
             assert!(
-                rows[height as usize - 1].contains("r refresh   q close"),
+                rows[height as usize - 1].contains("q close"),
                 "{width}x{height} lost its footer: {:?}",
                 rows
             );

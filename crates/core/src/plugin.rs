@@ -127,10 +127,11 @@ pub const DEFAULT_WIDTH: &str = "84";
 /// The popup height when `[pane] height` is not written, in terminal cells.
 ///
 /// Cells for the same reason as [`DEFAULT_WIDTH`]: the number of rows the ledger
-/// needs does not grow with the terminal. 28 rows cover the five accounts as they
-/// read today — the tallest state, a stale account adding a `state ~NNm` gutter row,
-/// is 25 content rows — plus the footer, and Herdr clamps it as it does the width.
-pub const DEFAULT_HEIGHT: &str = "28";
+/// needs does not grow with the terminal. Herdr counts the popup's border, so 29 outer
+/// rows are 27 rows in the pane: the six accounts as they read today need 25 table
+/// rows, the frame keeps one blank row between that table and the footer, and the
+/// footer takes the last row. Herdr clamps it as it does the width.
+pub const DEFAULT_HEIGHT: &str = "29";
 
 /// The complete `herdr-plugin.toml` body.
 ///
@@ -260,7 +261,7 @@ mod tests {
             "title = \"quorgi\"",
             "placement = \"popup\"",
             "width = 84",
-            "height = 28",
+            "height = 29",
             "[[actions]]",
             "id = \"open\"",
             "title = \"Open quorgi\"",
@@ -316,9 +317,9 @@ mod tests {
 
         // Bare numbers: a quoted `"84"` would ask Herdr for a percentage instead.
         assert!(text.contains("\nwidth = 84\n"), "{text}");
-        assert!(text.contains("\nheight = 28\n"), "{text}");
+        assert!(text.contains("\nheight = 29\n"), "{text}");
         assert!(!text.contains("\"84\""), "{text}");
-        assert!(!text.contains("\"28\""), "{text}");
+        assert!(!text.contains("\"29\""), "{text}");
     }
 
     #[test]

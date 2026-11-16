@@ -738,7 +738,7 @@ fn the_dry_run_prints_the_manifest_the_binding_the_link_and_the_open_hint() {
         "{}",
         output.stdout
     );
-    assert!(output.stdout.contains("pane: 84 x 28"), "{}", output.stdout);
+    assert!(output.stdout.contains("pane: 84 x 29"), "{}", output.stdout);
     for line in [
         "id = \"quorgi\"",
         "name = \"quorgi\"",
@@ -746,7 +746,7 @@ fn the_dry_run_prints_the_manifest_the_binding_the_link_and_the_open_hint() {
         "min_herdr_version = \"0.9.5\"",
         "placement = \"popup\"",
         "width = 84",
-        "height = 28",
+        "height = 29",
         &format!("command = [\"{binary}\", \"pane\"]"),
         "contexts = [\"global\"]",
         "command = [\"herdr\", \"plugin\", \"pane\", \"open\", \"--plugin\", \"quorgi\", \"--entrypoint\", \"pane\", \"--placement\", \"popup\"]",

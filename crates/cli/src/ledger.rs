@@ -858,6 +858,7 @@ mod tests {
             refresh_ready: true,
             spinner_frame: 0,
             notice: None,
+            scroll: 0,
         }
     }
 

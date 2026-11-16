@@ -1315,6 +1315,7 @@ fn ledger_for_terminal(
         refresh_ready: true,
         spinner_frame: 0,
         notice: None,
+        scroll: 0,
     };
 
     let lines = ledger::lines(&view, columns);
@@ -1509,6 +1510,7 @@ fn draw_streamed(
         refresh_ready: true,
         spinner_frame: 0,
         notice: None,
+        scroll: 0,
     };
     redraw.draw(&ledger::lines(&view, redraw.width));
 }
