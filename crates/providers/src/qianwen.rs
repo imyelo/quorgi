@@ -48,10 +48,15 @@
 //!
 //! # The windows
 //!
-//! The gateway answers `per5HourPercentage`, `per1WeekPercentage` and
-//! `per1MonthPercentage` — **used** ratios in 0..1, not percentages — beside
-//! `per5HourResetTime`, `per1WeekResetTime` and `per1MonthResetTime` in milliseconds
-//! since the epoch. Each present ratio becomes one recurring window:
+//! **The live personal contract is monthly-only.** A real `QIANWENAI` personal
+//! account answered only `per1MonthPercentage` + `per1MonthResetTime` on 2026-11-16.
+//! `per1WeekPercentage` is the legacy cycle, and `per5HourPercentage` belongs to the
+//! Bailian/team consoles; neither has been observed on this site. The reader accepts
+//! any of the three anyway, so a capture that adds a window is used rather than
+//! dropped, and the docs do not mistake the legacy shape for a promise.
+//!
+//! Each present ratio is a **used** ratio in 0..1, not a percentage, beside a reset
+//! in milliseconds since the epoch:
 //!
 //! - `5h` / `5-hour`, duration 18 000 s;
 //! - `7d` / `Weekly`, duration 604 800 s;

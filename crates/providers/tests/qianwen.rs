@@ -79,6 +79,8 @@ fn mint_body() -> Vec<u8> {
     br#"{"code":"200","data":{"cliAccessToken":"console-token"},"successResponse":true}"#.to_vec()
 }
 
+/// Synthetic: all three windows, to exercise the generic reader. The live `QIANWENAI`
+/// personal contract is monthly-only; `tests/qianwen.rs` also pins that shape.
 fn usage_body() -> Vec<u8> {
     br#"{"code":"200","data":{"success":true,"httpStatus":200,"errorCode":"","errorMsg":"","DataV2":{"ret":["SUCCESS::ok"],"data":{"code":"SUCCESS","success":true,"data":{"per5HourPercentage":0.5,"per5HourResetTime":1789200000000,"per1WeekPercentage":0.25,"per1WeekResetTime":1789600000000,"per1MonthPercentage":0.1,"per1MonthResetTime":1794067200000}}}},"successResponse":true}"#.to_vec()
 }
@@ -224,6 +226,28 @@ fn only_the_windows_the_plan_has_are_produced() {
     assert_eq!(observation.windows[0].id, "7d");
     assert_eq!(observation.windows[0].used_percent, Some(0.0));
     // No balance response was queued; the third call fails quietly.
+    assert!(observation.balances.is_empty());
+}
+
+#[test]
+fn the_live_personal_shape_is_a_single_monthly_window() {
+    // 2026-11-16, real QIANWENAI personal account: only the monthly pair arrives,
+    // beside an empty errorCode on a successful envelope.
+    let body = br#"{"code":"200","requestId":"r","data":{"DataV2":{"ret":["SUCCESS::ok"],"data":{"msg":"Success.","code":"SUCCESS","data":{"per1MonthPercentage":0.0,"per1MonthResetTime":1797436800000},"success":true}},"success":true,"httpStatus":200,"errorCode":"","errorMsg":""},"httpStatusCode":"200","successResponse":true}"#.to_vec();
+    let replay = Replay::new(vec![ok(mint_body()), ok(body)]);
+
+    let observation = attempt(&account(), &replay, &signed_in()).expect("an answer");
+
+    assert_eq!(observation.windows.len(), 1);
+    assert_eq!(observation.windows[0].id, "monthly");
+    assert_eq!(observation.windows[0].used_percent, Some(0.0));
+    assert_eq!(
+        observation.windows[0]
+            .resets_at
+            .map(|reset| reset.as_millisecond()),
+        Some(1_797_436_800_000)
+    );
+    // The balance response is not queued; it fails quietly.
     assert!(observation.balances.is_empty());
 }
 
