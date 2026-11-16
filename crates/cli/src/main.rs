@@ -345,13 +345,19 @@ fn tabbar_line() -> String {
     if !environment.config_present {
         // The path is left out on purpose: it is long enough to push the fix off a tab
         // slot, and `doctor` and the pane both name it.
-        return tabbar::notice("quorgi: no config · setup", &config.tabbar);
+        return tabbar::notice(
+            &StartupProblem::no_config(&environment.config_path).line(),
+            &config.tabbar,
+        );
     }
 
     let accounts = tabbar_accounts(config);
 
     if accounts.is_empty() {
-        return tabbar::notice("quorgi: no accounts · add", &config.tabbar);
+        return tabbar::notice(
+            &StartupProblem::no_accounts(&environment.config_path).line(),
+            &config.tabbar,
+        );
     }
 
     // One read per account, and nothing else: a snapshot that is not there stays

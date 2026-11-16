@@ -25,7 +25,7 @@ use quorgi_core::redact::redact;
 
 use crate::pane::{
     Entry, View, balance_text, dim, empty_note, fit_cells, groups, provider_name, reset_cards_text,
-    tier, width_of,
+    tier, width_of, wrap,
 };
 
 // --- the table ---------------------------------------------------------------
@@ -647,37 +647,6 @@ impl Row {
     fn line(self) -> Line<'static> {
         Line::from(self.spans)
     }
-}
-
-/// `text` in chunks of at most `cells` columns, broken between words so a date or a
-/// currency is never cut in half. A word wider than the column gets its own chunk.
-fn wrap(text: &str, cells: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut current = String::new();
-    let mut used = 0;
-
-    for word in text.split_whitespace() {
-        let width = width_of(word);
-        if !current.is_empty() && used + 1 + width > cells {
-            chunks.push(std::mem::take(&mut current));
-            used = 0;
-        }
-        if !current.is_empty() {
-            current.push(' ');
-            used += 1;
-        }
-        current.push_str(&fit_cells(word, cells));
-        used += width;
-    }
-
-    if !current.is_empty() {
-        chunks.push(current);
-    }
-    if chunks.is_empty() {
-        chunks.push(String::new());
-    }
-
-    chunks
 }
 
 /// Cuts a line to `cells` display columns; a table line already is.

@@ -10,6 +10,8 @@
 //! The value is deliberately not an error type: it is never `?`-propagated into a
 //! runtime, it is worded by whichever surface asked.
 
+use std::path::Path;
+
 /// A reason quorgi cannot start, and what fixes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupProblem {
@@ -31,11 +33,31 @@ impl StartupProblem {
         }
     }
 
+    /// No configuration file at `path`: a fresh install, which is a state, not a failure.
+    ///
+    /// The two states below are named here rather than at each surface, because two
+    /// surfaces word them and a phrase written twice drifts.
+    pub fn no_config(path: &Path) -> Self {
+        Self::new(
+            "no config",
+            format!("no config file at {}", path.display()),
+            "quorgi setup",
+        )
+    }
+
+    /// A configuration that loaded and enables no account.
+    pub fn no_accounts(path: &Path) -> Self {
+        Self::new(
+            "no accounts",
+            format!("no enabled account in {}", path.display()),
+            "quorgi accounts add",
+        )
+    }
+
     /// The phrase for a surface that has one cell to say what went wrong.
     ///
     /// Read by the pane, which heads its error screen with it; the tab bar takes the
     /// whole [`StartupProblem::line`] instead.
-    #[allow(dead_code)] // the pane's error screen is the reader
     pub fn short(&self) -> &'static str {
         self.short
     }
@@ -53,12 +75,21 @@ impl StartupProblem {
     /// The one line a surface with a single line prints.
     ///
     /// The diagnosis comes first because a tab slot can cut the line's tail, and a hint
-    /// without the reason it belongs to says nothing. The command loses its binary name
-    /// here — `doctor`, not `quorgi doctor` — because the line's own prefix already says
-    /// `quorgi` and a tab slot is 32 cells by default: the fix has to survive in it.
+    /// without the reason it belongs to says nothing. The command keeps its own word
+    /// — `doctor`, `setup`, `add` — because the line's own prefix already says
+    /// `quorgi` and a tab slot is 32 cells by default: `quorgi: no accounts · accounts
+    /// add` does not fit in one.
     pub fn line(&self) -> String {
+        format!("quorgi: {} · {}", self.short, self.verb())
+    }
+
+    /// The fix's own verb: its last word, without the binary name.
+    ///
+    /// The fix is the whole command — `quorgi doctor`, `quorgi accounts add` — and a
+    /// one-line surface has room for its verb and not for its nouns.
+    pub fn verb(&self) -> &str {
         let command = self.fix.strip_prefix("quorgi ").unwrap_or(self.fix);
-        format!("quorgi: {} · {}", self.short, command)
+        command.rsplit(' ').next().unwrap_or(command)
     }
 
     /// The lines a person reads when there is room: the message, then the fix.
@@ -96,6 +127,18 @@ mod tests {
                 "  line: 3",
                 "hint: run quorgi doctor",
             ]
+        );
+    }
+
+    #[test]
+    fn the_line_keeps_the_command_s_own_word_and_not_its_nouns() {
+        assert_eq!(
+            StartupProblem::new("no accounts", "no accounts", "quorgi accounts add").line(),
+            "quorgi: no accounts · add"
+        );
+        assert_eq!(
+            StartupProblem::new("no config", "no config", "quorgi setup").line(),
+            "quorgi: no config · setup"
         );
     }
 }

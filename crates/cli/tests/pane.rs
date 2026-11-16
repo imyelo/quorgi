@@ -143,7 +143,7 @@ credential = { kind = "file", name = "/nonexistent/codex/auth.json" }
 }
 
 #[test]
-fn an_unparseable_config_exits_two() {
+fn an_unparseable_config_says_why_on_stdout_and_exits_two() {
     let home = temp_home();
     write_config(home.path(), "[[accounts]\n");
 
@@ -163,13 +163,58 @@ fn an_unparseable_config_exits_two() {
 }
 
 #[test]
-fn no_config_at_all_is_an_empty_pane_rather_than_an_error() {
+fn no_config_at_all_names_the_setup_command_instead_of_printing_nothing() {
     let home = temp_home();
 
     let pane = run(home.path(), &["pane"]);
 
     assert_eq!(pane.code, 0, "stderr: {}", pane.stderr);
-    assert!(pane.stdout.is_empty(), "{}", pane.stdout);
+    assert_eq!(
+        pane.stdout, "quorgi: no config · setup\n",
+        "a pipe that prints nothing is a pane that drew nothing"
+    );
+}
+
+#[test]
+fn a_config_with_no_account_names_the_add_command_instead_of_printing_nothing() {
+    let home = temp_home();
+    write_config(home.path(), "[providers.codex]\nttl_secs = 300\n");
+
+    let pane = run(home.path(), &["pane"]);
+
+    assert_eq!(pane.code, 0, "stderr: {}", pane.stderr);
+    assert_eq!(
+        pane.stdout, "quorgi: no accounts · add\n",
+        "a pipe that prints nothing is a pane that drew nothing"
+    );
+}
+
+#[test]
+fn a_disabled_account_is_no_account_at_all() {
+    let home = temp_home();
+    write_config(
+        home.path(),
+        r#"
+[providers.codex]
+ttl_secs = 300
+
+[[accounts]]
+id = "codex-main"
+provider = "codex"
+label = "Codex CLI"
+enabled = false
+credential = { kind = "none" }
+"#,
+    );
+
+    let pane = run(home.path(), &["pane"]);
+
+    assert_eq!(pane.code, 0, "stderr: {}", pane.stderr);
+    assert_eq!(
+        pane.stdout, "quorgi: no accounts · add\n",
+        "{}",
+        pane.stdout
+    );
 }
 
 #[test]

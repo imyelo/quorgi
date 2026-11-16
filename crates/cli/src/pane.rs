@@ -33,6 +33,15 @@
 //!
 //! When stdout is not a terminal there is nothing to draw on, so the command degrades
 //! to the same text `get` prints and exits 0: a pipe gets bytes, not escape codes.
+//!
+//! Every state the pane can be in is drawn. A configuration that cannot load, a
+//! missing configuration and a configuration with no account in it are frames of
+//! their own: one card with the reason, the details and the command that fixes it,
+//! over a footer that offers `q close · r retry`. The retry asks again without
+//! closing the popup, because the person who opened it is the one who can fix it,
+//! and a frame that says nothing is a frame a person cannot act on. A frame that
+//! could not be drawn at all says so on stdout in plain words: a popup shows stdout
+//! and nothing else, so words are what a person gets.
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
@@ -44,7 +53,7 @@ use std::time::Duration;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use jiff::Timestamp;
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
@@ -775,11 +784,9 @@ impl Title {
     /// the separator goes too and the label alone is cut to the cell. Padding is
     /// unstyled, so a bold title does not smear into the blanks after it.
     fn gutter(&self, cells: usize) -> Vec<Span<'static>> {
-        let bold = Style::default().add_modifier(Modifier::BOLD);
-
         if self.merged() {
             return filled(
-                vec![Span::styled(fit_cells(&self.label, cells), bold)],
+                vec![Span::styled(fit_cells(&self.label, cells), bold())],
                 cells,
             );
         }
@@ -788,7 +795,7 @@ impl Title {
         if room >= 1 {
             return filled(
                 vec![
-                    Span::styled(self.label.clone(), bold),
+                    Span::styled(self.label.clone(), bold()),
                     Span::styled(" · ", dim()),
                     Span::styled(fit_cells(&self.provider, room), dim()),
                 ],
@@ -797,7 +804,7 @@ impl Title {
         }
 
         filled(
-            vec![Span::styled(fit_cells(&self.label, cells), bold)],
+            vec![Span::styled(fit_cells(&self.label, cells), bold())],
             cells,
         )
     }
@@ -819,10 +826,7 @@ fn title_spans(title: &str, plan: &str, room: usize) -> Vec<Span<'static>> {
     // One space between the two is the minimum; less than that is no plan at all.
     let show_plan = !plan.is_empty() && title_cells + plan_cells + 2 <= room;
 
-    let mut spans = vec![Span::styled(
-        title,
-        Style::default().add_modifier(Modifier::BOLD),
-    )];
+    let mut spans = vec![Span::styled(title, bold())];
     let padding = if show_plan {
         room - title_cells - plan_cells
     } else {
@@ -891,7 +895,7 @@ fn mark_spans(item: &Prepared<'_>, style: &CardStyle) -> Vec<Span<'static>> {
         }
         let used = width_of(&fitted);
         spans.push(if mark.status {
-            Span::styled(fitted, Style::default().add_modifier(Modifier::BOLD))
+            Span::styled(fitted, bold())
         } else {
             Span::styled(fitted, dim())
         });
@@ -1010,6 +1014,11 @@ pub(crate) fn dim() -> Style {
     Style::default()
         .fg(Color::Reset)
         .add_modifier(Modifier::DIM)
+}
+
+/// The subject's own weight: the one thing a frame is about.
+pub(crate) fn bold() -> Style {
+    Style::default().add_modifier(Modifier::BOLD)
 }
 
 /// Three tiers, and only inside the pane: remaining below 15% is dangerous, below
@@ -1495,7 +1504,7 @@ fn ledger_state(item: &Prepared<'_>) -> Vec<Span<'static>> {
         }
         used += width_of(&text);
         spans.push(if mark.status {
-            Span::styled(text, Style::default().add_modifier(Modifier::BOLD))
+            Span::styled(text, bold())
         } else {
             Span::styled(text, dim())
         });
@@ -1665,6 +1674,37 @@ fn right_aligned(text: &str, cells: usize) -> String {
     }
 }
 
+/// `text` in chunks of at most `cells` columns, broken between words so a date or a
+/// currency is never cut in half. A word wider than the column gets its own chunk.
+pub(crate) fn wrap(text: &str, cells: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut used = 0;
+
+    for word in text.split_whitespace() {
+        let width = width_of(word);
+        if !current.is_empty() && used + 1 + width > cells {
+            chunks.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        if !current.is_empty() {
+            current.push(' ');
+            used += 1;
+        }
+        current.push_str(&fit_cells(word, cells));
+        used += width;
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+
+    chunks
+}
+
 /// A card cut to the rows that are left, closed by a border that counts what is
 /// missing. The border is the promise that the card is whole; a cut card must not
 /// keep it.
@@ -1797,14 +1837,23 @@ fn keys(view: &View<'_>, scrolls: bool, room: usize) -> Vec<Span<'static>> {
     // `q` is never gated, so it stays dim in every state and is never dropped.
     parts.push(vec![Span::styled("q close", dim())]);
 
-    while group_width(&parts) > room && parts.len() > 1 {
+    while group_width(&parts, "   ") > room && parts.len() > 1 {
         parts.remove(0);
     }
 
+    key_group(parts, "   ")
+}
+
+/// The key group as one line: the parts in order, separated by `separator`.
+///
+/// The separator is three spaces in the pane's own footer and a middot in the
+/// frame a blocked pane draws: the two are different surfaces, and each says its
+/// keys the way its own line does.
+fn key_group(parts: Vec<Vec<Span<'static>>>, separator: &str) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     for (index, part) in parts.into_iter().enumerate() {
         if index > 0 {
-            spans.push(Span::raw("   "));
+            spans.push(Span::raw(separator.to_string()));
         }
         spans.extend(part);
     }
@@ -1812,15 +1861,15 @@ fn keys(view: &View<'_>, scrolls: bool, room: usize) -> Vec<Span<'static>> {
     spans
 }
 
-/// The cells a group of key segments takes, the three blanks between them included.
-fn group_width(parts: &[Vec<Span<'static>>]) -> usize {
+/// The cells a group of key segments takes, the separators between them included.
+fn group_width(parts: &[Vec<Span<'static>>], separator: &str) -> usize {
     let words: usize = parts
         .iter()
         .flatten()
         .map(|span| width_of(span.content.as_ref()))
         .sum();
 
-    words + 3 * parts.len().saturating_sub(1)
+    words + width_of(separator) * parts.len().saturating_sub(1)
 }
 
 /// The spinner glyph for one frame; a large frame wraps rather than panics.
@@ -1913,6 +1962,278 @@ pub(crate) fn width_of(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
+// --- the blocked frames ---------------------------------------------------------
+
+/// Why the pane has no accounts to draw.
+///
+/// The two are different in kind, and they end differently: a configuration that
+/// cannot load is a failure, and an install with nothing in it is not. They are
+/// drawn the same way — one card with the reason, the details and the command —
+/// because a person looking at the popup needs the same thing in both cases: what
+/// happened, and what to run.
+enum Blocker {
+    /// A configuration that could not be loaded.
+    Broken(StartupProblem),
+    /// A configuration that loaded and holds no enabled account.
+    Empty(StartupProblem),
+}
+
+impl Blocker {
+    /// The problem behind the state: the reason, the details and the command.
+    fn problem(&self) -> &StartupProblem {
+        match self {
+            Blocker::Broken(problem) | Blocker::Empty(problem) => problem,
+        }
+    }
+
+    /// The text a pipe gets.
+    ///
+    /// A broken configuration gets the whole message: it is a failure, and the
+    /// details are the reason for it. An empty install gets one line — the same one
+    /// the tab bar shows — because there is nothing to report and a line is all a
+    /// pipe carries.
+    fn lines(&self) -> Vec<String> {
+        match self {
+            Blocker::Broken(problem) => problem.lines(),
+            Blocker::Empty(problem) => vec![problem.line()],
+        }
+    }
+
+    /// The exit a pipe gets: 2 for a failure, 0 for an install with nothing in it.
+    ///
+    /// C22 keeps 1 for an account that failed; a command that answered stays at 0.
+    fn code(&self) -> ExitCode {
+        match self {
+            Blocker::Broken(_) => ExitCode::from(2),
+            Blocker::Empty(_) => ExitCode::SUCCESS,
+        }
+    }
+}
+
+/// The state the environment is in when it has no account to show.
+///
+/// A missing configuration file is not an error — a fresh install has none — but it
+/// is not an account either, and a surface that shows nothing has to say which of
+/// the two it is in. A configuration that is there and holds no enabled account is
+/// the same kind of state with a different command.
+fn blocker(environment: &Environment) -> Option<Blocker> {
+    if !environment.config_present {
+        return Some(Blocker::Empty(StartupProblem::no_config(
+            &environment.config_path,
+        )));
+    }
+
+    if !environment
+        .config
+        .accounts
+        .iter()
+        .any(|account| account.enabled)
+    {
+        return Some(Blocker::Empty(StartupProblem::no_accounts(
+            &environment.config_path,
+        )));
+    }
+
+    None
+}
+
+/// The decision one attempt at starting makes.
+///
+/// The decision lives here and not in the event loop because it is the same
+/// decision twice: the first attempt says whether the pane opens at all, and the
+/// retry after `r` says whether it opens now. One function, one answer — and a
+/// test that can hold both to the same rule.
+///
+/// The environment is the answer when there is something to draw, and the frame
+/// that says why there is not is the failure.
+fn next(attempt: Result<Environment, StartupProblem>) -> Result<Environment, Blocker> {
+    match attempt {
+        Ok(environment) => match blocker(&environment) {
+            None => Ok(environment),
+            Some(state) => Err(state),
+        },
+        Err(problem) => Err(Blocker::Broken(problem)),
+    }
+}
+
+/// The frame the pane draws when it has no accounts to show.
+///
+/// One card — the pane's frame for a single subject — with the reason on its top
+/// border, the details under it and the command that fixes it on a row of its own.
+/// The card is as wide as the ledger and centred the same way, so a wide terminal
+/// buys the same blank margin the table gets, and a narrow one gets the card the
+/// pane's own accounts get.
+///
+/// The frame is a pure function of the problem and the size: it reads no file and
+/// takes no clock reading, so every state it draws is assertable without a
+/// terminal.
+pub fn render_blocked(problem: &StartupProblem, width: u16, height: u16) -> Vec<Line<'static>> {
+    let cells = width as usize;
+    let lines = height as usize;
+
+    if lines == 0 {
+        return Vec::new();
+    }
+
+    let footer = blocked_footer(width);
+
+    if cells < CARD_MIN_WIDTH {
+        return fit(Vec::new(), footer, lines);
+    }
+
+    let inset = if cells >= LEDGER_CELLS {
+        (cells - LEDGER_CELLS) / 2 + LEDGER_INSET
+    } else {
+        0
+    };
+    let card_cells = if cells >= LEDGER_CELLS {
+        LEDGER_CELLS - 2 * LEDGER_INSET
+    } else {
+        cells
+    };
+
+    // The footer keeps the last row and the frame keeps a row of air above it, so
+    // the card never sits flush against the keys.
+    let budget = lines.saturating_sub(2);
+    let card = blocked_card(problem, card_cells, cells - inset, budget);
+
+    let content = card.into_iter().map(|line| indented(line, inset)).collect();
+    fit(content, indented(footer, inset), lines)
+}
+
+/// The card a blocked pane draws: the reason on the border, the details under it,
+/// and the command that fixes it.
+///
+/// A border costs three rows around the words — the top, the bottom, and the air
+/// between the details and the command — so a frame too short for that drops the
+/// border and says the same things without it, the way a frame too short for an
+/// account's card does. The details are what a short frame gives up first: the
+/// reason and the command are the two things a frame cannot do without.
+fn blocked_card(
+    problem: &StartupProblem,
+    card_cells: usize,
+    frame_cells: usize,
+    budget: usize,
+) -> Vec<Line<'static>> {
+    let bordered = budget >= 3;
+    let style = CardStyle::card(
+        card_cells,
+        &Geometry {
+            bar: false,
+            tall: false,
+            time: false,
+        },
+    );
+    // The room the words have: inside the border, or the whole frame without one.
+    let room = if bordered { style.content } else { frame_cells };
+
+    let mut details: Vec<String> = Vec::new();
+    for line in problem.message().lines() {
+        // The border carries the reason already; the message repeats it.
+        if line.trim() == problem.short() {
+            continue;
+        }
+        details.extend(detail_lines(line, room));
+    }
+
+    let room_for_details = if bordered {
+        budget.saturating_sub(4)
+    } else {
+        budget.saturating_sub(2)
+    };
+
+    // A message the frame cannot hold is cut, and the last row it does draw says
+    // so: a frame must never claim a whole message it did not draw.
+    let cut = details.len() > room_for_details;
+    details.truncate(room_for_details);
+    if cut && let Some(last) = details.last_mut() {
+        *last = marked(last, room);
+    }
+
+    let row = |content: Vec<Span<'static>>| {
+        if bordered {
+            framed(&style, content)
+        } else {
+            Line::from(content)
+        }
+    };
+
+    let mut lines = Vec::new();
+
+    lines.push(if bordered {
+        titled_border(problem.short(), "", &style)
+    } else {
+        Line::from(Span::styled(fit_cells(problem.short(), room), bold()))
+    });
+
+    for detail in details {
+        lines.push(row(vec![Span::styled(detail, dim())]));
+    }
+
+    // The air between the reason and the command, when there is a reason to set it
+    // apart from.
+    if bordered && lines.len() > 1 {
+        lines.push(framed(&style, vec![Span::raw("")]));
+    }
+
+    lines.push(row(vec![Span::styled(
+        fit_cells(problem.fix(), room),
+        bold(),
+    )]));
+
+    if bordered {
+        lines.push(border(&style));
+    }
+
+    lines
+}
+
+/// One line of the message, wrapped to the frame and keeping the message's own
+/// indentation: a detail that continues keeps the indent it started with.
+fn detail_lines(line: &str, room: usize) -> Vec<String> {
+    let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+    let body = line.trim();
+
+    if body.is_empty() {
+        return vec![String::new()];
+    }
+
+    let cells = room.saturating_sub(width_of(&indent));
+    wrap(body, cells)
+        .into_iter()
+        .map(|chunk| format!("{indent}{chunk}"))
+        .collect()
+}
+
+/// The row that says the message did not fit: the text, cut to the frame, and an
+/// ellipsis so the reader knows there is more of it.
+fn marked(text: &str, room: usize) -> String {
+    if width_of(text) < room {
+        return format!("{text}…");
+    }
+
+    fit_cells(text, room)
+}
+
+/// The keys of a frame that has no accounts: `q close · r retry`.
+///
+/// The separator is the one the tab bar's own lines use. The retry is the part a
+/// narrow frame gives up — `q close` is never lost, exactly as in the pane's own
+/// footer.
+fn blocked_footer(width: u16) -> Line<'static> {
+    let room = width as usize;
+    let mut parts = vec![
+        vec![Span::styled("q close", dim())],
+        vec![Span::styled("r retry", dim())],
+    ];
+
+    while group_width(&parts, " · ") > room && parts.len() > 1 {
+        parts.pop();
+    }
+
+    Line::from(key_group(parts, " · "))
+}
+
 // --- the command ---------------------------------------------------------------
 
 /// The pane command: a terminal gets the interactive view, a pipe gets `get`'s text.
@@ -1922,37 +2243,145 @@ pub(crate) fn width_of(text: &str) -> usize {
 /// load therefore has to reach this function rather than end the process: the popup
 /// Herdr opens is the only place the reason can be read.
 pub fn run(start: fn() -> Result<Environment, StartupProblem>) -> ExitCode {
-    match start() {
-        Ok(environment) => run_configured(&environment),
-        Err(problem) => cannot_start(&problem),
+    if !io::stdout().is_terminal() {
+        return piped(start);
     }
+
+    popup(start)
 }
 
-/// One run of a configuration that loaded.
-fn run_configured(environment: &Environment) -> ExitCode {
-    if !io::stdout().is_terminal() {
-        return degraded(environment);
+/// A pipe gets text, never escape codes.
+///
+/// The bytes are the ones `get` prints, or the one line that says why there is
+/// nothing to print: a pipe that got nothing cannot be told apart from a pane that
+/// drew nothing.
+fn piped(start: fn() -> Result<Environment, StartupProblem>) -> ExitCode {
+    let state = match next(start()) {
+        Ok(environment) => return degraded(&environment),
+        Err(state) => state,
+    };
+
+    for line in state.lines() {
+        println!("{line}");
     }
 
-    match interactive(environment) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::from(2)
+    state.code()
+}
+
+/// The popup: the pane's own frames, and the frames it draws when it has nothing
+/// to show.
+///
+/// A configuration that cannot load is a screen and not an exit: the person who
+/// opened the popup is the one who can fix it, and `r` asks again without closing
+/// the popup. When the answer is an environment with accounts in it, the pane takes
+/// over the same popup.
+fn popup(start: fn() -> Result<Environment, StartupProblem>) -> ExitCode {
+    let mut screen: Option<Screen> = None;
+
+    loop {
+        let state = match next(start()) {
+            Ok(environment) => {
+                // There is something to draw: the pane takes over this popup.
+                let screen = match screen.take() {
+                    Some(screen) => screen,
+                    None => match Screen::start() {
+                        Ok(screen) => screen,
+                        Err(error) => return cannot_draw(&error.to_string()),
+                    },
+                };
+                return run_configured(&environment, screen);
+            }
+            Err(state) => state,
+        };
+
+        // The frame needs a terminal, and the popup keeps the one it has.
+        if screen.is_none() {
+            match Screen::start() {
+                Ok(started) => screen = Some(started),
+                Err(error) => return cannot_draw_state(&state, &error.to_string()),
+            }
+        }
+
+        let frame = screen.as_mut().expect("the screen is there");
+        match wait_for_answer(frame, state.problem()) {
+            Ok(Answer::Retry) => continue,
+            Ok(Answer::Close) => return ExitCode::SUCCESS,
+            Err(error) => return cannot_draw(&error.to_string()),
         }
     }
 }
 
-/// A configuration that did not load: the reason, where a person can read it.
+/// What the person chose on a frame that has nothing to show.
+enum Answer {
+    /// `r`: ask again, in this popup.
+    Retry,
+    /// `q` or Esc: close the popup.
+    Close,
+}
+
+/// Draws the frame of a pane that has nothing to show, and waits for the answer.
 ///
-/// The exit is 2 because nothing was drawn, and stdout carries the text because that is
-/// the only stream a popup or a pipe shows.
-fn cannot_start(problem: &StartupProblem) -> ExitCode {
-    for line in problem.lines() {
+/// The wait is a read and not a poll: nothing in this frame moves, so there is
+/// nothing to redraw until a key arrives — except a resize, which draws the frame
+/// again in its new size.
+fn wait_for_answer(screen: &mut Screen, problem: &StartupProblem) -> io::Result<Answer> {
+    draw_blocked(&mut screen.terminal, problem)?;
+
+    loop {
+        match event::read()? {
+            Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
+                KeyCode::Char('r') => return Ok(Answer::Retry),
+                KeyCode::Char('q') | KeyCode::Esc => return Ok(Answer::Close),
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    return Ok(Answer::Close);
+                }
+                _ => {}
+            },
+            Event::Resize(_, _) => draw_blocked(&mut screen.terminal, problem)?,
+            _ => {}
+        }
+    }
+}
+
+/// Draws the frame of a pane that has nothing to show.
+fn draw_blocked<B: Backend>(
+    terminal: &mut Terminal<B>,
+    problem: &StartupProblem,
+) -> io::Result<()> {
+    terminal
+        .draw(|frame| {
+            let area = frame.area();
+            let lines = render_blocked(problem, area.width, area.height);
+            frame.render_widget(Paragraph::new(lines), area);
+        })
+        .map(|_| ())
+}
+
+/// One run of a configuration that loaded.
+fn run_configured(environment: &Environment, screen: Screen) -> ExitCode {
+    match interactive(environment, screen) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => cannot_draw(&error.to_string()),
+    }
+}
+
+/// A frame that could not be drawn.
+///
+/// The words go to stdout: it is the only stream a popup shows, and a person
+/// looking at an empty box learns nothing from an exit code. The exit is 2 because
+/// nothing was drawn.
+fn cannot_draw(reason: &str) -> ExitCode {
+    println!("quorgi: cannot draw the pane: {reason}");
+    ExitCode::from(2)
+}
+
+/// The same, after the state has said what it would have drawn.
+fn cannot_draw_state(state: &Blocker, reason: &str) -> ExitCode {
+    for line in state.lines() {
         println!("{line}");
     }
 
-    ExitCode::from(2)
+    cannot_draw(reason)
 }
 
 /// The same bytes `get` prints, produced by the same gather with the same trigger.
@@ -2014,7 +2443,7 @@ fn refresh_ready(
 }
 
 /// The interactive half: cache first, one refresh behind it, then keep drawing.
-fn interactive(environment: &Environment) -> io::Result<()> {
+fn interactive(environment: &Environment, mut screen: Screen) -> io::Result<()> {
     let accounts: Vec<Account> = environment
         .config
         .accounts
@@ -2034,7 +2463,6 @@ fn interactive(environment: &Environment) -> io::Result<()> {
     // its completion and a resize all leave it where the person put it, and the
     // renderer clamps it to whatever the new frame can hold.
     let mut scroll = 0usize;
-    let mut screen = Screen::start()?;
 
     loop {
         let now = Timestamp::now();
@@ -4326,5 +4754,379 @@ mod tests {
             "no bar at 28 columns: {narrow}"
         );
         assert!(!narrow.contains("resets in"), "{narrow}");
+    }
+
+    // --- the blocked frames -----------------------------------------------------
+
+    /// A configuration that cannot load, with the shape the parser gives it.
+    fn invalid_config() -> StartupProblem {
+        StartupProblem::new(
+            "invalid config",
+            "invalid config\n  \
+             path: /home/u/.config/quorgi/config.toml\n  \
+             line: 3\n  \
+             field: providers.codex.ttl_secs\n  \
+             detail: expected a positive integer",
+            "quorgi doctor",
+        )
+    }
+
+    /// A configuration that is not there at all.
+    fn no_config() -> StartupProblem {
+        StartupProblem::no_config(std::path::Path::new("/home/u/.config/quorgi/config.toml"))
+    }
+
+    /// A configuration that is there and holds no account.
+    fn no_accounts() -> StartupProblem {
+        StartupProblem::no_accounts(std::path::Path::new("/home/u/.config/quorgi/config.toml"))
+    }
+
+    /// The blocked frame as the cells a person would see.
+    fn grid_blocked(problem: &StartupProblem, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
+        draw_blocked(&mut terminal, problem).expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| {
+                        buffer
+                            .cell((x, y))
+                            .map_or(" ", |cell| cell.symbol())
+                            .to_string()
+                    })
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// The blocked frame as lines with their trailing blanks removed.
+    fn rows_blocked(problem: &StartupProblem, width: u16, height: u16) -> Vec<String> {
+        grid_blocked(problem, width, height)
+            .iter()
+            .map(|row| row.trim_end().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn a_configuration_that_cannot_load_is_a_card_with_the_reason_and_the_command() {
+        let problem = invalid_config();
+        let rows = rows_blocked(&problem, 84, 27);
+
+        // The reason is the card's title, the details are its rows, and the command
+        // is the one line a person acts on.
+        assert!(rows[0].starts_with("    +- invalid config"), "{}", rows[0]);
+        assert!(
+            rows[1].contains("path: /home/u/.config/quorgi/config.toml"),
+            "{}",
+            rows[1]
+        );
+        assert!(rows[2].contains("line: 3"), "{}", rows[2]);
+        assert!(
+            rows[3].contains("field: providers.codex.ttl_secs"),
+            "{}",
+            rows[3]
+        );
+        assert!(
+            rows[4].contains("detail: expected a positive integer"),
+            "{}",
+            rows[4]
+        );
+        assert!(rows[5].trim_end().ends_with('|'), "{}", rows[5]);
+        assert!(rows[6].contains("quorgi doctor"), "{}", rows[6]);
+        assert!(rows[7].trim_end().ends_with('+'), "{}", rows[7]);
+
+        // The frame keeps a row of air above the footer, and the footer offers the
+        // retry.
+        assert_eq!(rows[25].trim(), "", "{rows:#?}");
+        assert!(rows[26].contains("q close · r retry"), "{}", rows[26]);
+    }
+
+    #[test]
+    fn the_reason_is_the_card_s_title_and_the_message_does_not_repeat_it() {
+        let rows = rows_blocked(&invalid_config(), 84, 27);
+
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains("invalid config"))
+                .count(),
+            1,
+            "the reason is said once: {rows:#?}"
+        );
+    }
+
+    #[test]
+    fn the_card_is_as_wide_as_the_ledger_and_centred_the_same_way() {
+        let rows = grid_blocked(&invalid_config(), 84, 27);
+
+        // Four cells of margin, like the ledger's own frame, and the card ends
+        // where the ledger's table ends.
+        assert_eq!(at(&rows[0], 4), '+', "{}", rows[0]);
+        assert_eq!(at(&rows[0], 79), '+', "{}", rows[0]);
+        assert_eq!(width_of(rows[0].trim_end()), 80, "{}", rows[0]);
+        assert_eq!(cell_of(&rows[26], "q close"), 4, "{}", rows[26]);
+    }
+
+    #[test]
+    fn a_missing_configuration_names_the_path_and_the_command_that_makes_one() {
+        let rows = rows_blocked(&no_config(), 84, 27);
+
+        assert!(rows[0].contains("+- no config"), "{}", rows[0]);
+        assert!(
+            rows[1].contains("no config file at /home/u/.config/quorgi/config.toml"),
+            "{}",
+            rows[1]
+        );
+        assert!(rows[3].contains("quorgi setup"), "{}", rows[3]);
+        assert!(rows[26].contains("q close · r retry"), "{}", rows[26]);
+    }
+
+    #[test]
+    fn a_configuration_with_no_account_names_the_path_and_the_command_that_adds_one() {
+        let rows = rows_blocked(&no_accounts(), 84, 27);
+
+        assert!(rows[0].contains("+- no accounts"), "{}", rows[0]);
+        assert!(
+            rows[1].contains("no enabled account in /home/u/.config/quorgi/config.toml"),
+            "{}",
+            rows[1]
+        );
+        assert!(rows[3].contains("quorgi accounts add"), "{}", rows[3]);
+    }
+
+    #[test]
+    fn the_reason_and_the_command_carry_the_weight_the_details_do_not() {
+        let mut terminal = Terminal::new(TestBackend::new(84, 27)).expect("test terminal");
+        draw_blocked(&mut terminal, &invalid_config()).expect("draw");
+        let buffer = terminal.backend().buffer().clone();
+        let rows = grid_blocked(&invalid_config(), 84, 27);
+
+        assert!(
+            modifier_at(&buffer, 0, cell_of(&rows[0], "invalid config")).contains(Modifier::BOLD),
+            "the reason is the card's own weight: {}",
+            rows[0]
+        );
+        assert!(
+            modifier_at(&buffer, 1, cell_of(&rows[1], "path:")).contains(Modifier::DIM),
+            "the details are secondary: {}",
+            rows[1]
+        );
+        assert!(
+            modifier_at(&buffer, 6, cell_of(&rows[6], "quorgi doctor")).contains(Modifier::BOLD),
+            "the command is the one line a person acts on: {}",
+            rows[6]
+        );
+    }
+
+    #[test]
+    fn a_long_detail_is_wrapped_and_never_cut_in_the_middle_of_a_word() {
+        let problem = StartupProblem::new(
+            "invalid config",
+            "invalid config\n  detail: unknown provider id \"nope\"; known providers: codex, \
+             zai, minimax, newapi, opencode-go, magpie, qianwen",
+            "quorgi doctor",
+        );
+        let rows = rows_blocked(&problem, 84, 27);
+
+        // The detail is one long line; it takes two rows, and neither of them is cut
+        // in the middle of a word.
+        assert!(
+            rows[1].contains("detail: unknown provider id"),
+            "{}",
+            rows[1]
+        );
+        assert!(
+            rows[1].contains("known providers: codex, zai,"),
+            "{}",
+            rows[1]
+        );
+        assert!(
+            rows[2].contains("minimax, newapi, opencode-go,"),
+            "{}",
+            rows[2]
+        );
+        assert!(rows[2].contains("magpie, qianwen"), "{}", rows[2]);
+        assert!(!rows[1].contains('…'), "nothing was cut: {}", rows[1]);
+        assert!(!rows[2].contains('…'), "nothing was cut: {}", rows[2]);
+    }
+
+    #[test]
+    fn a_message_the_frame_cannot_hold_is_cut_and_the_cut_is_said() {
+        let problem = invalid_config();
+
+        // Seven rows for the card: the border, three details, the air, the command
+        // and the border that closes it. The fourth detail does not fit, so the last
+        // row that is drawn says so.
+        let rows = rows_blocked(&problem, 84, 9);
+
+        assert!(rows[0].contains("+- invalid config"), "{}", rows[0]);
+        assert!(rows[1].contains("path:"), "{}", rows[1]);
+        assert!(rows[2].contains("line: 3"), "{}", rows[2]);
+        assert!(rows[3].contains("field:"), "{}", rows[3]);
+        assert!(rows[3].contains('…'), "{}", rows[3]);
+        assert!(rows[5].contains("quorgi doctor"), "{}", rows[5]);
+        assert!(rows[6].trim_end().ends_with('+'), "{}", rows[6]);
+        assert!(rows[8].contains("q close · r retry"), "{}", rows[8]);
+    }
+
+    #[test]
+    fn a_frame_too_short_for_the_card_drops_the_border_and_says_the_same_things() {
+        let rows = rows_blocked(&invalid_config(), 84, 4);
+
+        // Four rows are too few for a border, the air and the command, so the frame
+        // says the reason and the command and nothing else.
+        assert!(rows[0].contains("invalid config"), "{rows:#?}");
+        assert!(!rows[0].contains('+'), "no half-drawn border: {rows:#?}");
+        assert!(rows[1].contains("quorgi doctor"), "{rows:#?}");
+        assert!(rows[3].contains("q close · r retry"), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_narrow_frame_keeps_the_close_key_and_gives_up_the_retry() {
+        let rows = rows_blocked(&invalid_config(), 12, 8);
+
+        assert!(rows[7].contains("q close"), "{}", rows[7]);
+        assert!(!rows[7].contains("r retry"), "{}", rows[7]);
+    }
+
+    #[test]
+    fn a_narrow_frame_keeps_the_card_closed() {
+        // The words are cut to the frame, never past it: a card whose right border
+        // is gone is not a card.
+        for width in [8u16, 12, 20, 40, 84] {
+            let rows = grid_blocked(&invalid_config(), width, 12);
+            let last = width as usize - 1;
+
+            for row in &rows {
+                if row.starts_with('+') {
+                    assert_eq!(at(row, last), '+', "{width} columns: {row:?}");
+                }
+                assert!(
+                    width_of(row.trim_end()) <= width as usize,
+                    "{width} columns drew a row outside its box: {row:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_frame_keeps_its_footer_and_never_claims_more_cells_than_it_has() {
+        for (width, height) in [
+            (84u16, 27u16),
+            (84, 6),
+            (84, 4),
+            (84, 2),
+            (84, 1),
+            (40, 9),
+            (28, 7),
+            (12, 5),
+        ] {
+            let rows = grid_blocked(&invalid_config(), width, height);
+
+            assert_eq!(rows.len(), height as usize, "{width}x{height}");
+            for row in &rows {
+                assert_eq!(
+                    width_of(row),
+                    width as usize,
+                    "{width}x{height} drew a row outside its box: {row:?}"
+                );
+            }
+            assert!(
+                rows[height as usize - 1].contains("q close"),
+                "{width}x{height} lost its footer: {rows:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_too_narrow_for_a_card_keeps_the_footer_alone() {
+        let rows = rows_blocked(&invalid_config(), 4, 6);
+
+        // Four cells cannot hold the close key in full, and the frame cuts it the
+        // way the pane's own footer is cut — but the key is there.
+        assert!(rows[5].starts_with('q'), "{rows:#?}");
+        assert_eq!(rows[0].trim(), "", "{rows:#?}");
+    }
+
+    #[test]
+    fn a_broken_configuration_says_the_whole_message_and_an_empty_one_says_one_line() {
+        assert_eq!(
+            Blocker::Broken(invalid_config()).lines(),
+            vec![
+                "invalid config",
+                "  path: /home/u/.config/quorgi/config.toml",
+                "  line: 3",
+                "  field: providers.codex.ttl_secs",
+                "  detail: expected a positive integer",
+                "hint: run quorgi doctor",
+            ]
+        );
+        assert_eq!(
+            Blocker::Empty(no_config()).lines(),
+            vec!["quorgi: no config · setup"]
+        );
+        assert_eq!(
+            Blocker::Empty(no_accounts()).lines(),
+            vec!["quorgi: no accounts · add"]
+        );
+    }
+
+    /// An environment with the given configuration and config file, for the decision
+    /// the retry makes.
+    fn environment(config: Config, present: bool) -> Environment {
+        let home = std::env::temp_dir().join("quorgi-pane-decision");
+        Environment {
+            config,
+            config_present: present,
+            config_path: PathBuf::from("/home/u/.config/quorgi/config.toml"),
+            store: SnapshotStore::new(home.join("snapshots")),
+            state: StateStore::new(home.join("state.json")),
+            locks: home.join("locks"),
+            secrets: home.join("secrets"),
+        }
+    }
+
+    #[test]
+    fn the_answer_decides_whether_the_pane_opens_or_a_frame_explains_why_not() {
+        // A configuration with an account: the pane takes over.
+        let ready = environment(
+            config_with("[[accounts]]\nid = \"codex-main\"\nprovider = \"codex\"\n"),
+            true,
+        );
+        assert!(next(Ok(ready)).is_ok());
+
+        // A configuration with no account in it: the frame says so.
+        let empty = environment(Config::default(), true);
+        let Err(state) = next(Ok(empty)) else {
+            panic!("an empty configuration is a frame, not a pane");
+        };
+        assert_eq!(state.lines(), vec!["quorgi: no accounts · add"]);
+
+        // No configuration file at all: the frame says that instead.
+        let missing = environment(Config::default(), false);
+        let Err(state) = next(Ok(missing)) else {
+            panic!("a missing configuration is a frame, not a pane");
+        };
+        assert_eq!(state.lines(), vec!["quorgi: no config · setup"]);
+
+        // A configuration that cannot load: the frame says why.
+        let Err(state) = next(Err(invalid_config())) else {
+            panic!("a broken configuration is a frame, not a pane");
+        };
+        assert_eq!(state.lines()[0], "invalid config", "{:?}", state.lines());
+    }
+
+    #[test]
+    fn a_disabled_account_is_no_account_at_all() {
+        let config = config_with(
+            "[[accounts]]\nid = \"codex-main\"\nprovider = \"codex\"\nenabled = false\n",
+        );
+        let disabled = environment(config, true);
+
+        let Err(state) = next(Ok(disabled)) else {
+            panic!("a disabled account is no account");
+        };
+        assert_eq!(state.lines(), vec!["quorgi: no accounts · add"]);
     }
 }
