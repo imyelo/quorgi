@@ -85,7 +85,16 @@ macro_rules! registry {
     };
 }
 
-registry!(codex => "CX", zai, opencode_go, minimax, newapi, magpie, qianwen, deepseek);
+registry!(
+    codex => "CX",
+    zai,
+    opencode_go,
+    minimax,
+    newapi,
+    magpie,
+    qianwen,
+    deepseek => "DS"
+);
 
 /// The registry entry for one id, if this build registers it.
 fn registration(id: &str) -> Option<&'static Registration> {
@@ -107,8 +116,9 @@ pub fn limits(id: &str, overrides: Option<&ProviderConfig>) -> Option<RefreshPol
 }
 
 /// The short name people write for one provider's product, when the registry states
-/// one: Codex is `CX`, since initials would say `CC` and `CC` is Claude Code. The tab
-/// bar prints it in `{short}` ahead of anything it would derive from a label.
+/// one: Codex is `CX`, since initials would say `CC` and `CC` is Claude Code; DeepSeek
+/// is `DS` whatever casing the account's label happens to use. The tab bar prints it in
+/// `{short}` ahead of anything it would derive from a label.
 pub fn short(id: &str) -> Option<&'static str> {
     registration(id)?.short
 }
@@ -180,7 +190,7 @@ pub mod zai;
 
 #[cfg(test)]
 mod tests {
-    use super::{PROVIDER_IDS, limits};
+    use super::{PROVIDER_IDS, limits, short};
     use quorgi_core::config::ProviderConfig;
 
     /// The ids this build registers, in registry order.
@@ -198,6 +208,17 @@ mod tests {
     #[test]
     fn the_id_list_is_the_registry_in_order() {
         assert_eq!(PROVIDER_IDS, EXPECTED);
+    }
+
+    #[test]
+    fn the_stated_short_names_are_the_ones_people_write() {
+        // `codex` derives `CC` from its label, which people read as Claude Code, and
+        // `deepseek` derives from whatever casing the account was given: both state theirs.
+        assert_eq!(short("codex"), Some("CX"));
+        assert_eq!(short("deepseek"), Some("DS"));
+
+        // A provider whose label already reads right states nothing and derives it.
+        assert_eq!(short("zai"), None);
     }
 
     #[test]
