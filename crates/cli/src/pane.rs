@@ -615,6 +615,9 @@ struct Row {
     /// The same time without those words: the ledger's header already says
     /// `resets in`, so the column holds only the countdown.
     countdown: String,
+    /// The colour the countdown earns while its reset is near; `None` keeps it
+    /// secondary text.
+    tone: Option<Color>,
 }
 
 /// A word in the status row. The marker is the account's state; the age is how old
@@ -658,6 +661,7 @@ fn prepare<'a>(entry: &'a Entry<'a>, now: Timestamp) -> Prepared<'a> {
                         percent: window.remaining_percent,
                         time: timed(window, &countdown),
                         countdown,
+                        tone: countdown_tier(window, now),
                     }
                 })
                 .collect()
@@ -808,10 +812,10 @@ fn card_lines(
                 for row in &item.rows {
                     lines.push(framed(
                         style,
-                        value_spans(&row.name, row.percent, &row.time, style),
+                        value_spans(&row.name, row.percent, &row.time, row.tone, style),
                     ));
                     if style.tall && style.time && !row.time.is_empty() {
-                        lines.push(framed(style, time_spans(&row.time, style)));
+                        lines.push(framed(style, time_spans(&row.time, row.tone, style)));
                     }
                 }
                 lines.extend(balance_lines(snapshot, display, style));
@@ -1001,6 +1005,7 @@ fn value_spans(
     name: &str,
     percent: Option<f64>,
     time: &str,
+    tone: Option<Color>,
     style: &CardStyle,
 ) -> Vec<Span<'static>> {
     let mut spans = vec![Span::raw(pad(
@@ -1018,10 +1023,13 @@ fn value_spans(
         spans.push(Span::raw(" ".repeat(CARD_BAR_GAP)));
     }
 
-    let tone = Style::default().fg(tier(percent).unwrap_or(Color::Reset));
+    let percent_tone = Style::default().fg(tier(percent).unwrap_or(Color::Reset));
     match format_percent(percent) {
         Some(text) => {
-            spans.push(Span::styled(format!("{text:>PERCENT_CELLS$}"), tone));
+            spans.push(Span::styled(
+                format!("{text:>PERCENT_CELLS$}"),
+                percent_tone,
+            ));
             spans.push(Span::styled(" left", dim()));
         }
         None => {
@@ -1038,20 +1046,34 @@ fn value_spans(
             .saturating_sub(CARD_VALUE_CELLS + CARD_BAR_GAP);
         if room > 0 {
             spans.push(Span::raw(" ".repeat(CARD_BAR_GAP)));
-            spans.push(Span::styled(fit_cells(time, room), dim()));
+            spans.extend(time_cell(time, tone, room));
         }
     }
 
     spans
 }
 
+/// A time cell in two weights: the words that name the countdown stay secondary while
+/// the number carries the tone, as the percentage does beside `left`. Cut to `room`
+/// first, so a tone colours what is left of the countdown and not what did not fit.
+fn time_cell(text: &str, tone: Option<Color>, room: usize) -> Vec<Span<'static>> {
+    let fitted = fit_cells(text, room);
+    match (tone, fitted.rsplit_once(' ')) {
+        (Some(colour), Some((words, countdown))) => vec![
+            Span::styled(format!("{words} "), dim()),
+            Span::styled(countdown.to_string(), Style::default().fg(colour)),
+        ],
+        (Some(colour), None) => vec![Span::styled(fitted, Style::default().fg(colour))],
+        (None, _) => vec![Span::styled(fitted, dim())],
+    }
+}
+
 /// The time under a window's numbers, starting where the bar starts.
-fn time_spans(time: &str, style: &CardStyle) -> Vec<Span<'static>> {
+fn time_spans(time: &str, tone: Option<Color>, style: &CardStyle) -> Vec<Span<'static>> {
     let room = style.content.saturating_sub(style.name_cells);
-    vec![
-        Span::raw(" ".repeat(style.name_cells)),
-        Span::styled(fit_cells(time, room), dim()),
-    ]
+    let mut spans = vec![Span::raw(" ".repeat(style.name_cells))];
+    spans.extend(time_cell(time, tone, room));
+    spans
 }
 
 /// A dim sentence in the card, from the first cell: `no windows reported`.
@@ -1120,6 +1142,35 @@ pub(crate) fn tier(remaining: Option<f64>) -> Option<Color> {
     } else {
         Color::Green
     })
+}
+
+/// The countdown's tone: the same three tiers as the percentage, measured on the
+/// share of the window's own span that is still ahead of it. A reset that is near
+/// reads red, then yellow, so `resets in 20m` on a five-hour window is not mistaken
+/// for the same thing on a monthly one.
+///
+/// Anything further off, an allowance, and a window whose span is unknown all earn
+/// no tone: a distant reset is a fact, not a warning, and stays secondary text.
+pub(crate) fn countdown_tier(window: &Window, now: Timestamp) -> Option<Color> {
+    if window.kind != WindowKind::Recurring {
+        return None;
+    }
+    let span = window.duration_secs? as f64;
+    if span <= 0.0 {
+        return None;
+    }
+    let ahead = (window.resets_at?.as_second() - now.as_second()).max(0) as f64;
+    tier(Some(ahead / span * 100.0)).filter(|colour| *colour != Color::Green)
+}
+
+/// A countdown's style: the tier's colour when the reset is near, secondary text
+/// otherwise. A tinted countdown is not dimmed — the percentage beside it is not
+/// either, and dim red reads as brown on more than one theme.
+fn countdown_style(tone: Option<Color>) -> Style {
+    match tone {
+        Some(colour) => Style::default().fg(colour),
+        None => dim(),
+    }
 }
 
 /// When a window resets, or the span an allowance covers.
@@ -1207,7 +1258,7 @@ fn balance_lines(
         Some(share) => {
             let mut lines = vec![framed(
                 style,
-                value_spans("balance", Some(share), "", style),
+                value_spans("balance", Some(share), "", None, style),
             )];
             lines.extend(
                 texts
@@ -1611,11 +1662,9 @@ fn ledger_data(item: &Prepared<'_>, display: &DisplayConfig) -> Vec<Vec<Span<'st
                 rows.extend(ledger_balance_rows(snapshot, display));
                 rows.push(ledger_note(&empty_note(snapshot)));
             } else {
-                rows.extend(
-                    item.rows
-                        .iter()
-                        .map(|row| ledger_window_row(&row.name, row.percent, &row.countdown)),
-                );
+                rows.extend(item.rows.iter().map(|row| {
+                    ledger_window_row(&row.name, row.percent, &row.countdown, row.tone)
+                }));
                 rows.extend(ledger_balance_rows(snapshot, display));
             }
             rows.extend(ledger_reset_rows(snapshot));
@@ -1626,7 +1675,12 @@ fn ledger_data(item: &Prepared<'_>, display: &DisplayConfig) -> Vec<Vec<Span<'st
 }
 
 /// One window: name, bar, percentage, and the countdown under the header's `resets in`.
-fn ledger_window_row(name: &str, percent: Option<f64>, countdown: &str) -> Vec<Span<'static>> {
+fn ledger_window_row(
+    name: &str,
+    percent: Option<f64>,
+    countdown: &str,
+    tone: Option<Color>,
+) -> Vec<Span<'static>> {
     let mut spans = vec![
         Span::raw(pad(fit_cells(name, CARD_NAME_CELLS), CARD_NAME_CELLS)),
         Span::raw(" ".repeat(LEDGER_NAME_GAP)),
@@ -1640,10 +1694,13 @@ fn ledger_window_row(name: &str, percent: Option<f64>, countdown: &str) -> Vec<S
     }
     spans.push(Span::raw(" ".repeat(CARD_BAR_GAP)));
 
-    let tone = Style::default().fg(tier(percent).unwrap_or(Color::Reset));
+    let percent_tone = Style::default().fg(tier(percent).unwrap_or(Color::Reset));
     match format_percent(percent) {
         Some(text) => {
-            spans.push(Span::styled(format!("{text:>PERCENT_CELLS$}"), tone));
+            spans.push(Span::styled(
+                format!("{text:>PERCENT_CELLS$}"),
+                percent_tone,
+            ));
             spans.push(Span::styled(" left", dim()));
         }
         None => {
@@ -1656,7 +1713,7 @@ fn ledger_window_row(name: &str, percent: Option<f64>, countdown: &str) -> Vec<S
 
     spans.push(Span::styled(
         right_aligned(countdown, LEDGER_COUNTDOWN_CELLS),
-        dim(),
+        countdown_style(tone),
     ));
     filled(spans, LEDGER_DATA_CELLS)
 }
@@ -1711,7 +1768,7 @@ fn ledger_balance_rows(snapshot: &Snapshot, display: &DisplayConfig) -> Vec<Vec<
 
     match balance_share(snapshot).filter(|share| share.is_finite()) {
         Some(share) => {
-            let mut rows = vec![ledger_window_row("balance", Some(share), "")];
+            let mut rows = vec![ledger_window_row("balance", Some(share), "", None)];
             rows.extend(texts.iter().map(|text| ledger_continuation(text)));
             rows
         }
@@ -3205,6 +3262,36 @@ mod tests {
     }
 
     #[test]
+    fn the_ledger_tints_a_countdown_that_is_near_its_reset() {
+        // The fixture's span is five hours, so thirty minutes left is a tenth of it
+        // and three hours is more than half.
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.windows = vec![
+            Window {
+                resets_at: Some(now() + jiff::SignedDuration::from_secs(30 * 60)),
+                ..window("near", 90.0)
+            },
+            Window {
+                resets_at: Some(now() + jiff::SignedDuration::from_secs(3 * 3_600)),
+                ..window("far", 90.0)
+            },
+        ];
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let view = pane(&entries, &display);
+        let rows = grid(&view, 80, 12);
+        let buffer = drawn(&view, 80, 12);
+        let at = |row: usize, needle: &str| {
+            let column = cell_of(&rows[row], needle) as u16;
+            buffer.cell((column, row as u16)).map(|cell| cell.fg)
+        };
+
+        assert_eq!(at(3, "30m0s"), Some(Color::Red));
+        assert_eq!(at(4, "3h0m"), Some(Color::Reset));
+    }
+
+    #[test]
     fn one_account_fills_a_card_with_its_identity_plan_windows_and_times() {
         let snapshot = snapshot("codex-main", "codex", Status::Ok);
         let entries = [entry("main", "codex", &snapshot)];
@@ -3476,6 +3563,46 @@ mod tests {
             assert_eq!(tone(row, 14), Some(*colour), "the bar at row {row}");
             assert_eq!(tone(row, 30), Some(*colour), "the number at row {row}");
         }
+    }
+
+    #[test]
+    fn a_countdown_carries_the_tier_of_the_span_it_has_left_and_a_distant_one_stays_secondary() {
+        // A five-hour window: half an hour left is a tenth of the span, an hour and a
+        // half is three tenths, and three hours is more than half.
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.windows = [30 * 60, 90 * 60, 3 * 3_600]
+            .iter()
+            .enumerate()
+            .map(|(index, ahead)| Window {
+                resets_at: Some(now() + jiff::SignedDuration::from_secs(*ahead)),
+                ..window(&format!("w{index}"), 90.0)
+            })
+            .collect();
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let view = pane(&entries, &display);
+        let rows = grid(&view, 64, 10);
+        let buffer = drawn(&view, 64, 10);
+
+        let cell = |row: usize, needle: &str| {
+            let column = cell_of(&rows[row], needle) as u16;
+            (
+                buffer.cell((column, row as u16)).map(|cell| cell.fg),
+                buffer.cell((column, row as u16)).map(|cell| cell.modifier),
+            )
+        };
+
+        assert_eq!(cell(1, "30m0s").0, Some(Color::Red));
+        assert_eq!(cell(2, "1h30m").0, Some(Color::Yellow));
+
+        // Far from its reset the countdown is secondary text: the theme's own ink,
+        // dimmed, and the words that name it are dimmed on every row alike.
+        let (far, far_modifier) = cell(3, "3h0m");
+        assert_eq!(far, Some(Color::Reset));
+        assert!(far_modifier.expect("style").contains(Modifier::DIM));
+        let (_, words) = cell(1, "resets in");
+        assert!(words.expect("style").contains(Modifier::DIM));
     }
 
     #[test]

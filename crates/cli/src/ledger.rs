@@ -24,8 +24,8 @@ use quorgi_core::normalise::{format_age, format_countdown, format_percent, statu
 use quorgi_core::redact::redact;
 
 use crate::pane::{
-    Entry, View, balance_text, dim, empty_note, fit_cells, groups, provider_name, reset_cards_text,
-    tier, width_of, wrap,
+    Entry, View, balance_text, countdown_tier, dim, empty_note, fit_cells, groups, provider_name,
+    reset_cards_text, tier, width_of, wrap,
 };
 
 // --- the table ---------------------------------------------------------------
@@ -151,6 +151,9 @@ enum Body {
         name: String,
         percent: Option<f64>,
         time: String,
+        /// The colour the countdown earns while its reset is near; `None` keeps it
+        /// secondary text.
+        tone: Option<Color>,
     },
     /// The account's money, with `balance` in the window column.
     Balance(String),
@@ -214,6 +217,7 @@ fn table_row(body: &Body, entry: &Entry<'_>, identity: bool, starred: bool) -> V
             name,
             percent,
             time,
+            tone,
         } => {
             if identity {
                 identity_cells(&mut row, entry);
@@ -222,7 +226,7 @@ fn table_row(body: &Body, entry: &Entry<'_>, identity: bool, starred: bool) -> V
             percent_cell(&mut row, LEFT_AT, *percent);
 
             if width_of(time) <= TIME_CELLS {
-                row.cell(TIME_AT, TIME_CELLS, time, dim());
+                time_cell(&mut row, time, *tone);
             }
             if identity && starred {
                 row.cell(STATE_AT, 1, "*", Style::default());
@@ -301,6 +305,19 @@ fn percent_cell(row: &mut Row, column: usize, percent: Option<f64>) {
             row.right(column, LEFT_CELLS, &text, tone);
         }
         None => row.right(column, LEFT_CELLS, "--", dim()),
+    }
+}
+
+/// The time cell: the word that names the countdown stays secondary while the
+/// countdown itself carries the tone its nearness earned, as the percentage does
+/// beside `left`.
+fn time_cell(row: &mut Row, time: &str, tone: Option<Color>) {
+    match (tone, time.rsplit_once(' ')) {
+        (Some(colour), Some((words, countdown))) => {
+            row.cell(TIME_AT, TIME_CELLS, words, dim());
+            row.write(&format!(" {countdown}"), Style::default().fg(colour));
+        }
+        _ => row.cell(TIME_AT, TIME_CELLS, time, dim()),
     }
 }
 
@@ -383,6 +400,7 @@ fn bodies(entry: &Entry<'_>, now: Timestamp, display: &DisplayConfig) -> Vec<Bod
                         name: redact(&window.name).trim().to_string(),
                         percent: window.remaining_percent,
                         time: time_text(window, now),
+                        tone: countdown_tier(window, now),
                     });
                 }
                 let mut amounts = amounts(snapshot, display).into_iter();
@@ -976,6 +994,36 @@ mod tests {
             style_at(&lines[6], LEFT_AT + 3)
                 .add_modifier
                 .contains(Modifier::DIM)
+        );
+    }
+
+    #[test]
+    fn a_countdown_near_its_reset_takes_the_tier_of_the_span_it_has_left() {
+        // The same five-hour span as the fixture: half an hour left is a tenth of it,
+        // an hour and a half is three tenths, and three hours is more than half.
+        let mut snapshot = snapshot("codex-main", "codex");
+        snapshot.windows = [30 * 60, 90 * 60, 3 * 3_600]
+            .iter()
+            .enumerate()
+            .map(|(index, ahead)| Window {
+                resets_at: Some(now() + jiff::SignedDuration::from_secs(*ahead)),
+                ..window(&format!("w{index}"), 90.0)
+            })
+            .collect();
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = display();
+        let lines = report(&view(&entries, &display), 64);
+        let rows = rows(&view(&entries, &display), 64);
+
+        let at = |row: usize, text: &str| style_at(&lines[row], start(&rows[row], text));
+
+        assert_eq!(at(2, "30m0s").fg, Some(Color::Red));
+        assert_eq!(at(3, "1h30m").fg, Some(Color::Yellow));
+        assert_eq!(at(4, "3h0m"), dim(), "a distant reset is secondary text");
+        assert_eq!(
+            at(2, "resets"),
+            dim(),
+            "the word that names the countdown stays secondary"
         );
     }
 
