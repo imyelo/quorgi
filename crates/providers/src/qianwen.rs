@@ -22,7 +22,35 @@
 //!   server's schedule; there is no refresh endpoint, so the fix is another login.
 //!
 //! Once a token is in either source, every call here is plain HTTP. Uninstalling the
-//! CLI does not break an account whose token is still valid.
+//! CLI does not break an account whose token is still valid. The observed lifetime of
+//! the sign-in token was about 48 hours (2026-11-16); the CLI warns at four hours and
+//! re-login is the only renewal it has.
+//!
+//! # Lineage
+//!
+//! Qianwen AI is a branded tenant of the Bailian / Model Studio console gateway, not a
+//! look-alike protocol. The two use the same `BroadScopeAspnGateway` action, the same
+//! `sfm_bailian` product, the same `p_efm` / `ONE_CONSOLE` / `protocol: V2` context,
+//! the same Zelda `DataV2` double envelope, and the same usage API string. The
+//! differences are the host (`cs-data.qianwenai.com` vs `bailian-cs.console.aliyun.com`),
+//! the `consoleSite` (`QIANWENAI` vs `BAILIAN_ALIYUN`), the root credential (OAuth
+//! device token vs Alibaba AK/SK), and the balance (`BssOpenAPI-V3` on the flat API
+//! here; the `bl` CLI has no balance call at all). A future Bailian provider should
+//! share the gateway mechanics, not this adapter's credential flow. A Qianwen managed
+//! token is **not** assumed to work on `bailian-cs`: cross-tenant acceptance is
+//! unverified and `consoleSite` may bind the account.
+//!
+//! Qoder is a separate product stack. Its `/usage` reads Qoder Plan Credits from an
+//! encrypted, signed API; it is not a Qianwen or Bailian quota source, and its BYOK
+//! preset only points model calls at this platform.
+//!
+//! # The envelope
+//!
+//! The console gateway answers a Zelda `DataV2` double envelope. A successful body can
+//! carry `errorCode: ""` and `errorMsg: ""`; an empty scalar is not a failure signal.
+//! A non-empty `BailianGateway.Login.NotLogined` or `ConsoleNeedLogin` is the session's
+//! fault, and the flat API can answer HTTP 200 with `successResponse: false` for the
+//! same condition.
 //!
 //! # The exchange
 //!

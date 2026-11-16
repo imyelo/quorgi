@@ -24,7 +24,8 @@ The account declares `credential = { kind = "managed", name = "<name>" }`.
 
 - quorgi judges `expires_at` before a request and reports `unauthenticated` when it
   has passed. It never refreshes: no refresh endpoint is documented, and the qianwen
-  CLI ignores the `RefreshToken` it receives. The owner runs the login again.
+  CLI ignores the `RefreshToken` it receives. The observed qianwen lifetime is about
+  48 hours; the owner runs the login again.
 - The login command is explicit. `get`, `refresh`, the tab bar and the pane never
   open a browser and never prompt.
 - The token is never printed. The file is created with mode 0600; the directory with

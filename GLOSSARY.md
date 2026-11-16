@@ -16,6 +16,14 @@ _Avoid_: profile, connection, credential
 A statement of where an account's secret is read from: an environment variable, this project's own secret store, an explicitly named external file, the OS keychain, a credential quorgi obtained itself, or nothing.
 _Avoid_: auth, auto, import
 
+**Managed credential**:
+A credential quorgi obtained through its own login and stores under its config directory. Unlike a credential another tool owns, quorgi may write it (ADR-0006); it still never refreshes it, so expiry means an explicit login.
+_Avoid_: auto token, cached auth
+
+**Keychain credential**:
+A read-only credential quorgi reads from the OS keychain by service and account, such as the qianwen CLI's `qianwen-cli/cli_credentials`.
+_Avoid_: imported token, keyring
+
 **Discovery**:
 The read-only act of reporting accounts an adapter can see, without creating any. A candidate becomes an account only when a person confirms it.
 _Avoid_: auto-import, sync, scan
