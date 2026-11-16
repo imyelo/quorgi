@@ -207,14 +207,78 @@ fn no_credential_is_read_and_no_connection_is_made() {
 }
 
 #[test]
-fn a_config_with_no_accounts_is_one_empty_line_and_exit_zero() {
+fn a_home_with_no_config_names_the_state_in_its_one_line() {
     let home = temp_home();
 
     let output = run(home.path(), &["tabbar"]);
 
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "\n");
-    assert!(output.stderr.starts_with("hint:"), "{}", output.stderr);
+    assert_eq!(
+        output.stdout, "quorgi: no config · setup\n",
+        "a tab slot holding nothing says nothing: {}",
+        output.stdout
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "the line is the whole message here: {}",
+        output.stderr
+    );
+}
+
+#[test]
+fn a_config_with_no_accounts_names_the_state_in_its_one_line() {
+    let home = temp_home();
+    write_config(home.path(), "[tabbar]\ntrigger_refresh = false\n");
+
+    let output = run(home.path(), &["tabbar"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stdout, "quorgi: no accounts · add\n",
+        "stdout: {}",
+        output.stdout
+    );
+}
+
+#[test]
+fn accounts_nobody_has_observed_yet_say_so_instead_of_nothing() {
+    let home = temp_home();
+    write_config(home.path(), THREE_ACCOUNTS);
+
+    let output = run(home.path(), &["tabbar"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stdout, "quorgi: no data yet\n",
+        "a line with no account in it is still a line: {}",
+        output.stdout
+    );
+}
+
+#[test]
+fn a_configured_budget_of_zero_stays_silent() {
+    let home = temp_home();
+    write_config(
+        home.path(),
+        concat!(
+            "[tabbar]\n",
+            "trigger_refresh = false\n",
+            "budget_cells = 0\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"codex-work\"\n",
+            "provider = \"codex\"\n",
+        ),
+    );
+
+    let output = run(home.path(), &["tabbar"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert!(
+        output.stdout.is_empty(),
+        "a budget of zero asks for no line, and the fallback honours it: {}",
+        output.stdout
+    );
 }
 
 #[test]
@@ -366,11 +430,19 @@ fn an_unknown_tabbar_setting_names_the_field_the_value_and_the_line() {
 
     let output = run(home.path(), &["tabbar"]);
 
-    assert_eq!(output.code, 2);
-    assert!(output.stdout.is_empty(), "stdout: {}", output.stdout);
+    assert_eq!(
+        output.code, 0,
+        "the line is the surface, so a config error still prints one: {}",
+        output.stderr
+    );
+    assert_eq!(
+        output.stdout, "quorgi: invalid config · doctor\n",
+        "stdout: {}",
+        output.stdout
+    );
     assert!(
         output.stderr.contains(&path.display().to_string()),
-        "stderr: {}",
+        "the detail goes where Herdr keeps a log: {}",
         output.stderr
     );
     assert!(
@@ -397,8 +469,12 @@ fn a_wrongly_typed_budget_names_the_field_and_the_line() {
 
     let output = run(home.path(), &["tabbar"]);
 
-    assert_eq!(output.code, 2);
-    assert!(output.stdout.is_empty(), "stdout: {}", output.stdout);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stdout, "quorgi: invalid config · doctor\n",
+        "stdout: {}",
+        output.stdout
+    );
     assert!(
         output.stderr.contains("tabbar.budget_cells"),
         "stderr: {}",
@@ -428,7 +504,12 @@ fn an_account_listed_but_never_declared_is_a_config_error() {
 
     let output = run(home.path(), &["tabbar"]);
 
-    assert_eq!(output.code, 2);
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(
+        output.stdout, "quorgi: invalid config · doctor\n",
+        "stdout: {}",
+        output.stdout
+    );
     assert!(
         output.stderr.contains("tabbar.accounts[1]"),
         "stderr: {}",

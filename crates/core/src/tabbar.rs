@@ -104,6 +104,16 @@ pub fn render(entries: &[Entry<'_>], config: &TabbarConfig, now: Timestamp) -> S
     cut(&accounts[0].minimal(), budget)
 }
 
+/// One line where accounts would be, for a tab bar that has nothing else to say.
+///
+/// A surface with one slot cannot hold a paragraph, so the sentence is cut to the same
+/// budget the accounts use and never wrapped: Herdr drops a line longer than its slot
+/// whole. A budget of zero asks for no line at all, and gets none — the same silence the
+/// configured width gives the accounts.
+pub fn notice(text: &str, config: &TabbarConfig) -> String {
+    cut(text, config.budget_cells.min(MAX_CELLS))
+}
+
 /// Drops a stated short name when the line would print it twice.
 ///
 /// `CX` says Codex, and says nothing about which Codex account: two of them would draw

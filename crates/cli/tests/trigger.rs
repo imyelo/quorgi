@@ -479,10 +479,11 @@ fn an_account_with_no_snapshot_yet_is_still_refreshed() {
 
     let output = run(home.path(), &["tabbar"]);
 
-    // Nothing stored means nothing to print, but the account is in the selection and
-    // has never been observed: that is precisely what the implicit query is for.
+    // Nothing stored means no numbers to print, but the account is in the selection and
+    // has never been observed: that is precisely what the implicit query is for, and the
+    // line says so rather than leaving the slot blank.
     assert_eq!(output.code, 0, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, "\n");
+    assert_eq!(output.stdout, "quorgi: no data yet\n");
 
     wait_for("the first snapshot to appear", || {
         SnapshotStore::new(home.path().join("cache/snapshots"))

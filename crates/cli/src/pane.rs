@@ -68,6 +68,7 @@ use quorgi_providers::http::ReqwestClient;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::Environment;
+use crate::startup::StartupProblem;
 
 // --- the frame ---------------------------------------------------------------
 
@@ -1915,7 +1916,20 @@ pub(crate) fn width_of(text: &str) -> usize {
 // --- the command ---------------------------------------------------------------
 
 /// The pane command: a terminal gets the interactive view, a pipe gets `get`'s text.
-pub fn run(environment: &Environment) -> ExitCode {
+///
+/// `start` is a second attempt at everything a run needs — the config read included —
+/// so a person can fix a file without closing the popup. A configuration that cannot
+/// load therefore has to reach this function rather than end the process: the popup
+/// Herdr opens is the only place the reason can be read.
+pub fn run(start: fn() -> Result<Environment, StartupProblem>) -> ExitCode {
+    match start() {
+        Ok(environment) => run_configured(&environment),
+        Err(problem) => cannot_start(&problem),
+    }
+}
+
+/// One run of a configuration that loaded.
+fn run_configured(environment: &Environment) -> ExitCode {
     if !io::stdout().is_terminal() {
         return degraded(environment);
     }
@@ -1927,6 +1941,18 @@ pub fn run(environment: &Environment) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// A configuration that did not load: the reason, where a person can read it.
+///
+/// The exit is 2 because nothing was drawn, and stdout carries the text because that is
+/// the only stream a popup or a pipe shows.
+fn cannot_start(problem: &StartupProblem) -> ExitCode {
+    for line in problem.lines() {
+        println!("{line}");
+    }
+
+    ExitCode::from(2)
 }
 
 /// The same bytes `get` prints, produced by the same gather with the same trigger.

@@ -150,8 +150,16 @@ fn an_unparseable_config_exits_two() {
     let pane = run(home.path(), &["pane"]);
 
     assert_eq!(pane.code, 2);
-    assert!(pane.stdout.is_empty(), "{}", pane.stdout);
-    assert!(pane.stderr.contains("invalid config"), "{}", pane.stderr);
+    assert!(
+        pane.stdout.contains("invalid config"),
+        "the reason reaches the only stream a popup shows: {}",
+        pane.stdout
+    );
+    assert!(
+        pane.stdout.contains("hint: run quorgi doctor"),
+        "{}",
+        pane.stdout
+    );
 }
 
 #[test]

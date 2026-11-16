@@ -27,6 +27,7 @@ mod auth;
 mod doctor;
 mod ledger;
 mod pane;
+mod startup;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
@@ -54,6 +55,8 @@ use quorgi_core::trigger;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch, short as provider_short};
 
+use crate::startup::StartupProblem;
+
 const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]";
 
 fn main() -> ExitCode {
@@ -69,10 +72,7 @@ fn main() -> ExitCode {
             if let Some(argument) = arguments.next() {
                 return usage_error(&format!("pane takes no arguments (got \"{argument}\")"));
             }
-            match environment() {
-                Ok(environment) => pane::run(&environment),
-                Err(code) => code,
-            }
+            pane::run(environment)
         }
         "tabbar" => tabbar(arguments),
         "accounts" => accounts::run(arguments),
@@ -123,6 +123,12 @@ fn parse(
 /// Everything the coordination layer needs, resolved from one config read.
 struct Environment {
     config: Config,
+    /// Whether the config file was there. A missing file is not an error — a fresh
+    /// install has none — but a surface showing nothing has to be able to say which
+    /// case it is in, and a default `Config` alone cannot.
+    config_present: bool,
+    /// Where the config file would be: a command that found none names it in a hint.
+    config_path: PathBuf,
     store: SnapshotStore,
     state: StateStore,
     locks: PathBuf,
@@ -149,9 +155,10 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
 
     let environment = match environment() {
         Ok(environment) => environment,
-        Err(code) => return code,
+        Err(problem) => return fail_problem(&problem),
     };
     let config = &environment.config;
+    hint_missing_config(&environment);
 
     let accounts = match selected(config, parsed.account.as_deref()) {
         Ok(accounts) => accounts,
@@ -214,9 +221,10 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
 
     let environment = match environment() {
         Ok(environment) => environment,
-        Err(code) => return code,
+        Err(problem) => return fail_problem(&problem),
     };
     let config = &environment.config;
+    hint_missing_config(&environment);
 
     let accounts = match selected(config, parsed.account.as_deref()) {
         Ok(accounts) => accounts,
@@ -281,22 +289,70 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
 /// the only implicit query in the product (C1); `trigger_refresh = false` turns it
 /// off and makes the command a pure read again.
 ///
-/// Every data state — no config, no snapshot, every account failed, every account
-/// stale — is a successful run with whatever the line can say. Starting the refresh
-/// is best effort too: a child that cannot be spawned costs one old line, never an
-/// error.
+/// Every state — no config, no accounts, no snapshot, every account failed, every
+/// account stale, the config unreadable, a panic — is a successful run with one line
+/// on stdout, because a line is the whole surface: Herdr splices stdout into a tab
+/// slot and shows nothing else, so an exit code or a stderr message is a blank tab.
+/// The exit is 0 whenever a line was printed; only a bad invocation (an argument this
+/// command does not take) fails, and it fails before a slot exists to blank.
+///
+/// Starting the refresh is best effort too: a child that cannot be spawned costs one
+/// old line, never an error.
 fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
     if let Some(argument) = arguments.into_iter().next() {
         return usage_error(&format!("tabbar takes no arguments (got \"{argument}\")"));
     }
 
+    // A panic anywhere below would leave the slot blank and, worse, look like a tab
+    // bar the person's config turned off. The hook still prints the panic to stderr,
+    // where Herdr keeps a log; this line is what the person sees.
+    let line = std::panic::catch_unwind(tabbar_line)
+        .unwrap_or_else(|_| "quorgi: internal error · doctor".to_string());
+
+    if !line.is_empty() {
+        println!("{line}");
+    }
+
+    ExitCode::SUCCESS
+}
+
+/// The line one run of the tab bar prints, or an empty string when the configuration
+/// asks for no line at all.
+///
+/// Every branch that cannot render an account still names the state, because silence is
+/// indistinguishable from a broken surface: a missing config, no enabled account, and
+/// accounts nobody has observed yet each get their own sentence.
+fn tabbar_line() -> String {
     let environment = match environment() {
         Ok(environment) => environment,
-        Err(code) => return code,
+        Err(problem) => {
+            // The detail has nowhere else to go: the tab slot takes one line, so the
+            // full message goes to Herdr's log.
+            for line in problem.lines() {
+                eprintln!("{}", redact(&line));
+            }
+            return tabbar::notice(&problem.line(), &Default::default());
+        }
     };
     let config = &environment.config;
 
+    // A budget of zero, or a request for no accounts, is the configuration asking for
+    // silence — an honour a fallback line would break.
+    if config.tabbar.budget_cells == 0 || config.tabbar.max_accounts == 0 {
+        return String::new();
+    }
+
+    if !environment.config_present {
+        // The path is left out on purpose: it is long enough to push the fix off a tab
+        // slot, and `doctor` and the pane both name it.
+        return tabbar::notice("quorgi: no config · setup", &config.tabbar);
+    }
+
     let accounts = tabbar_accounts(config);
+
+    if accounts.is_empty() {
+        return tabbar::notice("quorgi: no accounts · add", &config.tabbar);
+    }
 
     // One read per account, and nothing else: a snapshot that is not there stays
     // absent, so the renderer can skip the account instead of inventing a value.
@@ -306,7 +362,7 @@ fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
     // One clock reading for the line and for the refresh decision, so the mark and
     // the spawn cannot disagree about whether the data is stale.
     let now = Timestamp::now();
-    println!("{}", tabbar::render(&entries, &config.tabbar, now));
+    let line = tabbar::render(&entries, &config.tabbar, now);
 
     // After the line, never before it: whatever a child writes to disk from here on
     // cannot reach the bytes this command has already produced. Only the accounts the
@@ -328,7 +384,11 @@ fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
         );
     }
 
-    ExitCode::SUCCESS
+    if line.is_empty() {
+        return tabbar::notice("quorgi: no data yet", &config.tabbar);
+    }
+
+    line
 }
 
 /// The accounts the tab bar shows: `[tabbar] accounts` when set, else every enabled
@@ -1103,26 +1163,39 @@ fn gather_with(
 }
 
 /// Reads config and prepares the stores. Only hard errors reach the caller.
-fn environment() -> Result<Environment, ExitCode> {
+/// Everything a command reads, or the reason it cannot start.
+///
+/// A missing config file is not a problem: a fresh install has none, and every command
+/// already handles an empty account list. Everything else here is — and it is a value
+/// rather than an exit code because the tab bar and the popup have no stderr anybody
+/// sees (`startup`).
+fn environment() -> Result<Environment, StartupProblem> {
     let paths = Paths::from_env();
     if let Err(error) = paths.ensure_layout() {
-        return Err(fail(&format!("cannot prepare the data directory: {error}")));
+        return Err(StartupProblem::new(
+            "cannot write data",
+            format!("cannot prepare the data directory: {error}"),
+            "quorgi doctor",
+        ));
     }
 
-    let config = match config::load(&paths.config_file(), PROVIDER_IDS) {
-        Ok(Some(config)) => config,
-        Ok(None) => {
-            eprintln!(
-                "hint: no config file at {}; no accounts to show",
-                paths.config_file().display()
-            );
-            Config::default()
+    let config_path = paths.config_file();
+    let (config, config_present) = match config::load(&config_path, PROVIDER_IDS) {
+        Ok(Some(config)) => (config, true),
+        Ok(None) => (Config::default(), false),
+        Err(error) => {
+            return Err(StartupProblem::new(
+                "invalid config",
+                error.to_string(),
+                "quorgi doctor",
+            ));
         }
-        Err(error) => return Err(fail(&error.to_string())),
     };
 
     Ok(Environment {
         config,
+        config_present,
+        config_path,
         store: SnapshotStore::new(paths.snapshots_dir()),
         state: StateStore::new(paths.state_file()),
         locks: paths.locks_dir(),
@@ -1539,8 +1612,40 @@ fn unknown_account(config: &Config, id: &str) -> ExitCode {
     ))
 }
 
+/// The one line a command prints when there is no config file at all.
+///
+/// A fresh install is not an error, so this stays a hint and the command still
+/// succeeds. Only the commands whose output a person reads directly say it here: the
+/// tab bar and the pane have no stderr anybody sees, and word the same absence in their
+/// own one line instead.
+fn hint_missing_config(environment: &Environment) {
+    if !environment.config_present {
+        eprintln!(
+            "hint: no config file at {}; no accounts to show",
+            environment.config_path.display()
+        );
+    }
+}
+
 fn fail(message: &str) -> ExitCode {
     eprintln!("error: {}", redact(message));
+    ExitCode::from(2)
+}
+
+/// A one-shot command that cannot start: the whole message, then what to run.
+///
+/// This is the stderr shape `get` and `refresh` have always had, kept for the commands
+/// whose output a person reads directly. The tab bar and the pane word the same value
+/// for surfaces that have no stderr anybody sees.
+fn fail_problem(problem: &StartupProblem) -> ExitCode {
+    for (index, line) in problem.lines().iter().enumerate() {
+        if index == 0 {
+            eprintln!("error: {}", redact(line));
+        } else {
+            eprintln!("{}", redact(line));
+        }
+    }
+
     ExitCode::from(2)
 }
 
