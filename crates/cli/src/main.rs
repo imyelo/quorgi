@@ -10,6 +10,7 @@
 //! `[tabbar] trigger_refresh = false` removes it.
 //! `pane` draws the same snapshots in a terminal, asks for one refresh behind the
 //! first frame, and falls back to `get`'s text when its stdout is not a terminal.
+//! `open` asks Herdr for the popup height the stored data needs.
 //!
 //! The first two commands go through the coordinator, which owns the per-account
 //! lock, the minimum interval and the failure backoff. One command invocation is a
@@ -57,7 +58,7 @@ use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch, short as provider_shor
 
 use crate::startup::StartupProblem;
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi open\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -74,6 +75,7 @@ fn main() -> ExitCode {
             }
             pane::run(environment)
         }
+        "open" => open(arguments),
         "tabbar" => tabbar(arguments),
         "accounts" => accounts::run(arguments),
         "auth" => auth::run(arguments),
@@ -278,6 +280,84 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// `quorgi open`: ask Herdr for a popup sized for the accounts on disk.
+///
+/// Herdr fixes a popup's size when it opens it and offers no resize afterwards, so the
+/// size is decided here, before the pane process exists. An explicit `[pane] height`
+/// wins: it is the person's own choice. Otherwise the height is measured from the same
+/// snapshots the pane will draw; a configuration that cannot load keeps the manifest's
+/// default, because the popup is where the reason has to be readable.
+fn open(arguments: impl Iterator<Item = String>) -> ExitCode {
+    if let Some(argument) = arguments.into_iter().next() {
+        return usage_error(&format!("open takes no arguments (got \"{argument}\")"));
+    }
+
+    let (width, height) = match environment() {
+        Ok(environment) => {
+            let pane = &environment.config.pane;
+            let height = match pane.height {
+                // The person asked for a height; spend it as written.
+                Some(_) => plugin::height_label(pane),
+                None => pane::popup_height(&environment).map_or_else(
+                    || plugin::DEFAULT_HEIGHT.to_string(),
+                    |rows| rows.to_string(),
+                ),
+            };
+            // The width is passed from the same config the measurement read, so the
+            // frame the pane draws is the frame that was measured even when the
+            // manifest has not been regenerated since a width change.
+            (plugin::width_label(pane), height)
+        }
+        Err(_) => (
+            plugin::DEFAULT_WIDTH.to_string(),
+            plugin::DEFAULT_HEIGHT.to_string(),
+        ),
+    };
+
+    open_at(&width, &height)
+}
+
+/// The argv that opens the popup at `width` × `height` cells: Herdr 0.9.5's documented
+/// `plugin pane open` surface.
+fn open_arguments<'a>(width: &'a str, height: &'a str) -> Vec<&'a str> {
+    vec![
+        "plugin",
+        "pane",
+        "open",
+        "--plugin",
+        plugin::ID,
+        "--entrypoint",
+        plugin::PANE_ID,
+        "--placement",
+        "popup",
+        "--width",
+        width,
+        "--height",
+        height,
+    ]
+}
+
+/// Hands the size to Herdr. `--height` also takes a percentage, but the measured path
+/// always passes cells, because the measurement is in rows.
+fn open_at(width: &str, height: &str) -> ExitCode {
+    let program = herdr_program();
+    let output = std::process::Command::new(&program)
+        .args(open_arguments(width, height))
+        .output();
+
+    match output {
+        Ok(output) if output.status.success() => ExitCode::SUCCESS,
+        Ok(output) => {
+            eprintln!("error: {}", redact(&herdr_error(&output, &program)));
+            ExitCode::from(2)
+        }
+        Err(error) => fail(&format!(
+            "cannot run {}: {error}",
+            program.to_string_lossy()
+        )),
     }
 }
 
@@ -749,10 +829,9 @@ fn print_plan(installation: &Installation<'_>) {
             .display()
     );
     println!(
-        "open: press {} in Herdr, or run `herdr plugin pane open --plugin {} --entrypoint {} --placement popup`",
+        "open: press {} in Herdr, or run `{} open`",
         plugin::binding_key(installation.pane),
-        plugin::ID,
-        plugin::PANE_ID
+        installation.binary.display()
     );
 
     println!("accounts:");
@@ -981,9 +1060,13 @@ fn run_herdr(program: &OsStr, arguments: &[&str]) -> Result<String, String> {
 }
 
 /// The Herdr executable: `QUORGI_HERDR` when set, which is how tests observe calls
-/// without a live server; `herdr` from PATH otherwise.
+/// without a live server; then `HERDR_BIN_PATH`, which Herdr injects into an action's
+/// environment — an action cannot trust `PATH` to find the binary that started it;
+/// `herdr` from PATH otherwise.
 fn herdr_program() -> OsString {
-    non_empty_var("QUORGI_HERDR").unwrap_or_else(|| OsString::from("herdr"))
+    non_empty_var("QUORGI_HERDR")
+        .or_else(|| non_empty_var("HERDR_BIN_PATH"))
+        .unwrap_or_else(|| OsString::from("herdr"))
 }
 
 /// Asks the running Herdr server to reload `config.toml`, returning its complaint.
@@ -1663,6 +1746,29 @@ fn usage_error(message: &str) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_passes_the_size_through_herdrs_pane_open_flags() {
+        let arguments = open_arguments("84", "26");
+
+        assert_eq!(
+            &arguments[..11],
+            [
+                "plugin",
+                "pane",
+                "open",
+                "--plugin",
+                "quorgi",
+                "--entrypoint",
+                "pane",
+                "--placement",
+                "popup",
+                "--width",
+                "84"
+            ]
+        );
+        assert_eq!(&arguments[11..], ["--height", "26"]);
+    }
 
     #[test]
     fn a_redraw_replaces_the_frame_above_and_skips_one_that_changed_nothing() {

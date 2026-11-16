@@ -37,9 +37,12 @@ pub struct Config {
 
 /// `[pane]`: the popup size and the key that opens it.
 ///
-/// Every key is optional; absent means the value `setup` writes by default. A width
-/// and height here override the manifest, and a key overrides the keybinding, so a
-/// person edits quorgi's config instead of the generated files.
+/// Every key is optional; absent means the value `setup` writes by default. An absent
+/// `height` means `quorgi open` measures the accounts on disk and asks Herdr to fit the
+/// popup to them; 29 is only the fallback for a config that cannot load. An explicit
+/// `height` is honored as written. A width here overrides the manifest, and a key
+/// overrides the keybinding, so a person edits quorgi's config instead of the generated
+/// files.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PaneConfig {
     pub width: Option<PaneSize>,

@@ -127,10 +127,12 @@ pub const DEFAULT_WIDTH: &str = "84";
 /// The popup height when `[pane] height` is not written, in terminal cells.
 ///
 /// Cells for the same reason as [`DEFAULT_WIDTH`]: the number of rows the ledger
-/// needs does not grow with the terminal. Herdr counts the popup's border, so 29 outer
-/// rows are 27 rows in the pane: the six accounts as they read today need 25 table
-/// rows, the frame keeps one blank row between that table and the footer, and the
-/// footer takes the last row. Herdr clamps it as it does the width.
+/// needs does not grow with the terminal. This is the manifest's fallback — a direct
+/// `plugin pane open` and a `quorgi open` that cannot measure use it. `quorgi open`
+/// otherwise asks Herdr for the height the stored accounts need. Herdr counts the
+/// popup's border, so 29 outer rows are 27 rows in the pane: the six accounts as they
+/// read today need 25 table rows, the frame keeps one blank row between that table and
+/// the footer, and the footer takes the last row. Herdr clamps it as it does the width.
 pub const DEFAULT_HEIGHT: &str = "29";
 
 /// The complete `herdr-plugin.toml` body.
@@ -142,6 +144,11 @@ pub fn manifest(binary: &Path, pane: &PaneConfig) -> String {
         "[\"{}\", \"{}\"]",
         quote(&binary.to_string_lossy()),
         PANE_ID
+    );
+    let action = format!(
+        "[\"{}\", \"{}\"]",
+        quote(&binary.to_string_lossy()),
+        ACTION_ID
     );
 
     format!(
@@ -164,8 +171,7 @@ pub fn manifest(binary: &Path, pane: &PaneConfig) -> String {
          id = \"{ACTION_ID}\"\n\
          title = \"Open quorgi\"\n\
          contexts = [\"global\"]\n\
-         command = \
-         [\"herdr\", \"plugin\", \"pane\", \"open\", \"--plugin\", \"{ID}\", \"--entrypoint\", \"{PANE_ID}\", \"--placement\", \"popup\"]\n",
+         command = {action}\n",
         width = size(pane.width.as_ref(), DEFAULT_WIDTH),
         height = size(pane.height.as_ref(), DEFAULT_HEIGHT),
     )
@@ -304,11 +310,11 @@ mod tests {
     }
 
     #[test]
-    fn the_action_opens_the_pane_through_herdr() {
+    fn the_action_opens_the_pane_through_quorgi_open() {
         let text = generated(&PaneConfig::default());
-        let expected = "command = [\"herdr\", \"plugin\", \"pane\", \"open\", \"--plugin\", \"quorgi\", \"--entrypoint\", \"pane\", \"--placement\", \"popup\"]";
+        let expected = format!("command = [\"{BINARY}\", \"open\"]");
 
-        assert!(text.contains(expected), "{text}");
+        assert!(text.contains(&expected), "{text}");
     }
 
     #[test]

@@ -24,8 +24,11 @@
 //! `r refresh` hint: the pane offers a key only while it would work, and a press it
 //! would refuse is ignored without a word.
 //!
-//! The Herdr popup cannot grow at runtime — 84 × 29 outer cells, 27 rows in the pane —
-//! so a frame shorter than the list scrolls rather than dropping accounts: `j` and `k`
+//! The popup cannot grow at runtime, but its launch size is ours to choose: `quorgi
+//! open`, the action Herdr's keybinding invokes, measures the stored accounts and asks
+//! Herdr for the height that holds the whole table — pinned chrome, every block, the air
+//! row and the footer, plus the popup's border. Herdr clamps it to the terminal, so a
+//! frame shorter than the list still scrolls rather than dropping accounts: `j` and `k`
 //! move the fold one account at a time between pinned chrome, and the row held back for
 //! the count names what is on screen (`3-5 of 6 accounts`). The frame keeps one blank
 //! row between the table and the footer, so the bottom rule never sits against it. A
@@ -63,7 +66,7 @@ use ratatui::{Frame, Terminal};
 use ratatui::backend::TestBackend;
 
 use quorgi_core::clock::SystemClock;
-use quorgi_core::config::{Config, DisplayConfig};
+use quorgi_core::config::{Config, DisplayConfig, PaneSize};
 use quorgi_core::coordinator::{Coordinator, Trigger, explicit_allowed};
 use quorgi_core::domain::{
     Account, Balance, ResetCards, Snapshot, Status, Unit, Window, WindowKind,
@@ -353,24 +356,22 @@ fn scroll_plan(view: &View<'_>, cells: usize, lines: usize) -> ScrollPlan {
     }
 }
 
-/// What scrolling needs to know about one frame: every account's height in drawn
-/// order, the row a separator costs between two of them, and the rows left for
-/// accounts once the footer and the pinned rows are taken.
+/// One frame's measured rows: every account's height in drawn order, the row a
+/// separator costs between two of them, and the rows the pinned chrome spends.
+struct Measure {
+    heights: Vec<usize>,
+    separator: usize,
+    chrome: usize,
+}
+
+/// What scrolling and the launch size both need to know about one frame.
 ///
 /// The heights come from the same functions that draw the frame, so a change to a
 /// block or a card cannot silently change what "one account" costs. Measuring is pure
-/// and cheap, and it is worth doing twice to keep one plan rather than two copies of
-/// the same arithmetic.
-fn scroll_measure(
-    view: &View<'_>,
-    cells: usize,
-    lines: usize,
-) -> Option<(Vec<usize>, usize, usize)> {
-    // The footer keeps the last row at every offset; the accounts never take it.
-    let room = lines.saturating_sub(1);
-
+/// and cheap, and it is worth doing twice to keep one measurement rather than two
+/// copies of the same arithmetic.
+fn measure(view: &View<'_>, cells: usize) -> Option<Measure> {
     if cells >= LEDGER_CELLS {
-        let space = room.checked_sub(LEDGER_CHROME_ROWS)?;
         let inset = (cells - LEDGER_CELLS) / 2;
         let heights = groups(view.entries)
             .into_iter()
@@ -379,7 +380,11 @@ fn scroll_measure(
             .collect();
         // A ledger block is closed by a rule, and that same rule separates it from the
         // block before it; a card carries its own border and needs no row between.
-        return Some((heights, 1, space));
+        return Some(Measure {
+            heights,
+            separator: 1,
+            chrome: LEDGER_CHROME_ROWS,
+        });
     }
 
     if cells < CARD_MIN_WIDTH {
@@ -387,7 +392,89 @@ fn scroll_measure(
     }
 
     let frame = frame(view, cells);
-    Some((frame.cards.iter().map(Vec::len).collect(), 0, room))
+    Some(Measure {
+        heights: frame.cards.iter().map(Vec::len).collect(),
+        separator: 0,
+        chrome: 0,
+    })
+}
+
+/// What scrolling needs to know about one frame: the accounts' heights in drawn order,
+/// the row a separator costs between two of them, and the rows left for accounts once
+/// the footer and the pinned rows are taken.
+fn scroll_measure(
+    view: &View<'_>,
+    cells: usize,
+    lines: usize,
+) -> Option<(Vec<usize>, usize, usize)> {
+    let measure = measure(view, cells)?;
+    // The footer keeps the last row at every offset; the accounts never take it.
+    let room = lines.saturating_sub(1);
+    let space = room.checked_sub(measure.chrome)?;
+    Some((measure.heights, measure.separator, space))
+}
+
+/// The popup height the data asks for: the pinned chrome, every block with its
+/// separator, one air row and the footer, inside the popup's two border rows.
+///
+/// `None` when there is no account to measure — the no-config and no-accounts frames
+/// keep the manifest's default height — or the width is too narrow to draw.
+fn popup_height_for(view: &View<'_>, cells: usize) -> Option<usize> {
+    let measure = measure(view, cells)?;
+    if measure.heights.is_empty() {
+        return None;
+    }
+    Some(measure.chrome + needed(&measure.heights, measure.separator) + 1 + 1 + 2)
+}
+
+/// The outer popup height the stored data needs, for `quorgi open`.
+///
+/// The entries are built exactly as [`interactive`] builds them — enabled accounts,
+/// their stored snapshots, the TTL each is judged by — so the size asked for at launch
+/// is the size the frame drawn a moment later needs.
+pub fn popup_height(environment: &Environment) -> Option<usize> {
+    let accounts: Vec<Account> = environment
+        .config
+        .accounts
+        .iter()
+        .filter(|account| account.enabled)
+        .cloned()
+        .collect();
+    let snapshots: Vec<Option<Snapshot>> = accounts
+        .iter()
+        .map(|account| environment.store.load(&account.id))
+        .collect();
+    let entries: Vec<Entry<'_>> = accounts
+        .iter()
+        .zip(&snapshots)
+        .map(|(account, snapshot)| Entry {
+            label: &account.label,
+            provider: account.provider.as_str(),
+            snapshot: snapshot.as_ref(),
+            ttl_secs: crate::policy(&environment.config, account).map(|policy| policy.ttl_secs),
+            refreshing: false,
+        })
+        .collect();
+
+    let view = View {
+        entries: &entries,
+        display: &environment.config.display,
+        now: Timestamp::now(),
+        refreshing: false,
+        refresh_ready: true,
+        spinner_frame: 0,
+        notice: None,
+        scroll: 0,
+    };
+
+    let cells = match environment.config.pane.width.as_ref() {
+        // The popup's border takes two cells; the rest is what the pane draws in.
+        Some(PaneSize::Cells(outer)) => usize::from(*outer).saturating_sub(2),
+        // A percentage has no width until Herdr opens it. The ledger's row heights do
+        // not change above LEDGER_CELLS, so that is the width to measure at.
+        _ => LEDGER_CELLS,
+    };
+    popup_height_for(&view, cells)
 }
 
 /// The rows every account needs, drawn whole and separated.
@@ -4461,6 +4548,76 @@ mod tests {
             rows[25].trim().is_empty(),
             "the frame keeps a blank row above the footer: {rows:#?}"
         );
+    }
+
+    #[test]
+    fn the_measured_height_is_the_smallest_frame_that_holds_every_account() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        let view = pane(&entries, &display);
+
+        let outer = popup_height_for(&view, 84).expect("six accounts measure");
+        let inner = outer - 2;
+        let rows = grid(&view, 84, inner as u16);
+
+        assert!(
+            rows.join("\n").contains("main · Codex"),
+            "the measured frame holds the last account: {rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("of 6 accounts")),
+            "a frame that holds the list does not count it: {rows:#?}"
+        );
+        assert!(
+            rows[inner - 2].trim().is_empty(),
+            "the frame keeps a blank row above the footer: {rows:#?}"
+        );
+
+        let shorter = grid(&view, 84, (inner - 1) as u16);
+        assert!(
+            shorter.iter().any(|row| row.contains("of 6 accounts")),
+            "one row less must show the count: {shorter:#?}"
+        );
+    }
+
+    #[test]
+    fn the_measured_card_height_is_the_smallest_frame_that_holds_every_account() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        let view = pane(&entries, &display);
+
+        let outer = popup_height_for(&view, 76).expect("six accounts measure");
+        let inner = outer - 2;
+        let rows = grid(&view, 76, inner as u16);
+
+        assert!(
+            rows.join("\n").contains("main · Codex"),
+            "the measured frame holds the last card: {rows:#?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("of 6 accounts")),
+            "a frame that holds the cards does not count them: {rows:#?}"
+        );
+        assert!(
+            rows[inner - 2].trim().is_empty(),
+            "the frame keeps a blank row above the footer: {rows:#?}"
+        );
+
+        let shorter = grid(&view, 76, (inner - 1) as u16);
+        assert!(
+            shorter.iter().any(|row| row.contains("of 6 accounts")),
+            "one row less must show the count: {shorter:#?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_list_asks_for_no_popup_height() {
+        let entries: Vec<Entry<'_>> = Vec::new();
+        let display = DisplayConfig::default();
+
+        assert_eq!(popup_height_for(&pane(&entries, &display), 84), None);
     }
 
     #[test]

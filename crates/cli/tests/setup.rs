@@ -749,7 +749,7 @@ fn the_dry_run_prints_the_manifest_the_binding_the_link_and_the_open_hint() {
         "height = 29",
         &format!("command = [\"{binary}\", \"pane\"]"),
         "contexts = [\"global\"]",
-        "command = [\"herdr\", \"plugin\", \"pane\", \"open\", \"--plugin\", \"quorgi\", \"--entrypoint\", \"pane\", \"--placement\", \"popup\"]",
+        &format!("command = [\"{binary}\", \"open\"]"),
     ] {
         assert!(
             output.stdout.contains(line),
@@ -770,8 +770,9 @@ fn the_dry_run_prints_the_manifest_the_binding_the_link_and_the_open_hint() {
     );
     assert!(
         output.stdout.contains(&format!(
-            "open: press {} in Herdr, or run `herdr plugin pane open --plugin quorgi --entrypoint pane --placement popup`",
-            plugin::KEY
+            "open: press {} in Herdr, or run `{} open`",
+            plugin::KEY,
+            binary
         )),
         "{}",
         output.stdout
