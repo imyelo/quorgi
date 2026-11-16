@@ -95,8 +95,15 @@ pub struct TabbarConfig {
     /// The accounts to show, in this order. `None` means every enabled account, in
     /// declaration order.
     pub accounts: Option<Vec<String>>,
-    /// The template, with `{token}` placeholders.
-    pub format: String,
+    /// The template most accounts get, with `{token}` placeholders.
+    pub default_format: String,
+    /// One template per account id, winning over `default_format`.
+    ///
+    /// Whether an account's plan or its wallet is the reading that means something is a
+    /// fact about how the person uses the account, not something a snapshot states, so
+    /// it is written here: a plan account asks for its cycles, a prepaid one for its
+    /// money, and the default covers everything else.
+    pub formats: BTreeMap<String, String>,
     /// How many accounts the line may show.
     pub max_accounts: usize,
     /// The widest line, in display columns, the caller is willing to spend.
@@ -115,7 +122,8 @@ impl Default for TabbarConfig {
     fn default() -> Self {
         Self {
             accounts: None,
-            format: DEFAULT_TABBAR_FORMAT.to_string(),
+            default_format: DEFAULT_TABBAR_FORMAT.to_string(),
+            formats: BTreeMap::new(),
             max_accounts: 2,
             budget_cells: 32,
             show_stale: true,
@@ -596,7 +604,26 @@ fn parse_tabbar(
         let field = format!("tabbar.{key}");
         match key {
             "accounts" => tabbar.accounts = Some(account_list(text, path, &field, setting)?),
-            "format" => tabbar.format = text_setting(text, path, &field, setting)?,
+            "default_format" => tabbar.default_format = text_setting(text, path, &field, setting)?,
+            "formats" => {
+                tabbar.formats = formats(
+                    text,
+                    path,
+                    &field,
+                    item_span(setting).or(item_span(item)),
+                    setting,
+                    accounts,
+                )?;
+            }
+            "format" => {
+                return Err(invalid(
+                    text,
+                    path,
+                    &field,
+                    item_span(setting),
+                    "`format` is the line most accounts get; write `default_format`, and `[tabbar.formats]` for one account",
+                ));
+            }
             "max_accounts" => tabbar.max_accounts = count(text, path, &field, setting)?,
             "budget_cells" => tabbar.budget_cells = count(text, path, &field, setting)?,
             "show_stale" => tabbar.show_stale = bool_setting(text, path, &field, setting)?,
@@ -610,7 +637,7 @@ fn parse_tabbar(
                     &field,
                     item_span(setting),
                     format!(
-                        "unknown setting \"{other}\"; expected accounts, format, max_accounts, budget_cells, show_stale or trigger_refresh"
+                        "unknown setting \"{other}\"; expected accounts, default_format, formats, max_accounts, budget_cells, show_stale or trigger_refresh"
                     ),
                 ));
             }
@@ -1000,6 +1027,56 @@ fn account_list(
     Ok(ids)
 }
 
+/// Reads `[tabbar.formats]`: one template per account id.
+///
+/// An id no account declares is an error rather than a setting that never applies: a
+/// typo here is silent otherwise, and the line would quietly keep the default.
+fn formats(
+    text: &str,
+    path: &Path,
+    field: &str,
+    span: Span,
+    item: &Item,
+    accounts: &[Account],
+) -> Result<BTreeMap<String, String>, ConfigError> {
+    let Some(table) = to_table(item) else {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            span,
+            "expected a table of account ids (`[tabbar.formats]`)",
+        ));
+    };
+
+    let mut formats = BTreeMap::new();
+    for (id, setting) in table.iter() {
+        let entry = format!("{field}.{id}");
+
+        if !accounts.iter().any(|account| account.id.as_str() == id) {
+            let known: Vec<&str> = accounts.iter().map(|account| account.id.as_str()).collect();
+            return Err(invalid(
+                text,
+                path,
+                &entry,
+                item_span(setting).or(span),
+                format!(
+                    "no account has id \"{id}\"; the config declares {}",
+                    if known.is_empty() {
+                        "none".to_string()
+                    } else {
+                        known.join(", ")
+                    }
+                ),
+            ));
+        }
+
+        formats.insert(id.to_string(), text_setting(text, path, &entry, setting)?);
+    }
+
+    Ok(formats)
+}
+
 fn text_setting(text: &str, path: &Path, field: &str, item: &Item) -> Result<String, ConfigError> {
     match item.as_str() {
         Some(value) => Ok(value.to_string()),
@@ -1305,6 +1382,7 @@ fn line_of(text: &str, offset: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
 
     use super::{load, parse};
@@ -1639,7 +1717,8 @@ ttl_secs = 60
 
         assert_eq!(config.tabbar, TabbarConfig::default());
         assert_eq!(config.tabbar.accounts, None);
-        assert_eq!(config.tabbar.format, "{short} {primary.left}");
+        assert_eq!(config.tabbar.default_format, "{short} {primary.left}");
+        assert!(config.tabbar.formats.is_empty());
         assert_eq!(config.tabbar.max_accounts, 2);
         assert_eq!(config.tabbar.budget_cells, 32);
         assert!(config.tabbar.show_stale);
@@ -1654,7 +1733,7 @@ ttl_secs = 60
         let text = r#"
 [tabbar]
 accounts = ["codex-home", "codex-work"]
-format = "{account} {primary.used}"
+default_format = "{account} {primary.used}"
 max_accounts = 3
 budget_cells = 48
 show_stale = false
@@ -1675,13 +1754,77 @@ provider = "codex"
             config.tabbar,
             TabbarConfig {
                 accounts: Some(vec!["codex-home".to_string(), "codex-work".to_string()]),
-                format: "{account} {primary.used}".to_string(),
+                default_format: "{account} {primary.used}".to_string(),
+                formats: BTreeMap::new(),
                 max_accounts: 3,
                 budget_cells: 48,
                 show_stale: false,
                 trigger_refresh: false,
             }
         );
+    }
+
+    #[test]
+    fn an_account_can_name_the_template_it_prints() {
+        let text = r#"
+[tabbar]
+default_format = "{short} {meter}"
+
+[tabbar.formats]
+glm-work = "{short} {bars}"
+relay = "{short} {balance}"
+
+[[accounts]]
+id = "glm-work"
+provider = "codex"
+
+[[accounts]]
+id = "relay"
+provider = "codex"
+"#;
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(config.tabbar.default_format, "{short} {meter}");
+        assert_eq!(
+            config.tabbar.formats.get("glm-work").map(String::as_str),
+            Some("{short} {bars}")
+        );
+        assert_eq!(
+            config.tabbar.formats.get("relay").map(String::as_str),
+            Some("{short} {balance}")
+        );
+    }
+
+    #[test]
+    fn a_template_for_an_account_no_config_declares_is_rejected() {
+        let text = r#"
+[tabbar.formats]
+glm-wrok = "{short}"
+
+[[accounts]]
+id = "glm-work"
+provider = "codex"
+"#;
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("a typo in an id");
+
+        assert_eq!(error.field, "tabbar.formats.glm-wrok");
+        assert!(
+            error.detail.contains("glm-work"),
+            "the message names the accounts the config does declare: {}",
+            error.detail
+        );
+    }
+
+    #[test]
+    fn the_retired_format_key_names_its_replacement() {
+        let text = "[tabbar]\nformat = \"{short}\"\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("a key this build renamed");
+
+        assert_eq!(error.field, "tabbar.format");
+        assert!(error.detail.contains("default_format"), "{}", error.detail);
     }
 
     #[test]
@@ -1704,7 +1847,7 @@ provider = "codex"
     #[test]
     fn a_wrongly_typed_tabbar_setting_is_rejected() {
         for (text, field) in [
-            ("[tabbar]\nformat = 7\n", "tabbar.format"),
+            ("[tabbar]\ndefault_format = 7\n", "tabbar.default_format"),
             ("[tabbar]\nshow_stale = \"yes\"\n", "tabbar.show_stale"),
             (
                 "[tabbar]\ntrigger_refresh = \"no\"\n",
@@ -1998,7 +2141,7 @@ provider = "codex"
 
     #[test]
     fn appending_after_other_sections_leaves_their_order_alone() {
-        let text = "[tabbar]\nformat = \"{short}\"\n";
+        let text = "[tabbar]\ndefault_format = \"{short}\"\n";
         let (id, provider, options) = new_account("codex-new");
 
         let updated = super::append_account(
@@ -2020,7 +2163,7 @@ provider = "codex"
 
         assert!(updated.starts_with(text), "{updated}");
         let config = parse(&updated, config_path(), PROVIDERS).expect("valid config");
-        assert_eq!(config.tabbar.format, "{short}");
+        assert_eq!(config.tabbar.default_format, "{short}");
         assert_eq!(config.accounts.len(), 1);
     }
 

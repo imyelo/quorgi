@@ -371,6 +371,7 @@ fn entries<'a>(
         .iter()
         .zip(snapshots)
         .map(|(account, snapshot)| tabbar::Entry {
+            id: account.id.as_str(),
             label: &account.label,
             provider: account.provider.as_str(),
             short: provider_short(account.provider.as_str()),

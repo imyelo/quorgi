@@ -279,6 +279,23 @@ fn every_account_failing_or_stale_is_still_exit_zero() {
 }
 
 #[test]
+fn an_account_template_overrides_the_default_line() {
+    let home = temp_home();
+    write_config(
+        home.path(),
+        &with_tabbar(
+            "accounts = [\"codex-main\", \"glm-work\"]\nformats = { codex-main = \"{short} {bars}\" }",
+        ),
+    );
+    fresh_and_stale_snapshots(home.path());
+
+    let output = run(home.path(), &["tabbar"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert_eq!(output.stdout, "CX ▅ · GLM 95% ~\n");
+}
+
+#[test]
 fn the_accounts_list_selects_the_subset_and_its_order() {
     let home = temp_home();
     write_config(
@@ -315,7 +332,7 @@ fn a_custom_format_is_rendered_for_every_account() {
     let home = temp_home();
     write_config(
         home.path(),
-        &with_tabbar("format = \"{account} {primary.used}\""),
+        &with_tabbar("default_format = \"{account} {primary.used}\""),
     );
     fresh_and_stale_snapshots(home.path());
 

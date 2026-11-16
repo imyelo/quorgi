@@ -9,6 +9,8 @@ use quorgi_core::config::TabbarConfig;
 use quorgi_core::domain::{
     AccountId, Balance, ErrorInfo, ProviderId, Snapshot, Status, Unit, Window, WindowKind,
 };
+use std::collections::BTreeMap;
+
 use quorgi_core::tabbar::{Entry, MAX_CELLS, display_width, render};
 use unicode_width::UnicodeWidthStr;
 
@@ -65,6 +67,7 @@ fn codex(account: &str) -> Snapshot {
 
 fn entry<'a>(label: &'a str, snapshot: &'a Snapshot, ttl_secs: Option<u64>) -> Entry<'a> {
     Entry {
+        id: label,
         label,
         provider: "codex",
         short: None,
@@ -83,7 +86,7 @@ fn stated<'a>(label: &'a str, snapshot: &'a Snapshot) -> Entry<'a> {
 
 fn format(template: &str) -> TabbarConfig {
     TabbarConfig {
-        format: template.to_string(),
+        default_format: template.to_string(),
         ..TabbarConfig::default()
     }
 }
@@ -111,7 +114,7 @@ fn one_template_reads_well_for_a_quota_and_for_a_balance() {
         entry("AnyRouter", &money, Some(300)),
     ];
     let config = TabbarConfig {
-        format: "{short} {primary.left} {balance}".to_string(),
+        default_format: "{short} {primary.left} {balance}".to_string(),
         max_accounts: 2,
         budget_cells: MAX_CELLS,
         ..TabbarConfig::default()
@@ -385,6 +388,87 @@ fn a_column_counts_as_one_display_column() {
 }
 
 #[test]
+fn the_meter_is_the_windows_when_one_is_readable_and_the_balance_when_none_is() {
+    // A plan that also quotes a wallet: the wallet is a leftover, the windows are the
+    // answer, so `¥0.00` never reaches the line.
+    let mut plan = codex("glm-plan");
+    plan.balances = vec![Balance {
+        value: 0.0,
+        unit: Unit::Usd {
+            currency: "CNY".to_string(),
+        },
+    }];
+    assert_eq!(
+        line(&[entry("GLM", &plan, Some(300))], &format("{meter}")),
+        "▅▂"
+    );
+
+    // A prepaid provider reports no window at all: its balance is the whole reading.
+    let mut wallet = snapshot("relay", Status::Ok, Vec::new());
+    wallet.balances = vec![Balance {
+        value: 64.99,
+        unit: Unit::Usd {
+            currency: "USD".to_string(),
+        },
+    }];
+    assert_eq!(
+        line(&[entry("Relay", &wallet, Some(300))], &format("{meter}")),
+        "$64.99"
+    );
+
+    // An account with neither leaves no gap, as any empty token does.
+    let mut bare = snapshot("bare", Status::Ok, Vec::new());
+    bare.plan = None;
+    assert_eq!(
+        line(&[entry("Bare", &bare, Some(300))], &format("[{meter}]")),
+        "[]"
+    );
+
+    // An uncapped account still says so: "no upper bound" is the answer.
+    let mut unlimited = snapshot("relay", Status::Ok, Vec::new());
+    unlimited.unlimited = true;
+    assert_eq!(
+        line(&[entry("Relay", &unlimited, Some(300))], &format("{meter}")),
+        "unlimited"
+    );
+
+    // Windows whose percentages are unknown draw nothing, so the balance is what is
+    // left to say.
+    let mut unread = codex("codex-main");
+    for window in &mut unread.windows {
+        window.remaining_percent = None;
+    }
+    unread.balances = vec![Balance {
+        value: 12.4,
+        unit: Unit::Credits,
+    }];
+    assert_eq!(
+        line(&[entry("Codex", &unread, Some(300))], &format("{meter}")),
+        "12.4 credits"
+    );
+
+    // A wallet with money in it is still not the meter while the plan reports windows.
+    let mut topped = codex("codex-paid");
+    topped.balances = vec![Balance {
+        value: 12.5,
+        unit: Unit::Credits,
+    }];
+    assert_eq!(
+        line(&[entry("Codex", &topped, Some(300))], &format("{meter}")),
+        "▅▂"
+    );
+
+    // `{bars}` and `{balance}` keep their own meaning for a format that wants both.
+    assert_eq!(
+        line(
+            &[entry("GLM", &plan, Some(300))],
+            &format("{bars} {balance}")
+        ),
+        "▅▂ ¥0.00"
+    );
+}
+
+#[test]
 fn one_window_can_be_read_as_a_column_on_its_own() {
     let main = codex("codex-main");
 
@@ -549,9 +633,59 @@ fn a_failed_account_carries_its_status_marker_and_keeps_its_numbers() {
 }
 
 #[test]
+fn an_account_prints_its_own_template_beside_the_default_one() {
+    let plan = codex("glm-plan");
+    let mut wallet = snapshot("relay", Status::Ok, Vec::new());
+    wallet.balances = vec![Balance {
+        value: 64.99,
+        unit: Unit::Usd {
+            currency: "USD".to_string(),
+        },
+    }];
+
+    let config = TabbarConfig {
+        default_format: "{short} {balance}".to_string(),
+        formats: BTreeMap::from([("GLM".to_string(), "{short} {bars}".to_string())]),
+        max_accounts: 2,
+        budget_cells: MAX_CELLS,
+        ..TabbarConfig::default()
+    };
+
+    // The plan account asked for its cycles, so its own template wins; the wallet is
+    // left to the default and still prints its money.
+    assert_eq!(
+        line(
+            &[
+                entry("GLM", &plan, Some(300)),
+                entry("Relay", &wallet, Some(300))
+            ],
+            &config
+        ),
+        "GLM ▅▂ · RE $64.99"
+    );
+}
+
+#[test]
+fn an_account_template_degrades_by_the_same_ladder_as_the_default() {
+    let plan = codex("glm-plan");
+    let config = TabbarConfig {
+        default_format: "{short} {balance}".to_string(),
+        formats: BTreeMap::from([("GLM".to_string(), "{account} {primary.left}".to_string())]),
+        max_accounts: 1,
+        budget_cells: 6,
+        ..TabbarConfig::default()
+    };
+
+    // The account asked for its label and its percentage; six columns take the percent
+    // sign, exactly as they would for the default template.
+    assert_eq!(line(&[entry("GLM", &plan, Some(300))], &config), "GLM 57");
+}
+
+#[test]
 fn an_account_with_no_snapshot_is_skipped_entirely() {
     let glm = codex("glm-work");
     let missing = Entry {
+        id: "codex-missing",
         label: "Codex CLI",
         provider: "codex",
         short: None,
@@ -611,7 +745,7 @@ fn the_first_rung_drops_the_label_and_keeps_the_short_name() {
     ];
 
     let config = TabbarConfig {
-        format: "{account} {primary.left}".to_string(),
+        default_format: "{account} {primary.left}".to_string(),
         budget_cells: 18,
         ..TabbarConfig::default()
     };
@@ -643,7 +777,7 @@ fn dropping_the_percent_sign_never_rewrites_a_label_or_a_plan() {
     // The label has no alphanumeric word, so its short form is the label itself.
     // "% 57%" is five columns; only the percentage's own sign may go.
     let config = TabbarConfig {
-        format: "{account} {primary.left}".to_string(),
+        default_format: "{account} {primary.left}".to_string(),
         budget_cells: 4,
         ..TabbarConfig::default()
     };
@@ -653,7 +787,7 @@ fn dropping_the_percent_sign_never_rewrites_a_label_or_a_plan() {
     let mut planned = codex("codex-main");
     planned.plan = Some("50% off".to_string());
     let config = TabbarConfig {
-        format: "{plan} {primary.left}".to_string(),
+        default_format: "{plan} {primary.left}".to_string(),
         budget_cells: 10,
         ..TabbarConfig::default()
     };

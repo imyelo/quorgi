@@ -1,4 +1,7 @@
-//! The one-line tab bar: a template, display columns, and a fixed way to shrink.
+//! The one-line tab bar: a template per account, display columns, and a fixed way to
+//! shrink. Most accounts share one template; an account that names its own prints what
+//! that template asks for, so a plan account can show its cycles beside a prepaid one
+//! showing its money.
 //!
 //! This module is pure formatting. It reads snapshots it is handed, never the disk,
 //! never a credential and never a socket, and it prints the same bytes whatever the
@@ -16,7 +19,9 @@
 //! One token trades digits for shape: `{bars}` draws each window as a column whose
 //! height, not length, is the percentage. It costs one column per window, so an
 //! account with a single window and one with three both read truthfully, and the
-//! width of the block says how many cycles the provider runs.
+//! width of the block says how many cycles the provider runs. `{meter}` is that block
+//! where an account reports windows and its balance where it reports only money, so one
+//! format reads truthfully for a plan and for a prepaid wallet.
 
 use jiff::Timestamp;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -45,6 +50,8 @@ const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█
 /// ever stored for the account, which is not an error and prints nothing.
 #[derive(Debug, Clone, Copy)]
 pub struct Entry<'a> {
+    /// The account id, which picks the account's own template when it has one.
+    pub id: &'a str,
     /// The display name, `{account}`.
     pub label: &'a str,
     /// The provider id, `{provider}`.
@@ -63,12 +70,11 @@ pub struct Entry<'a> {
 /// The whole line, without a trailing newline.
 pub fn render(entries: &[Entry<'_>], config: &TabbarConfig, now: Timestamp) -> String {
     let budget = config.budget_cells.min(MAX_CELLS);
-    let format = config.format.as_str();
 
-    let mut accounts: Vec<Account<'_>> = entries
+    let mut accounts: Vec<Account<'_, '_>> = entries
         .iter()
         .filter_map(|entry| Account::new(entry, config, now))
-        .filter(|account| !account.render(Form::Label, format).is_empty())
+        .filter(|account| !account.render(Form::Label).is_empty())
         .take(config.max_accounts)
         .collect();
 
@@ -83,7 +89,7 @@ pub fn render(entries: &[Entry<'_>], config: &TabbarConfig, now: Timestamp) -> S
     let mut form = Form::Label;
 
     loop {
-        let line = joined(&accounts[..count], form, format, count < total);
+        let line = joined(&accounts[..count], form, count < total);
         if column_width(&line) <= budget {
             return line;
         }
@@ -104,7 +110,7 @@ pub fn render(entries: &[Entry<'_>], config: &TabbarConfig, now: Timestamp) -> S
 /// the same three columns. The labels are the only thing that tells those accounts
 /// apart, so on a repeated short name they take the line back. One account of a
 /// provider keeps the name people write for it.
-fn disambiguate(accounts: &mut [Account<'_>]) {
+fn disambiguate(accounts: &mut [Account<'_, '_>]) {
     let mut stated: Vec<&str> = accounts
         .iter()
         .filter_map(|account| account.stated)
@@ -156,9 +162,12 @@ impl Form {
 
 /// One account's precomputed values, so the template can be rendered several times
 /// without touching the snapshot's arithmetic again.
-struct Account<'a> {
+struct Account<'a, 'b> {
     snapshot: &'a Snapshot,
     label: &'a str,
+    /// The template this account prints, its own when it wrote one, else the default.
+    /// It lives in the config, not in the entry, hence its own lifetime.
+    format: &'b str,
     short: String,
     /// The short name the provider states for its product, kept so [`disambiguate`] can
     /// fall back to the label when that name would print twice.
@@ -174,9 +183,13 @@ struct Account<'a> {
     suffix: String,
 }
 
-impl<'a> Account<'a> {
-    fn new(entry: &'a Entry<'a>, config: &TabbarConfig, now: Timestamp) -> Option<Self> {
+impl<'a, 'b> Account<'a, 'b> {
+    fn new(entry: &'a Entry<'a>, config: &'b TabbarConfig, now: Timestamp) -> Option<Self> {
         let snapshot = entry.snapshot?;
+        let format = config
+            .formats
+            .get(entry.id)
+            .map_or(config.default_format.as_str(), String::as_str);
         let freshness = Freshness::measure(snapshot.observed_at, now, entry.ttl_secs);
 
         let stale = if freshness.stale && config.show_stale {
@@ -192,7 +205,7 @@ impl<'a> Account<'a> {
         }
         // The token is the template's own placement; the suffix is the default one.
         // A template that places `{stale}` itself must not get a second mark.
-        if !stale.is_empty() && !config.format.contains("{stale}") {
+        if !stale.is_empty() && !format.contains("{stale}") {
             suffix.push(' ');
             suffix.push_str(stale);
         }
@@ -200,6 +213,7 @@ impl<'a> Account<'a> {
         Some(Self {
             snapshot,
             label: entry.label,
+            format,
             short: entry
                 .short
                 .map(str::to_string)
@@ -214,7 +228,7 @@ impl<'a> Account<'a> {
         })
     }
 
-    fn render(&self, form: Form, format: &str) -> String {
+    fn render(&self, form: Form) -> String {
         let account = match form {
             Form::Label => self.label,
             Form::Short | Form::NoPercent => self.short.as_str(),
@@ -231,7 +245,7 @@ impl<'a> Account<'a> {
             keep_percent: form.keeps_percent(),
         };
 
-        self.finish(substitute(format, &tokens))
+        self.finish(substitute(self.format, &tokens))
     }
 
     /// The last rung: the short name, the remaining percentage, the markers. No
@@ -317,6 +331,7 @@ impl Tokens<'_> {
             "primary.bar" => window_bar(primary_window(self.snapshot)),
             "tight.bar" => window_bar(tight_window(self.snapshot)),
             "bars" => self.bars(),
+            "meter" => self.meter(),
             "balance" => self.balances.to_string(),
             "reset" => self.reset.to_string(),
             "plan" => self.plan.to_string(),
@@ -341,6 +356,24 @@ impl Tokens<'_> {
                 (!column.is_empty()).then_some(column)
             })
             .collect()
+    }
+
+    /// What meters this account: its windows as columns when one of them is readable,
+    /// its balance when it reports only money.
+    ///
+    /// A provider that quotes a balance beside a plan quotes what is left of something
+    /// the plan does not spend — a `¥0.00` wallet under a subscription says nothing about
+    /// the subscription. The windows meter the account wherever a column can be drawn
+    /// from them, which is also why a window without a percentage falls through to the
+    /// balance: an unreadable meter is not a reading. An account that reports neither
+    /// takes the balance's own empty form, so the token still leaves no gap.
+    fn meter(&self) -> String {
+        let bars = self.bars();
+        if bars.is_empty() {
+            self.balances.to_string()
+        } else {
+            bars
+        }
     }
 }
 
@@ -610,10 +643,10 @@ fn cap(text: &str) -> String {
     out
 }
 
-fn joined(accounts: &[Account<'_>], form: Form, format: &str, dropped: bool) -> String {
+fn joined(accounts: &[Account<'_, '_>], form: Form, dropped: bool) -> String {
     let mut line = accounts
         .iter()
-        .map(|account| account.render(form, format))
+        .map(|account| account.render(form))
         .collect::<Vec<_>>()
         .join(SEPARATOR);
 
