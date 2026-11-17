@@ -90,7 +90,7 @@ impl DisplayConfig {
 }
 
 /// The format a tab bar line uses when `[tabbar] format` is not written.
-pub const DEFAULT_TABBAR_FORMAT: &str = "{short} {primary.left}";
+pub const DEFAULT_TABBAR_FORMAT: &str = "{short} {lefts[0]}";
 
 /// How the one-line tab bar is built: which accounts, in what shape, how wide.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1720,7 +1720,7 @@ ttl_secs = 60
 
         assert_eq!(config.tabbar, TabbarConfig::default());
         assert_eq!(config.tabbar.accounts, None);
-        assert_eq!(config.tabbar.default_format, "{short} {primary.left}");
+        assert_eq!(config.tabbar.default_format, "{short} {lefts[0]}");
         assert!(config.tabbar.formats.is_empty());
         assert_eq!(config.tabbar.max_accounts, 2);
         assert_eq!(config.tabbar.budget_cells, 32);
@@ -1736,7 +1736,7 @@ ttl_secs = 60
         let text = r#"
 [tabbar]
 accounts = ["codex-home", "codex-work"]
-default_format = "{account} {primary.used}"
+default_format = "{account} {useds[0]}"
 max_accounts = 3
 budget_cells = 48
 show_stale = false
@@ -1757,7 +1757,7 @@ provider = "codex"
             config.tabbar,
             TabbarConfig {
                 accounts: Some(vec!["codex-home".to_string(), "codex-work".to_string()]),
-                default_format: "{account} {primary.used}".to_string(),
+                default_format: "{account} {useds[0]}".to_string(),
                 formats: BTreeMap::new(),
                 max_accounts: 3,
                 budget_cells: 48,

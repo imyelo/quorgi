@@ -150,14 +150,51 @@ pub fn window_kind(starts_at: Option<Timestamp>, expires_at: Option<Timestamp>) 
 ///
 /// Absent and non-finite input stays absent; nothing here invents a zero.
 pub fn format_percent(value: Option<f64>) -> Option<String> {
-    let value = value.filter(|value| value.is_finite())?;
-    let rounded = (value * 10.0).round() / 10.0;
+    format_percent_at(value.filter(|value| value.is_finite())?, 1)
+}
 
-    Some(if rounded.fract() == 0.0 {
-        format!("{}%", rounded as i64)
+/// The most decimals a formatter will print. Ten digits past the point would be a
+/// number nobody reads, and Rust's fixed-precision formatting panics above 65535 —
+/// so the ceiling sits far below the danger, and a template argument past it is
+/// rejected as a typo rather than allowed to reach the formatter.
+pub const MAX_DECIMALS: usize = 9;
+
+/// A percentage at most `decimals` long, trailing zeros dropped: `57.5` at two
+/// decimals prints `57.5%`, and at none prints `58%`. Non-finite input stays absent.
+///
+/// The rounding is half away from zero, the way a person rounds, and the decimals are
+/// a ceiling rather than a promise: `57.50` reads `57.5`, so a template never prints
+/// a column of zeros nobody asked for. More than [`MAX_DECIMALS`] is clamped.
+pub fn format_percent_at(value: f64, decimals: usize) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+
+    let decimals = decimals.min(MAX_DECIMALS);
+    let factor = 10f64.powi(decimals as i32);
+    let rounded = (value * factor).round() / factor;
+    // Rounding keeps the sign of zero, and `-0%` is not how anyone reads nothing.
+    let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+    let text = format!("{rounded:.*}", decimals);
+    let text = trim_fraction(&text);
+
+    Some(format!("{text}%"))
+}
+
+/// Drops the zeros a fixed-precision number does not need: `57.50` reads `57.5`, and
+/// `57.00` reads `57`. A whole number has no fraction to trim — trimming it would read
+/// `100` as `1`, which is a percentage nobody reported.
+fn trim_fraction(text: &str) -> &str {
+    let Some((whole, fraction)) = text.split_once('.') else {
+        return text;
+    };
+
+    let fraction = fraction.trim_end_matches('0');
+    if fraction.is_empty() {
+        whole
     } else {
-        format!("{rounded:.1}%")
-    })
+        &text[..whole.len() + 1 + fraction.len()]
+    }
 }
 
 /// The word a person needs when an account is not plain `ok`. `None` when it is.
@@ -193,6 +230,24 @@ pub fn format_countdown(seconds: i64) -> String {
     } else {
         format!("{rest}s")
     }
+}
+
+/// The share of a recurring window's span still ahead of `now`, as a percentage.
+///
+/// `None` when there is nothing to measure: an allowance is granted once and has no
+/// cycle to be near the end of, a window without a span cannot say how much of it is
+/// left, and a window that states no reset has no countdown at all. A reset already
+/// behind `now` leaves nothing ahead, never a negative share.
+pub fn reset_share_left(window: &Window, now: Timestamp) -> Option<f64> {
+    if window.kind != WindowKind::Recurring {
+        return None;
+    }
+    let span = window.duration_secs? as f64;
+    if span <= 0.0 {
+        return None;
+    }
+    let ahead = (window.resets_at?.as_second() - now.as_second()).max(0) as f64;
+    Some(ahead / span * 100.0)
 }
 
 /// An epoch second as a UTC timestamp. Out-of-range input is absent, never an error.
@@ -242,15 +297,28 @@ pub fn plain_number(value: f64) -> String {
 /// the number and nothing else, because naming it would be a guess.
 pub fn format_amount(value: f64, unit: &Unit) -> String {
     match unit {
-        Unit::Usd { currency } => match currency_symbol(currency) {
-            Some(symbol) => format!("{symbol}{value:.2}"),
-            None => format!("{value:.2} {currency}"),
-        },
+        Unit::Usd { currency } => format_money_at(value, currency, 2, true),
         Unit::Credits => format!("{} credits", plain_number(value)),
         Unit::Tokens => format!("{} tokens", plain_number(value)),
         Unit::Requests => format!("{} requests", plain_number(value)),
         Unit::Searches => format!("{} searches", plain_number(value)),
         Unit::Unknown => plain_number(value),
+    }
+}
+
+/// One money amount at exactly `decimals` places: its currency's sign in front when
+/// `signed` says so, else the bare number. A currency without a sign keeps its code
+/// either way, because a stripped `3.50 CHF` would be a number with no unit at all.
+///
+/// Unlike [`format_percent_at`], the decimals are a promise, not a ceiling: money is
+/// read to the cent, so `12.4` prints `12.40` and not `12.4`.
+pub fn format_money_at(value: f64, currency: &str, decimals: usize, signed: bool) -> String {
+    let decimals = decimals.min(MAX_DECIMALS);
+    let text = format!("{value:.*}", decimals);
+    match (currency_symbol(currency), signed) {
+        (Some(sign), true) => format!("{sign}{text}"),
+        (Some(_), false) => text,
+        (None, _) => format!("{text} {currency}"),
     }
 }
 

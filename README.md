@@ -142,7 +142,7 @@ options = { base_url = "https://relay.example.com", mode = "account" }
 
 [tabbar]
 accounts = ["codex-work", "glm"]
-default_format = "{short} {primary.left}"
+default_format = "{short} {lefts[0]}"
 
 [tabbar.formats]
 relay = "{short} {balance}"
@@ -185,7 +185,7 @@ A `file` path is used as written: `~` is not expanded, so write the absolute pat
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `accounts` | every enabled account | Which accounts to show, in this order. |
-| `default_format` | `{short} {primary.left}` | Template for each account. |
+| `default_format` | `{short} {lefts[0]}` | Template for each account. |
 | `formats` | — | One template per account id, read from `[tabbar.formats]`. |
 | `max_accounts` | `2` | How many accounts the line may show. |
 | `budget_cells` | `32` | The widest line, in display columns. |
@@ -198,12 +198,30 @@ Template tokens:
 | --- | --- |
 | `{short}` | Short product name: `CX`, `DS`, else derived from the label. |
 | `{account}`, `{provider}` | The label, the provider id. |
-| `{primary.left}`, `{primary.used}` | The primary window's remaining or used percentage. |
-| `{tight.left}` | The window with the least left. |
-| `{win:<id>.left}`, `.used`, `.bar` | Any window by id, such as `{win:7d.left}`. |
+| `{lefts}`, `{useds}` | Every window's remaining or used percentage, in the order the provider reported them, with no separator: `57%29%`. |
+| `{lefts[i]}`, `{useds[i]}` | One window's percentage by position, counted from zero in provider order. Out of range prints nothing. |
+| `{bars}`, `{bars[i]}` | Every window as a column of height = percent left, butted together; `{bars[i]}` one such column. |
 | `{balance}` | The prepaid balance, in its own unit. |
-| `{plan}`, `{reset}`, `{stale}` | Plan name, reset cards, staleness mark. |
-| `{bars}`, `{meter}` | Every window as a column of height = percent left; `{meter}` falls back to the balance. |
+| `{left}` | Time to the nearest reset, such as `1h48m`. |
+| `{reset}` | The older name of `{left}`, kept for templates written before it; prints the same countdown. |
+| `{plan}`, `{stale}` | Plan name, staleness mark. |
+| `{meter}` | `{bars}` where the account reports windows, the balance where it reports only money. It is text, so filters that read a number do not apply to it. |
+
+An index counts the windows that report a value, in provider order — never primary first. A token whose account has no value (no windows, no reset, no single balance) prints nothing, never a placeholder.
+
+#### Filters
+
+A token may pipe filters, `{token | filter}`: the token resolves to a number and the filters compare and reshape it, and the text is chosen once, at the end. Filters run left to right, and each reads its value in its own unit — `lte 40` on a percentage is forty points, on `{left}` forty seconds, on `{balance}` an amount of money.
+
+| Filter | Reads | Does |
+| --- | --- | --- |
+| `join "<sep>"` | an array (`{lefts}`, `{useds}`, `{bars}`) | Prints every item in its own unit, joined by the separator between the quotes — no escape sequences. Runs of spaces collapse like the rest of the line. `{lefts \| join ","}` → `57%,29%`. |
+| `minimum`, `maximum` | an array | Keeps its smallest or largest value. |
+| `lt N`, `lte N`, `gt N`, `gte N`, `eq N`, `ne N` | a number | Keeps the value while the comparison holds, prints nothing otherwise. `eq` and `ne` compare exactly. |
+| `strip currency_symbol` | a money amount | Prints the same amount without its currency's sign: `$12.40` → `12.40`. A currency with no sign keeps its code. |
+| `round N`, `floor N`, `ceil N` | a percent or money amount, or an array of them | Prints at `N` decimals (`round` is nearest, ties away from zero); the last rounding filter wins. `N` is a whole number up to 9. |
+
+A token this build does not know, an unknown filter, a missing or malformed argument, and a filter applied to a value it cannot read (such as `join` on `{left}`) keep their braces unchanged, so a typo stays visible in the line.
 
 Herdr drops a line longer than 80 cells, so the renderer degrades in a fixed order instead of clipping: labels become short names, then percent signs go, then the lowest-priority accounts fold behind `…`, then only the short name and its percentage survive.
 

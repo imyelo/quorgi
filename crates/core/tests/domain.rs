@@ -5,8 +5,8 @@
 
 use quorgi_core::domain::{Amount, Unit, WindowKind};
 use quorgi_core::normalise::{
-    duration_id, format_countdown, percentages, timestamp_from_epoch, unit_from_label, window_id,
-    window_kind, window_name,
+    duration_id, format_countdown, format_percent_at, percentages, timestamp_from_epoch,
+    unit_from_label, window_id, window_kind, window_name,
 };
 
 // DOM-01
@@ -134,6 +134,18 @@ fn countdowns_use_the_largest_one_or_two_units() {
     assert_eq!(format_countdown(3_900), "1h5m");
     assert_eq!(format_countdown(90_000), "1d1h");
     assert_eq!(format_countdown(-30), "now");
+}
+
+// DOM-12b
+#[test]
+fn a_percentage_rounded_to_whole_points_keeps_every_digit() {
+    // Trimming the fraction of a whole number used to read `100%` as `1%`: there is no
+    // dot to stop the trim, so the zeros that are the number must stay.
+    assert_eq!(format_percent_at(100.0, 0).as_deref(), Some("100%"));
+    assert_eq!(format_percent_at(50.0, 0).as_deref(), Some("50%"));
+    assert_eq!(format_percent_at(0.0, 0).as_deref(), Some("0%"));
+    assert_eq!(format_percent_at(57.5, 0).as_deref(), Some("58%"));
+    assert_eq!(format_percent_at(57.25, 1).as_deref(), Some("57.3%"));
 }
 
 // DOM-13

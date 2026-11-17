@@ -13,21 +13,33 @@
 //! percent signs go, then the lowest-priority accounts are dropped behind `…`, then
 //! only the short name and the remaining percentage survive, and finally the result
 //! is cut to the budget. Nothing else is ever invented — an account without a
-//! snapshot is skipped, an unknown window id renders empty, an unknown token is left
-//! exactly as it was written.
+//! snapshot is skipped, a token whose account has no value prints nothing, and an
+//! unknown token or an impossible filter is left exactly as it was written, braces
+//! and all.
 //!
-//! One token trades digits for shape: `{bars}` draws each window as a column whose
-//! height, not length, is the percentage. It costs one column per window, so an
-//! account with a single window and one with three both read truthfully, and the
-//! width of the block says how many cycles the provider runs. `{meter}` is that block
-//! where an account reports windows and its balance where it reports only money, so one
-//! format reads truthfully for a plan and for a prepaid wallet.
+//! The windows of one account are one vocabulary: `{lefts}` is every window's
+//! remaining percentage in the order the provider reported them, `{lefts[0]}` is the
+//! first of them, and `{useds}` is the same for what was spent. An index counts the
+//! windows that report a value — a window without a reading leaves no item, exactly
+//! as it leaves no column in `{bars}`. One token trades digits for shape: `{bars}`
+//! draws each window as a column whose height, not length, is the percentage, and
+//! `{meter}` is that block where an account reports windows and its balance where it
+//! reports only money, so one format reads truthfully for a plan and for a prepaid
+//! wallet.
+//!
+//! A token answers with a value, not with text: a percentage, a countdown in
+//! seconds, a balance in its currency. Filters read that value, and the text is
+//! chosen once at the end — so `{lefts | minimum | lte 40}` is the smallest remaining
+//! percentage, printed while it is under forty points, and `{left | lte 300}` is the
+//! countdown only while the nearest reset is five minutes away. A filter that cannot
+//! read what it is given — `join` on a lone number, a comparison on a plan name — is
+//! a typo, and keeps its braces like any unknown word.
 
 use jiff::Timestamp;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::config::TabbarConfig;
-use crate::domain::{Snapshot, Window};
+use crate::domain::{self, Snapshot, Window};
 use crate::freshness::Freshness;
 use crate::normalise::{self, format_countdown, format_percent, status_marker};
 use crate::redact::redact;
@@ -185,7 +197,8 @@ struct Account<'a, 'b> {
     provider: &'a str,
     plan: String,
     balances: String,
-    reset: String,
+    /// The clock `{left}` is measured against.
+    now: Timestamp,
     /// `~` when the snapshot is stale and `show_stale` allows it, else empty.
     stale: &'static str,
     /// Status marker and trailing stale mark, with their leading space. Empty when
@@ -214,8 +227,10 @@ impl<'a, 'b> Account<'a, 'b> {
             suffix.push_str(marker);
         }
         // The token is the template's own placement; the suffix is the default one.
-        // A template that places `{stale}` itself must not get a second mark.
-        if !stale.is_empty() && !format.contains("{stale}") {
+        // A template that places `{stale}` itself must not get a second mark. The
+        // check reads the template the way `substitute` does, so spacing inside the
+        // braces does not quietly produce two marks.
+        if !stale.is_empty() && !places_stale(format) {
             suffix.push(' ');
             suffix.push_str(stale);
         }
@@ -232,7 +247,7 @@ impl<'a, 'b> Account<'a, 'b> {
             provider: entry.provider,
             plan: snapshot.plan.as_deref().map(redact).unwrap_or_default(),
             balances: balances(snapshot),
-            reset: reset(snapshot, now),
+            now,
             stale,
             suffix,
         })
@@ -249,9 +264,9 @@ impl<'a, 'b> Account<'a, 'b> {
             provider: self.provider,
             plan: &self.plan,
             balances: &self.balances,
-            reset: &self.reset,
             stale: self.stale,
             snapshot: self.snapshot,
+            now: self.now,
             keep_percent: form.keeps_percent(),
         };
 
@@ -260,8 +275,20 @@ impl<'a, 'b> Account<'a, 'b> {
 
     /// The last rung: the short name, the remaining percentage, the markers. No
     /// template, because by now the template's own shape is what does not fit.
+    ///
+    /// The window read here is the first that reports a remaining percentage — the
+    /// same family rule `{lefts[0]}` uses. Reading the adapter's primary window instead
+    /// would change the number at the moment the line is squeezed to this rung, for a
+    /// provider that reports its shortest cycle second.
     fn minimal(&self) -> String {
-        let left = window_field(primary_window(self.snapshot), Field::Left, true);
+        let left = self
+            .snapshot
+            .windows
+            .iter()
+            .filter_map(|window| window.remaining_percent.filter(|value| value.is_finite()))
+            .next()
+            .and_then(|value| format_percent(Some(value)))
+            .unwrap_or_default();
         let mut text = self.short.clone();
         if !left.is_empty() {
             text.push(' ');
@@ -272,7 +299,7 @@ impl<'a, 'b> Account<'a, 'b> {
     }
 
     fn finish(&self, text: String) -> String {
-        // A template may name tokens an account has no value for: `{short} {primary.left}
+        // A template may name tokens an account has no value for: `{short} {lefts[0]}
         // {balance}` is written once and has to read well for a quota, for a prepaid
         // balance, and for both. Each empty token leaves its space behind, so the gaps
         // are closed here rather than in every template.
@@ -304,68 +331,376 @@ fn collapse_spaces(text: &str) -> String {
     out
 }
 
-/// The values a template token can resolve to.
+/// The unit a number is measured in, kept beside the number so a filter compares like
+/// with like: `lte 40` on a percentage is forty points, on a countdown forty seconds.
+#[derive(Debug, PartialEq)]
+enum Unit {
+    Percent,
+    Seconds,
+    /// Prepaid money, in the currency the provider stated.
+    Money(String),
+    /// A column glyph; the raw value is the remaining percentage it draws.
+    Bar,
+}
+
+impl Unit {
+    /// Whether a comparison can read this unit. A bar is a shape, not a quantity a
+    /// person budgets with.
+    fn comparable(&self) -> bool {
+        !matches!(self, Self::Bar)
+    }
+
+    /// Whether a rounding filter can reshape this unit. A countdown is already counted
+    /// in the units a person counts in, and a column has no decimals to keep.
+    fn roundable(&self) -> bool {
+        matches!(self, Self::Percent | Self::Money(_))
+    }
+}
+
+/// How a number is to be printed, as the filters left it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Shape {
+    /// Decimal places a rounding filter set; `None` keeps the unit's own default.
+    decimals: Option<usize>,
+    /// `strip currency_symbol` was applied: the currency's sign stays off.
+    bare: bool,
+}
+
+/// What a template token resolves to, before anything is printed.
+#[derive(Debug)]
+enum Value {
+    /// The token is known but this account has no value for it: no windows, no reset,
+    /// no single balance. Every filter keeps it, and it prints as nothing — data that
+    /// is absent, never a typo.
+    Missing,
+    Text(String),
+    Number {
+        value: f64,
+        unit: Unit,
+        shape: Shape,
+    },
+    /// Every window's value of one kind, in the order the provider reported them.
+    Array {
+        values: Vec<f64>,
+        unit: Unit,
+        shape: Shape,
+    },
+}
+
+/// One filter as written, with its argument already parsed: a name this build does
+/// not know, a missing argument and a malformed one all fail here, before any
+/// account's data is read, so a typo keeps its braces whether or not the account has
+/// a value for the token.
+#[derive(Debug)]
+enum Filter {
+    /// Array → Text: every item printed in its unit, joined by this separator.
+    Join(String),
+    /// Array → Number: its smallest raw value; an empty family is missing data.
+    Minimum,
+    /// Array → Number: its largest raw value; an empty family is missing data.
+    Maximum,
+    /// Number → Number: the value kept while the comparison holds, missing otherwise.
+    Gate { comparison: Comparison, bound: f64 },
+    /// Money → Money: printed without its currency's sign.
+    Strip,
+    /// Percent or money, number or family: adjusted to this many decimals.
+    Round { rounding: Rounding, decimals: usize },
+}
+
+/// The six ways a gate compares a value against its bound.
+#[derive(Debug, Clone, Copy)]
+enum Comparison {
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Equal,
+    NotEqual,
+}
+
+impl Comparison {
+    /// Exact `f64` comparison, on purpose: the bound and the value both come from
+    /// text somebody wrote, and an `eq` that quietly forgave a difference would hide
+    /// the very case it was written to catch.
+    fn holds(self, value: f64, bound: f64) -> bool {
+        match self {
+            Self::Less => value < bound,
+            Self::LessEqual => value <= bound,
+            Self::Greater => value > bound,
+            Self::GreaterEqual => value >= bound,
+            Self::Equal => value == bound,
+            Self::NotEqual => value != bound,
+        }
+    }
+}
+
+/// How a rounding filter treats what is past the last digit it keeps.
+#[derive(Debug, Clone, Copy)]
+enum Rounding {
+    /// Half away from zero, the way a person rounds.
+    Nearest,
+    Down,
+    Up,
+}
+
+impl Rounding {
+    fn at(self, value: f64, decimals: usize) -> f64 {
+        let factor = 10f64.powi(decimals as i32);
+        let scaled = value * factor;
+        // Scaling a number so large that it overflows would turn a reading into `inf`
+        // or `NaN`; unrounded is still the number the provider stated.
+        if !scaled.is_finite() {
+            return value;
+        }
+
+        match self {
+            Self::Nearest => scaled.round() / factor,
+            Self::Down => scaled.floor() / factor,
+            Self::Up => scaled.ceil() / factor,
+        }
+    }
+}
+
+/// The inputs a template is resolved against: the account's names, the strings the
+/// snapshot's arithmetic has already settled, and the snapshot itself for the tokens
+/// that read it live.
 struct Tokens<'a> {
     account: &'a str,
     short: &'a str,
     provider: &'a str,
     plan: &'a str,
     balances: &'a str,
-    reset: &'a str,
     stale: &'a str,
     snapshot: &'a Snapshot,
-    /// Whether a percentage token keeps its `%`; false on the last rung that has room.
+    /// The clock every countdown is measured against.
+    now: Timestamp,
+    /// Whether a percentage keeps its `%`; false on the last rung that has room.
     keep_percent: bool,
 }
 
-impl Tokens<'_> {
-    /// `None` means "not a token this build knows", which keeps its braces.
-    fn value(&self, name: &str) -> Option<String> {
-        Some(match name {
-            "account" => self.account.to_string(),
-            "short" => self.short.to_string(),
-            "provider" => self.provider.to_string(),
-            "primary.left" => window_field(
-                primary_window(self.snapshot),
-                Field::Left,
-                self.keep_percent,
-            ),
-            "primary.used" => window_field(
-                primary_window(self.snapshot),
-                Field::Used,
-                self.keep_percent,
-            ),
-            "tight.left" => {
-                window_field(tight_window(self.snapshot), Field::Left, self.keep_percent)
+impl<'a> Tokens<'a> {
+    /// A token expression: a name, then the filters it is piped through, in order.
+    ///
+    /// `{lefts | minimum | lte 40}` resolves `{lefts}` to its family, takes the
+    /// smallest value and keeps it while it is under forty points. `None` means the
+    /// expression is not one this build understands — an unknown token, an unknown
+    /// filter, a filter that cannot read what came before it — and keeps its braces,
+    /// so a typo stays visible in the line. A token whose account has no value is not
+    /// that: it resolves to [`Value::Missing`] and prints as nothing.
+    fn evaluate(&self, expression: &str) -> Option<String> {
+        let mut segments = expression.split('|').map(str::trim);
+        let mut value = self.token(segments.next()?)?;
+
+        for segment in segments {
+            let filter = parse_filter(segment)?;
+            // Missing is absent data, not a failure: every filter keeps it missing.
+            if !matches!(value, Value::Missing) {
+                value = self.apply(&filter, value)?;
             }
-            "primary.bar" => window_bar(primary_window(self.snapshot)),
-            "tight.bar" => window_bar(tight_window(self.snapshot)),
-            "bars" => self.bars(),
-            "meter" => self.meter(),
-            "balance" => self.balances.to_string(),
-            "reset" => self.reset.to_string(),
-            "plan" => self.plan.to_string(),
-            "stale" => self.stale.to_string(),
-            other => return named_window(self.snapshot, other, self.keep_percent),
+        }
+
+        Some(self.print(&value))
+    }
+
+    /// One filter applied to the value before it. `None` means the filter cannot read
+    /// that value — `join` on a lone number, a comparison on a plan name — which is a
+    /// typo in the template, and keeps its braces.
+    fn apply(&self, filter: &Filter, value: Value) -> Option<Value> {
+        match (filter, value) {
+            (
+                Filter::Join(separator),
+                Value::Array {
+                    values,
+                    unit,
+                    shape,
+                },
+            ) => {
+                let parts: Vec<String> = values
+                    .iter()
+                    .map(|value| self.print_one(*value, &unit, shape))
+                    .collect();
+                Some(Value::Text(parts.join(separator)))
+            }
+            (
+                Filter::Minimum,
+                Value::Array {
+                    values,
+                    unit,
+                    shape,
+                },
+            ) => Some(
+                values
+                    .iter()
+                    .copied()
+                    .reduce(f64::min)
+                    .map_or(Value::Missing, |value| Value::Number { value, unit, shape }),
+            ),
+            (
+                Filter::Maximum,
+                Value::Array {
+                    values,
+                    unit,
+                    shape,
+                },
+            ) => Some(
+                values
+                    .iter()
+                    .copied()
+                    .reduce(f64::max)
+                    .map_or(Value::Missing, |value| Value::Number { value, unit, shape }),
+            ),
+            (Filter::Gate { comparison, bound }, Value::Number { value, unit, shape }) => {
+                if !unit.comparable() {
+                    return None;
+                }
+                Some(if comparison.holds(value, *bound) {
+                    Value::Number { value, unit, shape }
+                } else {
+                    Value::Missing
+                })
+            }
+            (
+                Filter::Strip,
+                Value::Number {
+                    value,
+                    unit,
+                    mut shape,
+                },
+            ) => {
+                if !matches!(unit, Unit::Money(_)) {
+                    return None;
+                }
+                shape.bare = true;
+                Some(Value::Number { value, unit, shape })
+            }
+            (
+                Filter::Round { rounding, decimals },
+                Value::Number {
+                    value,
+                    unit,
+                    mut shape,
+                },
+            ) if unit.roundable() => {
+                shape.decimals = Some(*decimals);
+                Some(Value::Number {
+                    value: rounding.at(value, *decimals),
+                    unit,
+                    shape,
+                })
+            }
+            (
+                Filter::Round { rounding, decimals },
+                Value::Array {
+                    values,
+                    unit,
+                    mut shape,
+                },
+            ) if unit.roundable() => {
+                shape.decimals = Some(*decimals);
+                Some(Value::Array {
+                    values: values
+                        .iter()
+                        .map(|value| rounding.at(*value, *decimals))
+                        .collect(),
+                    unit,
+                    shape,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// The token's own value, before any filter sees it: a bare name, or a name with
+    /// the `[index]` of one window in the family.
+    fn token(&self, segment: &str) -> Option<Value> {
+        let (name, index) = split_index(segment)?;
+
+        // A family is the windows that report a value, in the order the provider
+        // reported them; an index picks one of them, and one past the end is missing
+        // data, not a typo.
+        let family = |pick: fn(&Window) -> Option<f64>, unit: Unit| match index {
+            None => Value::Array {
+                values: self
+                    .snapshot
+                    .windows
+                    .iter()
+                    .filter_map(|window| pick(window).filter(|value| value.is_finite()))
+                    .collect(),
+                unit,
+                shape: Shape::default(),
+            },
+            Some(index) => self
+                .snapshot
+                .windows
+                .iter()
+                .filter_map(|window| pick(window).filter(|value| value.is_finite()))
+                .nth(index)
+                .map_or(Value::Missing, |value| Value::Number {
+                    value,
+                    unit,
+                    shape: Shape::default(),
+                }),
+        };
+
+        Some(match (name, index) {
+            ("account", None) => Value::Text(self.account.to_string()),
+            ("short", None) => Value::Text(self.short.to_string()),
+            ("provider", None) => Value::Text(self.provider.to_string()),
+            ("plan", None) => Value::Text(self.plan.to_string()),
+            ("stale", None) => Value::Text(self.stale.to_string()),
+            ("meter", None) => Value::Text(self.meter()),
+            // `{reset}` is the name older templates write; the value was always the
+            // time left, so both names resolve to it.
+            ("left" | "reset", None) => self.left(),
+            ("balance", None) => self.balance(),
+            ("lefts", _) => family(|window| window.remaining_percent, Unit::Percent),
+            ("useds", _) => family(|window| window.used_percent, Unit::Percent),
+            ("bars", _) => family(|window| window.remaining_percent, Unit::Bar),
+            _ => return None,
         })
     }
 
-    /// One column per window, in the order the provider reported them, with nothing
-    /// between them: a separator would cost one cell per window, and the widths
-    /// already say how many there are. Two equal neighbours therefore draw as one
-    /// wider column, which is the price of the tighter line.
-    ///
-    /// A window with no finite remaining percentage leaves no column rather than a
-    /// gap, so the width never claims a cycle the provider did not report.
-    fn bars(&self) -> String {
-        self.snapshot
-            .windows
+    /// `{left}`: seconds to the nearest reset, or missing when no window states one.
+    /// The clock is read here, at resolution, so a filter compares seconds and the
+    /// human shape is chosen once, at print time.
+    fn left(&self) -> Value {
+        let seconds = nearest_reset(self.snapshot)
+            .and_then(|window| window.resets_at)
+            .map(|at| (at.as_second() - self.now.as_second()) as f64);
+
+        match seconds {
+            Some(value) => Value::Number {
+                value,
+                unit: Unit::Seconds,
+                shape: Shape::default(),
+            },
+            None => Value::Missing,
+        }
+    }
+
+    /// `{balance}`: a money number while the account holds exactly one finite balance
+    /// in a currency; otherwise the text it has always printed — `unlimited`, several
+    /// balances joined, or nothing. A balance in credits or tokens stays text too: it
+    /// names its unit in words, and no filter compares words.
+    fn balance(&self) -> Value {
+        let finite: Vec<&domain::Balance> = self
+            .snapshot
+            .balances
             .iter()
-            .filter_map(|window| {
-                let column = column(window);
-                (!column.is_empty()).then_some(column)
-            })
-            .collect()
+            .filter(|balance| balance.value.is_finite())
+            .collect();
+
+        match finite.as_slice() {
+            [only] => match &only.unit {
+                domain::Unit::Usd { currency } => Value::Number {
+                    value: only.value,
+                    unit: Unit::Money(currency.clone()),
+                    shape: Shape::default(),
+                },
+                _ => Value::Text(self.balances.to_string()),
+            },
+            _ => Value::Text(self.balances.to_string()),
+        }
     }
 
     /// What meters this account: its windows as columns when one of them is readable,
@@ -385,9 +720,205 @@ impl Tokens<'_> {
             bars
         }
     }
+
+    /// Every window as a column, in the order the provider reported them, with nothing
+    /// between them: a separator would cost one cell per window, and the widths
+    /// already say how many there are. Two equal neighbours therefore draw as one
+    /// wider column, which is the price of the tighter line.
+    ///
+    /// A window with no finite remaining percentage leaves no column rather than a
+    /// gap, so the width never claims a cycle the provider did not report.
+    fn bars(&self) -> String {
+        self.snapshot
+            .windows
+            .iter()
+            .filter_map(|window| window.remaining_percent.filter(|value| value.is_finite()))
+            .map(column)
+            .collect()
+    }
+
+    /// The value, printed: the one place formatting happens, after every filter has
+    /// read numbers as numbers.
+    fn print(&self, value: &Value) -> String {
+        match value {
+            Value::Missing => String::new(),
+            Value::Text(text) => text.clone(),
+            Value::Number { value, unit, shape } => self.print_one(*value, unit, *shape),
+            Value::Array {
+                values,
+                unit,
+                shape,
+            } => values
+                .iter()
+                .map(|item| self.print_one(*item, unit, *shape))
+                .collect(),
+        }
+    }
+
+    /// One number in its unit: a percentage respects the decimals a rounding filter
+    /// set and, on the last rung that has room, drops the `%` sign it adds; a
+    /// countdown is seconds in the human shape; money keeps two decimals unless a
+    /// rounding filter said otherwise; a bar is the column its percentage draws.
+    fn print_one(&self, value: f64, unit: &Unit, shape: Shape) -> String {
+        match unit {
+            Unit::Percent => {
+                let text = normalise::format_percent_at(value, shape.decimals.unwrap_or(1))
+                    .unwrap_or_default();
+                if self.keep_percent {
+                    text
+                } else {
+                    text.trim_end_matches('%').to_string()
+                }
+            }
+            Unit::Seconds => format_countdown(value as i64),
+            Unit::Money(currency) => normalise::format_money_at(
+                value,
+                currency,
+                shape.decimals.unwrap_or(2),
+                !shape.bare,
+            ),
+            Unit::Bar => column(value),
+        }
+    }
 }
 
-/// Fills `{token}` placeholders, leaving anything unknown exactly as written.
+/// Splits a token segment into its name and the `[index]` a window token may carry.
+///
+/// `lefts[1]` names `lefts` at one; `lefts[-1]`, `lefts[x]` and `lefts[1` are not
+/// tokens this build knows, and keep their braces: an index written by hand should
+/// fail loudly rather than quietly mean another window.
+fn split_index(segment: &str) -> Option<(&str, Option<usize>)> {
+    let Some(open) = segment.find('[') else {
+        return Some((segment, None));
+    };
+    if !segment.ends_with(']') {
+        return None;
+    }
+
+    let name = segment[..open].trim_end();
+    let digits = segment[open + 1..segment.len() - 1].trim();
+    // A leading `+`, a sign or a fraction would parse as a number a person did not
+    // write; an index is digits, or it is a typo that keeps its braces.
+    if digits.is_empty() || !digits.chars().all(|character| character.is_ascii_digit()) {
+        return None;
+    }
+
+    Some((name, Some(digits.parse().ok()?)))
+}
+
+/// Reads one filter segment: its name, then — where the filter takes one — its
+/// argument, separated by whitespace. Anything this build does not know is `None`,
+/// which keeps the braces of the whole expression.
+fn parse_filter(segment: &str) -> Option<Filter> {
+    let (name, argument) = match segment.split_once(char::is_whitespace) {
+        Some((name, rest)) => (name, Some(rest.trim())),
+        None => (segment, None),
+    };
+
+    match name {
+        "join" => Some(Filter::Join(quoted(argument)?)),
+        // A filter that takes no argument must be written without one: `minimum 5` is
+        // a typo, not a minimum of five.
+        "minimum" if argument.is_none() => Some(Filter::Minimum),
+        "maximum" if argument.is_none() => Some(Filter::Maximum),
+        "lt" => Some(Filter::Gate {
+            comparison: Comparison::Less,
+            bound: bound(argument)?,
+        }),
+        "lte" => Some(Filter::Gate {
+            comparison: Comparison::LessEqual,
+            bound: bound(argument)?,
+        }),
+        "gt" => Some(Filter::Gate {
+            comparison: Comparison::Greater,
+            bound: bound(argument)?,
+        }),
+        "gte" => Some(Filter::Gate {
+            comparison: Comparison::GreaterEqual,
+            bound: bound(argument)?,
+        }),
+        "eq" => Some(Filter::Gate {
+            comparison: Comparison::Equal,
+            bound: bound(argument)?,
+        }),
+        "ne" => Some(Filter::Gate {
+            comparison: Comparison::NotEqual,
+            bound: bound(argument)?,
+        }),
+        // `strip` knows one thing to strip; any other word, or none, is a typo.
+        "strip" if argument == Some("currency_symbol") => Some(Filter::Strip),
+        "round" => Some(Filter::Round {
+            rounding: Rounding::Nearest,
+            decimals: places(argument)?,
+        }),
+        "floor" => Some(Filter::Round {
+            rounding: Rounding::Down,
+            decimals: places(argument)?,
+        }),
+        "ceil" => Some(Filter::Round {
+            rounding: Rounding::Up,
+            decimals: places(argument)?,
+        }),
+        _ => None,
+    }
+}
+
+/// The text between two double quotes, kept exactly as written: a separator has no
+/// escape sequences, so `join " · "` joins on space-dot-space, and a quote inside the
+/// separator is that quote.
+fn quoted(argument: Option<&str>) -> Option<String> {
+    let inner = argument?.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_string())
+}
+
+/// A comparison bound: any finite number, negative included — a reset already behind
+/// the clock counts negative seconds. `nan` and `inf` are not numbers a person writes
+/// in a bound; compared, they would silently swallow or always keep the value.
+fn bound(argument: Option<&str>) -> Option<f64> {
+    argument?
+        .parse()
+        .ok()
+        .filter(|value: &f64| value.is_finite())
+}
+
+/// A count of decimal places: a whole number, never negative, never fractional, and
+/// never more than a line could show — Rust's fixed-precision formatting panics far
+/// above [`normalise::MAX_DECIMALS`], and a bound is one line of defence.
+fn places(argument: Option<&str>) -> Option<usize> {
+    argument?
+        .parse()
+        .ok()
+        .filter(|places| *places <= normalise::MAX_DECIMALS)
+}
+
+/// Whether the template places the `{stale}` token itself.
+///
+/// The suffix carries the mark by default, and a template that places the token takes
+/// that job over. This parses the braces instead of searching for the literal text, so
+/// `{ stale }` — which resolves to the same token — is not marked twice. Only a bare
+/// token takes the mark over: a filtered `{stale | …}` fails and keeps its braces,
+/// which is not a placement, so the suffix must still say the snapshot is old.
+fn places_stale(format: &str) -> bool {
+    let mut rest = format;
+
+    while let Some(open) = rest.find('{') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('}') else {
+            return false;
+        };
+
+        if after[..close].trim() == "stale" {
+            return true;
+        }
+
+        rest = &after[close + 1..];
+    }
+
+    false
+}
+
+/// Fills `{token}` placeholders, and `{token | filter}` expressions, leaving anything
+/// unknown exactly as written.
 fn substitute(format: &str, tokens: &Tokens<'_>) -> String {
     let mut out = String::with_capacity(format.len() + 16);
     let mut rest = format;
@@ -403,7 +934,7 @@ fn substitute(format: &str, tokens: &Tokens<'_>) -> String {
         };
 
         let name = &after[..close];
-        match tokens.value(name) {
+        match tokens.evaluate(name) {
             Some(value) => out.push_str(&value),
             None => {
                 out.push('{');
@@ -418,103 +949,26 @@ fn substitute(format: &str, tokens: &Tokens<'_>) -> String {
     out
 }
 
-/// Which part of a window a numeric token asks for.
-#[derive(Debug, Clone, Copy)]
-enum Field {
-    /// The percentage still available.
-    Left,
-    /// The percentage already spent.
-    Used,
-}
-
-fn window_field(window: Option<&Window>, field: Field, keep_percent: bool) -> String {
-    let Some(window) = window else {
-        return String::new();
-    };
-
-    let value = match field {
-        Field::Left => window.remaining_percent,
-        Field::Used => window.used_percent,
-    };
-
-    let formatted = format_percent(value).unwrap_or_default();
-    if keep_percent {
-        formatted
-    } else {
-        formatted.trim_end_matches('%').to_string()
-    }
-}
-
-/// `{primary.bar}`, `{tight.bar}` and `{win:<id>.bar}`: one window as a column.
-fn window_bar(window: Option<&Window>) -> String {
-    window.map(column).unwrap_or_default()
-}
-
-/// A window's remaining percentage as a column of height, or nothing when the window
-/// reports no finite one.
+/// A remaining percentage as a column of height. Callers only hand over percentages
+/// the window actually reported, so there is no empty form here.
 ///
 /// The level is the nearest eighth. A window with nothing left keeps the lowest
 /// column instead of vanishing: a missing column would read as a window that was
 /// never reported, and "empty" is an answer worth showing.
-fn column(window: &Window) -> String {
-    let Some(percent) = window
-        .remaining_percent
-        .filter(|percent| percent.is_finite())
-    else {
-        return String::new();
-    };
-
+fn column(percent: f64) -> String {
     let level = (percent / 100.0 * LEVELS.len() as f64).round();
     let index = (level as i64).clamp(1, LEVELS.len() as i64) as usize - 1;
     LEVELS[index].to_string()
 }
 
-/// `{win:<id>.left}`, `{win:<id>.used}` and `{win:<id>.bar}`.
-///
-/// An id nobody reports renders empty; a token whose suffix is not one of those three
-/// is not a token at all and keeps its braces. The id is everything before the last
-/// dot, so an id may itself contain one.
-fn named_window(snapshot: &Snapshot, name: &str, keep_percent: bool) -> Option<String> {
-    let rest = name.strip_prefix("win:")?;
-    let (id, suffix) = rest.rsplit_once('.')?;
-    let window = snapshot.windows.iter().find(|window| window.id == id);
-    match suffix {
-        "left" => Some(window_field(window, Field::Left, keep_percent)),
-        "used" => Some(window_field(window, Field::Used, keep_percent)),
-        "bar" => Some(window_bar(window)),
-        _ => None,
-    }
-}
-
-fn primary_window(snapshot: &Snapshot) -> Option<&Window> {
-    snapshot.windows.iter().find(|window| window.primary)
-}
-
-/// The window with the least left, which is the one worth the columns.
-fn tight_window(snapshot: &Snapshot) -> Option<&Window> {
+/// The window a countdown is about: the one that resets first.
+fn nearest_reset(snapshot: &Snapshot) -> Option<&Window> {
     snapshot
         .windows
         .iter()
-        .filter(|window| window.remaining_percent.is_some_and(f64::is_finite))
-        .min_by(|left, right| {
-            let left = left.remaining_percent.unwrap_or(f64::MAX);
-            let right = right.remaining_percent.unwrap_or(f64::MAX);
-            left.partial_cmp(&right)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-}
-
-/// The countdown to the first window that resets, if any window says when.
-fn reset(snapshot: &Snapshot, now: Timestamp) -> String {
-    match snapshot
-        .windows
-        .iter()
-        .filter_map(|window| window.resets_at)
-        .min()
-    {
-        Some(at) => format_countdown(at.as_second() - now.as_second()),
-        None => String::new(),
-    }
+        .filter_map(|window| window.resets_at.map(|at| (at, window)))
+        .min_by_key(|(at, _)| *at)
+        .map(|(_, window)| window)
 }
 
 /// The balances in the units the provider stated, one per currency, joined in the

@@ -1152,15 +1152,7 @@ pub(crate) fn tier(remaining: Option<f64>) -> Option<Color> {
 /// Anything further off, an allowance, and a window whose span is unknown all earn
 /// no tone: a distant reset is a fact, not a warning, and stays secondary text.
 pub(crate) fn countdown_tier(window: &Window, now: Timestamp) -> Option<Color> {
-    if window.kind != WindowKind::Recurring {
-        return None;
-    }
-    let span = window.duration_secs? as f64;
-    if span <= 0.0 {
-        return None;
-    }
-    let ahead = (window.resets_at?.as_second() - now.as_second()).max(0) as f64;
-    tier(Some(ahead / span * 100.0)).filter(|colour| *colour != Color::Green)
+    tier(normalise::reset_share_left(window, now)).filter(|colour| *colour != Color::Green)
 }
 
 /// A countdown's style: the tier's colour when the reset is near, secondary text

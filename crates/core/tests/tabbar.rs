@@ -53,7 +53,8 @@ fn snapshot(account: &str, status: Status, windows: Vec<Window>) -> Snapshot {
     }
 }
 
-/// The two windows a Codex account reports: `57%` left in the primary, `29%` weekly.
+/// The two windows a Codex account reports, in the order the provider gives them:
+/// `57%` left in the five-hour window, `29%` in the weekly one behind it.
 fn codex(account: &str) -> Snapshot {
     snapshot(
         account,
@@ -63,6 +64,22 @@ fn codex(account: &str) -> Snapshot {
             window("7d", false, 71.0, 29.0),
         ],
     )
+}
+
+fn money(value: f64, currency: &str) -> Balance {
+    Balance {
+        value,
+        unit: Unit::Usd {
+            currency: currency.to_string(),
+        },
+    }
+}
+
+/// A prepaid wallet: no windows, one balance in the currency named.
+fn wallet(account: &str, value: f64, currency: &str) -> Snapshot {
+    let mut snap = snapshot(account, Status::Ok, Vec::new());
+    snap.balances = vec![money(value, currency)];
+    snap
 }
 
 fn entry<'a>(label: &'a str, snapshot: &'a Snapshot, ttl_secs: Option<u64>) -> Entry<'a> {
@@ -99,22 +116,14 @@ fn line(entries: &[Entry<'_>], config: &TabbarConfig) -> String {
 fn one_template_reads_well_for_a_quota_and_for_a_balance() {
     // A person writes one format for every account, and the tokens an account has no
     // value for must not leave a hole in the line.
-    let mut quota = snapshot("glm", Status::Ok, vec![window("5h", true, 0.0, 100.0)]);
-    quota.plan = None;
-    let mut money = snapshot("anyrouter", Status::Ok, Vec::new());
-    money.plan = None;
-    money.balances = vec![Balance {
-        value: 64.991496,
-        unit: Unit::Usd {
-            currency: "USD".to_string(),
-        },
-    }];
+    let quota = snapshot("glm", Status::Ok, vec![window("5h", true, 0.0, 100.0)]);
+    let relay = wallet("anyrouter", 64.991496, "USD");
     let entries = [
         entry("GLM", &quota, Some(300)),
-        entry("AnyRouter", &money, Some(300)),
+        entry("AnyRouter", &relay, Some(300)),
     ];
     let config = TabbarConfig {
-        default_format: "{short} {primary.left} {balance}".to_string(),
+        default_format: "{short} {lefts[0]} {balance}".to_string(),
         max_accounts: 2,
         budget_cells: MAX_CELLS,
         ..TabbarConfig::default()
@@ -177,7 +186,7 @@ fn a_one_word_label_shrinks_to_its_initials_or_two_letters() {
 }
 
 #[test]
-fn a_short_name_the_provider_states_beats_the_one_a_label_would_suggest() {
+fn a_stated_short_name_beats_the_one_a_label_would_suggest() {
     let main = codex("codex-main");
 
     // People write Codex as `CX`; initials would say `CC`, which is Claude Code.
@@ -191,7 +200,7 @@ fn a_short_name_the_provider_states_beats_the_one_a_label_would_suggest() {
 }
 
 #[test]
-fn a_stated_short_name_prints_no_twice_so_two_accounts_fall_back_to_their_labels() {
+fn a_stated_short_name_printed_twice_sends_both_accounts_back_to_their_labels() {
     let main = codex("codex-main");
     let work = codex("codex-work");
 
@@ -244,55 +253,160 @@ fn the_provider_token_is_the_provider_id() {
 }
 
 #[test]
-fn left_and_used_come_from_the_primary_window() {
+fn lefts_and_useds_concatenate_every_window_with_no_separator() {
+    // Two cycles on one account: `57%29%` is two numbers butted together, the same
+    // economy `{bars}` makes with columns.
     let main = codex("codex-main");
 
     assert_eq!(
         line(
             &[entry("Codex CLI", &main, Some(300))],
-            &format("{primary.left} {primary.used}")
+            &format("{lefts}|{useds}")
         ),
-        "57% 43%"
+        "57%29%|43%71%"
     );
 }
 
 #[test]
-fn a_window_can_be_read_by_id() {
+fn an_index_reads_one_window_in_the_order_the_provider_reported_them() {
+    // Position, not priority: index zero is the first window the provider reported,
+    // whatever the pane would call its representative. Spacing inside the brackets is
+    // ignored, like every space in the grammar.
+    let main = codex("codex-main");
+    let printed = |template: &str| line(&[entry("Codex CLI", &main, Some(300))], &format(template));
+
+    assert_eq!(printed("{lefts[0]}"), "57%");
+    assert_eq!(printed("{lefts[1]}"), "29%");
+    assert_eq!(printed("{useds[1]}"), "71%");
+    assert_eq!(printed("{ lefts[ 1 ] }"), "29%");
+}
+
+#[test]
+fn an_unknown_token_keeps_its_braces_and_an_out_of_range_index_renders_nothing() {
+    // Two windows, so index two is past the end: a valid token with no value, which
+    // prints nothing rather than a placeholder. `nosuch` is not a token at all, and
+    // keeps its braces so the typo stays visible.
     let main = codex("codex-main");
 
     assert_eq!(
         line(
             &[entry("Codex CLI", &main, Some(300))],
-            &format("{win:7d.left}/{win:7d.used}")
+            &format("{nosuch}|{lefts[2]}|{bars[2]}")
         ),
-        "29%/71%"
+        "{nosuch}||"
+    );
+
+    // Past the end is missing data, not a typo: a filter over it stays empty.
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("[{lefts[2] | lte 40}]")
+        ),
+        "[]"
     );
 }
 
 #[test]
-fn tight_is_the_window_with_the_least_left() {
+fn a_negative_or_non_numeric_index_is_not_a_token() {
+    // `-1` would be convenient, but a person reading `{lefts[-1]}` in a line cannot
+    // tell a fallback from a mistake; it stays exactly as written.
     let main = codex("codex-main");
 
     assert_eq!(
         line(
             &[entry("Codex CLI", &main, Some(300))],
-            &format("{tight.left}")
+            &format("{lefts[-1]}|{useds[x]}|{lefts[1")
         ),
-        "29%"
+        "{lefts[-1]}|{useds[x]}|{lefts[1"
     );
 }
 
 #[test]
-fn an_unknown_window_id_renders_nothing_and_an_unknown_token_keeps_its_braces() {
+fn minimum_and_maximum_pick_the_extremes_of_the_family() {
+    // The weekly cycle is the one running out first, and the five-hour one the one
+    // with the most left, whatever their order in the snapshot.
     let main = codex("codex-main");
+    let printed = |template: &str| line(&[entry("Codex CLI", &main, Some(300))], &format(template));
+
+    assert_eq!(printed("{lefts | minimum}"), "29%");
+    assert_eq!(printed("{lefts | maximum}"), "57%");
+}
+
+#[test]
+fn a_gate_prints_its_number_only_while_the_comparison_holds() {
+    // The smallest of the two cycles is under forty points, so the token speaks. Told
+    // to speak only under twenty, it has nothing to say, and the line degrades
+    // without braces.
+    let main = codex("codex-main");
+    let printed = |template: &str| line(&[entry("Codex CLI", &main, Some(300))], &format(template));
+
+    assert_eq!(printed("{lefts | minimum | lte 40}"), "29%");
+    assert_eq!(printed("[{lefts | minimum | lte 20}]"), "[]");
+}
+
+#[test]
+fn each_comparison_keeps_its_number_only_while_it_holds() {
+    // Fifty-seven left: below fifty is false, at fifty-seven the boundary decides,
+    // and equality is exact — the same `57` the template wrote.
+    let main = codex("codex-main");
+    let percent = |template: &str| line(&[entry("Codex CLI", &main, Some(300))], &format(template));
+
+    assert_eq!(percent("[{lefts[0] | lt 50}]"), "[]");
+    assert_eq!(percent("[{lefts[0] | lt 57}]"), "[]");
+    assert_eq!(percent("[{lefts[0] | lte 57}]"), "[57%]");
+    assert_eq!(percent("[{lefts[0] | gt 57}]"), "[]");
+    assert_eq!(percent("[{lefts[0] | gte 57}]"), "[57%]");
+    assert_eq!(percent("[{lefts[0] | eq 57}]"), "[57%]");
+    assert_eq!(percent("[{lefts[0] | ne 57}]"), "[]");
+    assert_eq!(percent("[{lefts[1] | ne 57}]"), "[29%]");
+}
+
+#[test]
+fn a_comparison_on_the_countdown_reads_seconds() {
+    // Half an hour to the nearest reset: within the hour, so `lt 3600` speaks and
+    // `gt 3600` does not; at exactly the bound, `lte` holds and `gt` does not.
+    let mut main = codex("codex-main");
+    main.windows[0].resets_at = Some(at("2026-11-13T00:40:00Z"));
+    let printed = |template: &str| line(&[entry("Codex CLI", &main, Some(300))], &format(template));
+
+    assert_eq!(printed("{left | lt 3600}"), "30m0s");
+    assert_eq!(printed("[{left | gt 3600}]"), "[]");
+    assert_eq!(printed("{left | lte 1800}"), "30m0s");
+    assert_eq!(printed("[{left | gt 1800}]"), "[]");
+}
+
+#[test]
+fn a_comparison_on_a_balance_reads_money() {
+    // Twelve dollars and forty cents: above ten, so the amount prints; below ten it
+    // would not, and the line says nothing rather than a wrong number.
+    let relay = wallet("relay", 12.4, "USD");
 
     assert_eq!(
         line(
-            &[entry("Codex CLI", &main, Some(300))],
-            &format("{win:9d.left}|{nosuch}|{win:5h.foo}")
+            &[entry("Relay", &relay, Some(300))],
+            &format("{balance | gt 10}")
         ),
-        "|{nosuch}|{win:5h.foo}"
+        "$12.40"
     );
+    assert_eq!(
+        line(
+            &[entry("Relay", &relay, Some(300))],
+            &format("[{balance | lt 10}]")
+        ),
+        "[]"
+    );
+}
+
+#[test]
+fn join_prints_every_item_in_its_own_unit_separated_as_written() {
+    // The separator is the text between the quotes, whatever it is; each item is
+    // printed in its own unit first, so a percent keeps its sign and a bar is a bar.
+    let main = codex("codex-main");
+    let printed = |template: &str| line(&[entry("Codex CLI", &main, Some(300))], &format(template));
+
+    assert_eq!(printed("{lefts | join \",\"}"), "57%,29%");
+    assert_eq!(printed("{lefts | join \" · \"}"), "57% · 29%");
+    assert_eq!(printed("{bars | join \"/\"}"), "▅/▂");
 }
 
 #[test]
@@ -388,37 +502,40 @@ fn a_column_counts_as_one_display_column() {
 }
 
 #[test]
+fn an_indexed_bar_is_one_window_s_column() {
+    // `{bars[0]}` is the five-hour cycle alone, `{bars[1]}` the weekly one, and one
+    // past the end has no column to draw.
+    let main = codex("codex-main");
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("{bars[0]}/{bars[1]}|{bars[9]}")
+        ),
+        "▅/▂|"
+    );
+}
+
+#[test]
 fn the_meter_is_the_windows_when_one_is_readable_and_the_balance_when_none_is() {
     // A plan that also quotes a wallet: the wallet is a leftover, the windows are the
     // answer, so `¥0.00` never reaches the line.
     let mut plan = codex("glm-plan");
-    plan.balances = vec![Balance {
-        value: 0.0,
-        unit: Unit::Usd {
-            currency: "CNY".to_string(),
-        },
-    }];
+    plan.balances = vec![money(0.0, "CNY")];
     assert_eq!(
         line(&[entry("GLM", &plan, Some(300))], &format("{meter}")),
         "▅▂"
     );
 
     // A prepaid provider reports no window at all: its balance is the whole reading.
-    let mut wallet = snapshot("relay", Status::Ok, Vec::new());
-    wallet.balances = vec![Balance {
-        value: 64.99,
-        unit: Unit::Usd {
-            currency: "USD".to_string(),
-        },
-    }];
+    let relay = wallet("relay", 64.99, "USD");
     assert_eq!(
-        line(&[entry("Relay", &wallet, Some(300))], &format("{meter}")),
+        line(&[entry("Relay", &relay, Some(300))], &format("{meter}")),
         "$64.99"
     );
 
     // An account with neither leaves no gap, as any empty token does.
-    let mut bare = snapshot("bare", Status::Ok, Vec::new());
-    bare.plan = None;
+    let bare = snapshot("bare", Status::Ok, Vec::new());
     assert_eq!(
         line(&[entry("Bare", &bare, Some(300))], &format("[{meter}]")),
         "[]"
@@ -469,19 +586,6 @@ fn the_meter_is_the_windows_when_one_is_readable_and_the_balance_when_none_is() 
 }
 
 #[test]
-fn one_window_can_be_read_as_a_column_on_its_own() {
-    let main = codex("codex-main");
-
-    assert_eq!(
-        line(
-            &[entry("Codex CLI", &main, Some(300))],
-            &format("{primary.bar}/{win:7d.bar}/{tight.bar}|{win:9d.bar}")
-        ),
-        "▅/▂/▂|"
-    );
-}
-
-#[test]
 fn the_reset_token_is_the_nearest_countdown() {
     let mut main = codex("codex-main");
     main.windows[0].resets_at = Some(at("2026-11-13T01:10:00Z"));
@@ -490,6 +594,169 @@ fn the_reset_token_is_the_nearest_countdown() {
     assert_eq!(
         line(&[entry("Codex CLI", &main, Some(300))], &format("{reset}")),
         "1h0m"
+    );
+}
+
+#[test]
+fn the_left_token_and_the_older_reset_name_print_the_same_countdown() {
+    let mut main = codex("codex-main");
+    main.windows[0].resets_at = Some(at("2026-11-13T00:40:00Z"));
+    main.windows[1].resets_at = Some(at("2026-11-13T12:10:00Z"));
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &main, Some(300))],
+            &format("{left}|{reset}")
+        ),
+        "30m0s|30m0s"
+    );
+}
+
+#[test]
+fn strip_takes_the_currency_sign_off_and_leaves_an_unknown_code_alone() {
+    // A dollar sign is decoration the column already explains; a code like `CHF` is
+    // the only unit named, so stripping the sign keeps it.
+    let dollars = wallet("relay", 12.4, "USD");
+    let francs = wallet("relay", 3.5, "CHF");
+
+    assert_eq!(
+        line(
+            &[entry("Relay", &dollars, Some(300))],
+            &format("{balance | strip currency_symbol}")
+        ),
+        "12.40"
+    );
+    assert_eq!(
+        line(
+            &[entry("Relay", &francs, Some(300))],
+            &format("{balance | strip currency_symbol}")
+        ),
+        "3.50 CHF"
+    );
+}
+
+#[test]
+fn a_rounding_filter_shortens_the_number_and_the_last_one_wins() {
+    // 57.25 rounds away from zero to 57.3 at one decimal and to 57 at none; floors
+    // and ceils go the direction they name. On money the decimals are kept as the
+    // filter named them, so `round 0` prints `$12`, not `$12.0`.
+    let mut fraction = codex("codex-main");
+    fraction.windows[0].remaining_percent = Some(57.25);
+    // The weekly cycle starts full: at no decimals it must print `100%`, not `1%`.
+    fraction.windows[1].remaining_percent = Some(100.0);
+    let percent = |template: &str| {
+        line(
+            &[entry("Codex CLI", &fraction, Some(300))],
+            &format(template),
+        )
+    };
+
+    assert_eq!(percent("{lefts[0] | round 0}"), "57%");
+    assert_eq!(percent("{lefts[0] | floor 0}"), "57%");
+    assert_eq!(percent("{lefts[0] | ceil 0}"), "58%");
+    assert_eq!(percent("{lefts[0] | round 1}"), "57.3%");
+    assert_eq!(percent("{lefts[0] | floor 1}"), "57.2%");
+    assert_eq!(percent("{lefts[0] | round 1 | round 0}"), "57%");
+
+    // A whole hundred at no decimals keeps both zeros; the trim must stop where the
+    // number ends, not eat the digits that make it a hundred.
+    assert_eq!(percent("{lefts[1] | round 0}"), "100%");
+    // A family rounds item by item, and `join` sees the rounded items.
+    assert_eq!(percent("{lefts | round 0}"), "57%100%");
+
+    let cash = wallet("relay", 12.4, "USD");
+    let printed = |template: &str| line(&[entry("Relay", &cash, Some(300))], &format(template));
+
+    assert_eq!(printed("{balance | round 0}"), "$12");
+    assert_eq!(printed("{balance | floor 1}"), "$12.4");
+    assert_eq!(printed("{balance | ceil 0}"), "$13");
+    assert_eq!(printed("{balance | strip currency_symbol | round 0}"), "12");
+}
+
+#[test]
+fn a_filter_on_the_wrong_value_or_with_a_wrong_argument_keeps_its_braces() {
+    let mut main = codex("codex-main");
+    // A reset, so `{left}` has a number for a filter to misread.
+    main.windows[0].resets_at = Some(at("2026-11-13T00:40:00Z"));
+    let printed = |template: &str| line(&[entry("Codex CLI", &main, Some(300))], &format(template));
+
+    // `join` needs a family; a lone number has nothing to join.
+    assert_eq!(
+        printed("{lefts[0] | join \",\"}"),
+        "{lefts[0] | join \",\"}"
+    );
+    // Text has no number for an extreme to pick from.
+    assert_eq!(printed("{plan | maximum}"), "{plan | maximum}");
+    // A countdown has no decimals to round.
+    assert_eq!(printed("{left | round 0}"), "{left | round 0}");
+    // `near` was a filter once; this build no longer knows it.
+    assert_eq!(printed("{left | near}"), "{left | near}");
+    // A filter that needs an argument fails without one, and with one that is not a
+    // number, not a whole count, or not the one word `strip` knows.
+    assert_eq!(printed("{lefts | join}"), "{lefts | join}");
+    assert_eq!(printed("{lefts[0] | lt fifty}"), "{lefts[0] | lt fifty}");
+    assert_eq!(printed("{balance | round two}"), "{balance | round two}");
+    assert_eq!(printed("{balance | strip usd}"), "{balance | strip usd}");
+    // A chain fails at the link that cannot read what came before it.
+    assert_eq!(
+        printed("{lefts | join \",\" | lt 5}"),
+        "{lefts | join \",\" | lt 5}"
+    );
+    // `nan` is not a bound a person writes; compared, it would silently swallow the
+    // value. An argument on a filter that takes none is a typo too.
+    assert_eq!(printed("{lefts[0] | lt nan}"), "{lefts[0] | lt nan}");
+    assert_eq!(printed("{lefts | minimum 5}"), "{lefts | minimum 5}");
+    // A precision no line could show: rejected as a typo, never handed to Rust's
+    // fixed-precision formatting, which panics past 65535.
+    assert_eq!(
+        printed("{balance | round 70000}"),
+        "{balance | round 70000}"
+    );
+    assert_eq!(
+        printed("{lefts[0] | round 4294967296}"),
+        "{lefts[0] | round 4294967296}"
+    );
+    // An index is digits; `+1` is how nobody writes the first window.
+    assert_eq!(printed("{lefts[+1]}"), "{lefts[+1]}");
+}
+
+#[test]
+fn a_stale_token_written_with_spaces_still_takes_over_the_trailing_mark() {
+    // Twelve minutes old against a five-minute TTL. The suffix carries `~` for a
+    // template that does not place the token; one that does, however it is spaced,
+    // places it exactly once.
+    let mut old = codex("codex-main");
+    old.observed_at = Some(at("2026-11-12T23:58:00Z"));
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &old, Some(300))],
+            &TabbarConfig::default()
+        ),
+        "CC 57% ~"
+    );
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &old, Some(300))],
+            &format("{lefts[0]} { stale }")
+        ),
+        "57% ~"
+    );
+}
+
+#[test]
+fn a_filtered_stale_is_an_error_and_the_trailing_mark_stays() {
+    // Only a bare `{stale}` takes the mark over. A filtered one fails and keeps its
+    // braces, so the suffix must still say the snapshot is old — once, not twice.
+    let mut old = codex("codex-main");
+    old.observed_at = Some(at("2026-11-12T23:58:00Z"));
+
+    assert_eq!(
+        line(
+            &[entry("Codex CLI", &old, Some(300))],
+            &format("{stale | near}")
+        ),
+        "{stale | near} ~"
     );
 }
 
@@ -517,13 +784,7 @@ fn the_balance_token_keeps_the_original_unit() {
         value: 12.5,
         unit: Unit::Credits,
     }];
-    let mut money = codex("relay");
-    money.balances = vec![Balance {
-        value: 12.4,
-        unit: Unit::Usd {
-            currency: "USD".to_string(),
-        },
-    }];
+    let dollars = wallet("relay", 12.4, "USD");
 
     assert_eq!(
         line(
@@ -533,7 +794,7 @@ fn the_balance_token_keeps_the_original_unit() {
         "12.5 credits"
     );
     assert_eq!(
-        line(&[entry("Relay", &money, Some(300))], &format("{balance}")),
+        line(&[entry("Relay", &dollars, Some(300))], &format("{balance}")),
         "$12.40"
     );
 }
@@ -553,12 +814,7 @@ fn the_balance_token_says_unlimited_when_the_provider_caps_nothing() {
 
     // A finite amount is still the number a person acts on, so the fact does not
     // replace it.
-    unlimited.balances = vec![Balance {
-        value: 12.4,
-        unit: Unit::Usd {
-            currency: "USD".to_string(),
-        },
-    }];
+    unlimited.balances = vec![money(12.4, "USD")];
     assert_eq!(
         line(
             &[entry("AnyRouter", &unlimited, Some(300))],
@@ -575,7 +831,7 @@ fn a_snapshot_without_the_token_value_renders_nothing_not_a_placeholder() {
     assert_eq!(
         line(
             &[entry("Bare", &bare, Some(300))],
-            &format("{primary.left}|{tight.left}|{balance}|{reset}")
+            &format("{lefts[0]}|{lefts}|{balance}|{reset}")
         ),
         "|||"
     );
@@ -635,13 +891,7 @@ fn a_failed_account_carries_its_status_marker_and_keeps_its_numbers() {
 #[test]
 fn an_account_prints_its_own_template_beside_the_default_one() {
     let plan = codex("glm-plan");
-    let mut wallet = snapshot("relay", Status::Ok, Vec::new());
-    wallet.balances = vec![Balance {
-        value: 64.99,
-        unit: Unit::Usd {
-            currency: "USD".to_string(),
-        },
-    }];
+    let relay = wallet("relay", 64.99, "USD");
 
     let config = TabbarConfig {
         default_format: "{short} {balance}".to_string(),
@@ -657,7 +907,7 @@ fn an_account_prints_its_own_template_beside_the_default_one() {
         line(
             &[
                 entry("GLM", &plan, Some(300)),
-                entry("Relay", &wallet, Some(300))
+                entry("Relay", &relay, Some(300))
             ],
             &config
         ),
@@ -670,7 +920,7 @@ fn an_account_template_degrades_by_the_same_ladder_as_the_default() {
     let plan = codex("glm-plan");
     let config = TabbarConfig {
         default_format: "{short} {balance}".to_string(),
-        formats: BTreeMap::from([("GLM".to_string(), "{account} {primary.left}".to_string())]),
+        formats: BTreeMap::from([("GLM".to_string(), "{account} {lefts[0]}".to_string())]),
         max_accounts: 1,
         budget_cells: 6,
         ..TabbarConfig::default()
@@ -745,7 +995,7 @@ fn the_first_rung_drops_the_label_and_keeps_the_short_name() {
     ];
 
     let config = TabbarConfig {
-        default_format: "{account} {primary.left}".to_string(),
+        default_format: "{account} {lefts[0]}".to_string(),
         budget_cells: 18,
         ..TabbarConfig::default()
     };
@@ -777,7 +1027,7 @@ fn dropping_the_percent_sign_never_rewrites_a_label_or_a_plan() {
     // The label has no alphanumeric word, so its short form is the label itself.
     // "% 57%" is five columns; only the percentage's own sign may go.
     let config = TabbarConfig {
-        default_format: "{account} {primary.left}".to_string(),
+        default_format: "{account} {lefts[0]}".to_string(),
         budget_cells: 4,
         ..TabbarConfig::default()
     };
@@ -787,7 +1037,7 @@ fn dropping_the_percent_sign_never_rewrites_a_label_or_a_plan() {
     let mut planned = codex("codex-main");
     planned.plan = Some("50% off".to_string());
     let config = TabbarConfig {
-        default_format: "{plan} {primary.left}".to_string(),
+        default_format: "{plan} {lefts[0]}".to_string(),
         budget_cells: 10,
         ..TabbarConfig::default()
     };
@@ -829,6 +1079,32 @@ fn the_last_rung_is_the_short_name_and_the_remaining_percent() {
     };
 
     assert_eq!(line(&entries, &config), "CC 57%");
+}
+
+#[test]
+fn the_last_rung_reads_the_first_window_that_reports_a_value() {
+    // The weekly cycle is reported first; the five-hour one is the adapter's primary.
+    // `{lefts[0]}` reads the weekly cycle, so the last rung must read it too: the
+    // number cannot change just because the line was squeezed.
+    let reversed = snapshot(
+        "codex-main",
+        Status::Ok,
+        vec![
+            window("7d", false, 71.0, 29.0),
+            window("5h", true, 43.0, 57.0),
+        ],
+    );
+
+    let config = TabbarConfig {
+        default_format: "{account} {provider} {lefts[0]}".to_string(),
+        budget_cells: 6,
+        ..TabbarConfig::default()
+    };
+
+    assert_eq!(
+        line(&[entry("AB", &reversed, Some(300))], &config),
+        "AB 29%"
+    );
 }
 
 #[test]
@@ -909,7 +1185,7 @@ fn a_format_with_space_around_a_token_is_trimmed_not_padded() {
                 entry("Codex CLI", &main, Some(300)),
                 entry("Bare", &bare, Some(300)),
             ],
-            &format("{short} {primary.left}")
+            &format("{short} {lefts[0]}")
         ),
         "CC 57% · BA"
     );
@@ -952,13 +1228,7 @@ fn the_balance_uses_its_own_unit_and_never_invents_one() {
         value: 7.0,
         unit: Unit::Unknown,
     }];
-    let mut other_money = codex("relay");
-    other_money.balances = vec![Balance {
-        value: 3.5,
-        unit: Unit::Usd {
-            currency: "CHF".to_string(),
-        },
-    }];
+    let francs = wallet("relay", 3.5, "CHF");
 
     assert_eq!(
         line(
@@ -968,10 +1238,27 @@ fn the_balance_uses_its_own_unit_and_never_invents_one() {
         "7"
     );
     assert_eq!(
-        line(
-            &[entry("Relay", &other_money, Some(300))],
-            &format("{balance}")
-        ),
+        line(&[entry("Relay", &francs, Some(300))], &format("{balance}")),
         "3.50 CHF"
     );
+}
+
+#[test]
+fn a_plan_and_a_wallet_share_one_template_and_empty_tokens_leave_no_gaps() {
+    // `{lefts | minimum}` has no answer for an account with no windows, and
+    // `{balance}` has none for a plan; each empties and the gaps close behind it.
+    let plan = codex("glm-plan");
+    let relay = wallet("relay", 64.99, "USD");
+    let entries = [
+        entry("GLM", &plan, Some(300)),
+        entry("Relay", &relay, Some(300)),
+    ];
+    let config = TabbarConfig {
+        default_format: "{short} {lefts | minimum} {balance}".to_string(),
+        max_accounts: 2,
+        budget_cells: MAX_CELLS,
+        ..TabbarConfig::default()
+    };
+
+    assert_eq!(line(&entries, &config), "GLM 29% · RE $64.99");
 }

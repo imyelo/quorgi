@@ -396,7 +396,7 @@ fn a_custom_format_is_rendered_for_every_account() {
     let home = temp_home();
     write_config(
         home.path(),
-        &with_tabbar("default_format = \"{account} {primary.used}\""),
+        &with_tabbar("default_format = \"{account} {useds[0]}\""),
     );
     fresh_and_stale_snapshots(home.path());
 
