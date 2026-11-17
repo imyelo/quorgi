@@ -41,7 +41,7 @@ One limit or allowance an account reports, described by a stable id, a display n
 _Avoid_: session, bucket, period
 
 **Primary window**:
-The one window an adapter designates to represent the account when space allows a single number.
+The one window an adapter designates to represent the account.
 _Avoid_: main quota, default session
 
 **Allowance**:
