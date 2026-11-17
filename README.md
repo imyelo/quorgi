@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./assets/quorgi-logo.svg" width="120" alt="quorgi: a hopping corgi beside a three-segment quota meter" />
+<img src="./assets/quorgi-logo.svg" width="120" alt="Quorgi logo" />
 
 # quorgi
 
