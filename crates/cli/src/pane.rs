@@ -1356,9 +1356,9 @@ pub(crate) fn balance_text(balance: &Balance, display: &DisplayConfig) -> String
     }
 }
 
-/// `resets  3 cards · expires 12-22`, one line: how many resets are held and when
-/// they lapse. The details are read-only (D5), so a card list that is missing only
-/// ever costs the dates, never the count; a count of zero costs no row at all.
+/// `resets  3 cards · 12-22`, one line: how many resets are held and when they lapse.
+/// The details are read-only (D5), so a card list that is missing only ever costs the
+/// dates, never the count; a count of zero costs no row at all.
 fn reset_card_lines(snapshot: &Snapshot, style: &CardStyle) -> Vec<Line<'static>> {
     let Some(cards) = snapshot.reset_cards.as_ref() else {
         return Vec::new();
@@ -1367,25 +1367,54 @@ fn reset_card_lines(snapshot: &Snapshot, style: &CardStyle) -> Vec<Line<'static>
         return Vec::new();
     }
 
+    let room = style.content.saturating_sub(style.name_cells);
     vec![framed(
         style,
-        labelled("resets", &reset_cards_text(cards), style),
+        labelled("resets", &reset_cards_in(cards, room), style),
     )]
 }
 
-/// `3 cards · expires 12-22`: the count, and the days the cards lapse on, in one value.
+/// `3 cards · 12-22`: the count, and the days the cards lapse on, in one value, cut to
+/// `cells`.
 ///
 /// The count says how many cards there are, so cards that lapse on the same day say
 /// that day once — three weekly cards of one account are the usual case. Days that
 /// differ are listed in the order the provider sent them. A count with no detail list,
 /// or with no dated card, stands alone.
-pub(crate) fn reset_cards_text(cards: &ResetCards) -> String {
+///
+/// The label column already says `resets`, so the dates need no word in front of them.
+/// That buys the width a third date needs; past that the list keeps whole days and
+/// says `+N` for the ones it left out, so a date is never cut in half and the row
+/// never has to wrap onto one the frame cannot spare (ticket 42).
+pub(crate) fn reset_cards_in(cards: &ResetCards, cells: usize) -> String {
     let count = plural(cards.count as usize, "card");
     let days = expiry_days(cards);
     if days.is_empty() {
         return count;
     }
-    format!("{count} · expires {}", days.join(", "))
+
+    for shown in (0..=days.len()).rev() {
+        let text = cards_value(&count, &days, shown);
+        if width_of(&text) <= cells {
+            return text;
+        }
+    }
+
+    count
+}
+
+/// The count with the first `shown` days, then `+N` for the days left out.
+fn cards_value(count: &str, days: &[String], shown: usize) -> String {
+    let mut text = format!("{count} ·");
+    if shown > 0 {
+        text.push(' ');
+        text.push_str(&days[..shown].join(", "));
+    }
+    let hidden = days.len() - shown;
+    if hidden > 0 {
+        text.push_str(&format!(" +{hidden}"));
+    }
+    text
 }
 
 /// The days the cards lapse on, `mm-dd`, each day once and first seen first.
@@ -1786,7 +1815,7 @@ fn ledger_balance_rows(snapshot: &Snapshot, display: &DisplayConfig) -> Vec<Vec<
     }
 }
 
-/// `resets 3 cards · expires 12-22`, as a card writes them, in one row.
+/// `resets 3 cards · 12-22`, as a card writes them, in one row.
 fn ledger_reset_rows(snapshot: &Snapshot) -> Vec<Vec<Span<'static>>> {
     let Some(cards) = snapshot.reset_cards.as_ref() else {
         return Vec::new();
@@ -1795,7 +1824,10 @@ fn ledger_reset_rows(snapshot: &Snapshot) -> Vec<Vec<Span<'static>>> {
         return Vec::new();
     }
 
-    vec![ledger_labelled_row("resets", &reset_cards_text(cards))]
+    vec![ledger_labelled_row(
+        "resets",
+        &reset_cards_in(cards, LEDGER_DATA_CELLS - LEDGER_BAR_AT),
+    )]
 }
 
 /// Closes a composed cell with the blanks that make it exactly `cells` wide.
@@ -3976,12 +4008,81 @@ mod tests {
 
         // `resets in` names the countdown column, so only the card row counts here.
         assert_eq!(card_rows("cards ·"), 1, "{rows:#?}");
-        assert_eq!(card_rows("expires"), 1, "{rows:#?}");
         assert!(
-            rows[3].contains("resets      2 cards · expires 11-14, 11-20"),
+            rows[3].contains("resets      2 cards · 11-14, 11-20"),
             "{}",
             rows[3]
         );
+    }
+
+    #[test]
+    fn three_days_print_whole_in_the_ledger_row() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.reset_cards = Some(reset_cards(
+            3,
+            Some(&[Some(86_400), Some(2 * 86_400), Some(3 * 86_400)]),
+        ));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 80, 12);
+        let card_rows: Vec<&String> = rows.iter().filter(|row| row.contains("cards ·")).collect();
+
+        assert_eq!(card_rows.len(), 1, "{rows:#?}");
+        assert!(
+            card_rows[0].contains("3 cards · 11-14, 11-15, 11-16"),
+            "{}",
+            card_rows[0]
+        );
+        assert!(!card_rows[0].contains('…'), "{}", card_rows[0]);
+    }
+
+    #[test]
+    fn a_date_list_too_long_keeps_whole_days_and_says_how_many_it_left_out() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.reset_cards = Some(reset_cards(
+            5,
+            Some(&[
+                Some(86_400),
+                Some(2 * 86_400),
+                Some(3 * 86_400),
+                Some(4 * 86_400),
+                Some(5 * 86_400),
+            ]),
+        ));
+        let entries = [entry("main", "codex", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let rows = grid(&pane(&entries, &display), 80, 12);
+        let card_rows: Vec<&String> = rows.iter().filter(|row| row.contains("cards ·")).collect();
+
+        assert_eq!(card_rows.len(), 1, "{rows:#?}");
+        assert!(
+            card_rows[0].contains("5 cards · 11-14, 11-15, 11-16 +2"),
+            "{}",
+            card_rows[0]
+        );
+        assert!(!card_rows[0].contains('…'), "{}", card_rows[0]);
+    }
+
+    #[test]
+    fn a_long_date_list_costs_no_extra_row() {
+        let long_days = [86_400, 2 * 86_400, 3 * 86_400, 4 * 86_400, 5 * 86_400].map(Some);
+        let short_days = [86_400, 2 * 86_400].map(Some);
+
+        let mut long = snapshot("codex-main", "codex", Status::Ok);
+        long.reset_cards = Some(reset_cards(5, Some(&long_days)));
+        let mut short = snapshot("codex-main", "codex", Status::Ok);
+        short.reset_cards = Some(reset_cards(2, Some(&short_days)));
+
+        let long_entries = [entry("main", "codex", &long)];
+        let short_entries = [entry("main", "codex", &short)];
+        let display = DisplayConfig::default();
+
+        let long_rows = grid(&pane(&long_entries, &display), 80, 12);
+        let short_rows = grid(&pane(&short_entries, &display), 80, 12);
+
+        assert_eq!(long_rows.len(), short_rows.len(), "{long_rows:#?}");
     }
 
     #[test]
@@ -3994,7 +4095,7 @@ mod tests {
         let rows = grid(&pane(&entries, &display), 64, 10);
 
         assert!(
-            rows[3].contains("resets      3 cards · expires 11-20"),
+            rows[3].contains("resets      3 cards · 11-20"),
             "{}",
             rows[3]
         );
@@ -4011,7 +4112,7 @@ mod tests {
         let rows = grid(&pane(&entries, &display), 64, 10);
 
         assert!(rows[3].contains("resets      2 cards"), "{}", rows[3]);
-        assert!(!rows[3].contains("expires"), "{}", rows[3]);
+        assert!(!rows[3].contains('·'), "{}", rows[3]);
     }
 
     #[test]
@@ -4025,7 +4126,6 @@ mod tests {
 
         // `resets in` still names the countdown column; no card row is drawn.
         assert!(!text.contains("cards"), "{text}");
-        assert!(!text.contains("expires"), "{text}");
     }
 
     #[test]
@@ -4039,11 +4139,7 @@ mod tests {
         let card_rows: Vec<&String> = rows.iter().filter(|row| row.contains("cards ·")).collect();
 
         assert_eq!(card_rows.len(), 1, "{rows:#?}");
-        assert!(
-            card_rows[0].contains("3 cards · expires 11-20"),
-            "{}",
-            card_rows[0]
-        );
+        assert!(card_rows[0].contains("3 cards · 11-20"), "{}", card_rows[0]);
     }
 
     #[test]

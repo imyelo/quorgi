@@ -18,14 +18,14 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
 use quorgi_core::config::DisplayConfig;
-use quorgi_core::domain::{Balance, Snapshot, Window, WindowKind};
+use quorgi_core::domain::{Balance, ResetCards, Snapshot, Window, WindowKind};
 use quorgi_core::freshness::Freshness;
 use quorgi_core::normalise::{format_age, format_countdown, format_percent, status_marker};
 use quorgi_core::redact::redact;
 
 use crate::pane::{
     Entry, View, balance_text, countdown_tier, dim, empty_note, fit_cells, groups, provider_name,
-    reset_cards_text, tier, width_of, wrap,
+    reset_cards_in, tier, width_of, wrap,
 };
 
 // --- the table ---------------------------------------------------------------
@@ -59,6 +59,9 @@ const STACK_INDENT: usize = 2;
 /// The stacked name column: as wide as the table's window column, so the two forms
 /// agree about how long a name may be.
 const STACK_NAME_CELLS: usize = 12;
+/// What the stacked `resets` line leaves for its value: the table's 64 cells, less
+/// the account indent and the label the line opens with.
+const STACK_CARDS_CELLS: usize = TABLE_CELLS - STACK_INDENT - "resets  ".len();
 /// Where a stacked account's numbers start.
 const STACK_VALUE_AT: usize = STACK_INDENT + STACK_NAME_CELLS + 2;
 
@@ -163,9 +166,10 @@ enum Body {
     Bare,
     /// `no windows reported`, `no data: <status>` or `not refreshed yet`.
     Note(String),
-    /// `resets  3 cards · expires 12-22`: the count and the day the cards lapse on,
-    /// on the one line the label already opens.
-    Cards(String),
+    /// `resets  3 cards · 12-22`: the count and the day the cards lapse on, on the
+    /// one line the label already opens. The room differs between the table and the
+    /// stacked form, so the value is cut where it is drawn.
+    Cards(ResetCards),
 }
 
 /// A word in the state row. The marker is the account's state; the age is how old
@@ -276,7 +280,10 @@ fn table_row(body: &Body, entry: &Entry<'_>, identity: bool, starred: bool) -> V
             row.cell(ACCOUNT_AT, TABLE_CELLS - ACCOUNT_AT, text, dim());
             lines.push(row.line());
         }
-        Body::Cards(text) => lines.push(note_row("resets", text)),
+        Body::Cards(cards) => lines.push(note_row(
+            "resets",
+            &reset_cards_in(cards, TABLE_CELLS - ACCOUNT_AT),
+        )),
     }
 
     lines
@@ -415,7 +422,7 @@ fn bodies(entry: &Entry<'_>, now: Timestamp, display: &DisplayConfig) -> Vec<Bod
                 .as_ref()
                 .filter(|cards| cards.count > 0)
             {
-                bodies.push(Body::Cards(reset_cards_text(cards)));
+                bodies.push(Body::Cards(cards.clone()));
             }
         }
     }
@@ -585,7 +592,10 @@ fn stacked_row(body: &Body) -> Vec<Line<'static>> {
         // One line, as in the table: the label runs into its words rather than holding
         // the name column open, which is the difference between a date list that fits
         // and one cut in half.
-        Body::Cards(text) => vec![indented(&format!("resets  {text}"))],
+        Body::Cards(cards) => vec![indented(&format!(
+            "resets  {}",
+            reset_cards_in(cards, STACK_CARDS_CELLS)
+        ))],
     }
 }
 
@@ -1308,7 +1318,7 @@ mod tests {
         let rows = rows(&view(&entries, &display), 64);
 
         assert_eq!(
-            start(&rows[4], "resets  2 cards · expires 11-14, 11-20"),
+            start(&rows[4], "resets  2 cards · 11-14, 11-20"),
             ACCOUNT_AT
         );
         assert_eq!(style_at(&lines[4], ACCOUNT_AT), dim());
@@ -1325,10 +1335,7 @@ mod tests {
         let display = display();
         let rows = rows(&view(&entries, &display), 64);
 
-        assert_eq!(
-            start(&rows[4], "resets  1 card · expires 11-14"),
-            ACCOUNT_AT
-        );
+        assert_eq!(start(&rows[4], "resets  1 card · 11-14"), ACCOUNT_AT);
     }
 
     #[test]
@@ -1340,10 +1347,7 @@ mod tests {
         let display = display();
         let rows = rows(&view(&entries, &display), 64);
 
-        assert_eq!(
-            start(&rows[4], "resets  3 cards · expires 11-20"),
-            ACCOUNT_AT
-        );
+        assert_eq!(start(&rows[4], "resets  3 cards · 11-20"), ACCOUNT_AT);
         assert_eq!(rows[4].matches("11-20").count(), 1, "{}", rows[4]);
     }
 
@@ -1395,10 +1399,7 @@ mod tests {
         let rows = rows(&view(&entries, &display), 40);
 
         assert_eq!(start(&rows[1], "no windows reported"), STACK_INDENT);
-        assert_eq!(
-            start(&rows[2], "resets  3 cards · expires 11-20"),
-            STACK_INDENT
-        );
+        assert_eq!(start(&rows[2], "resets  3 cards · 11-20"), STACK_INDENT);
     }
 
     #[test]
