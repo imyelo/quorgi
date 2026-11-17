@@ -1168,12 +1168,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "quorgi"
+version = "0.1.0"
+dependencies = [
+ "jiff",
+ "quorgi-core",
+ "quorgi-providers",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "quorgi-cli"
 version = "0.1.0"
 dependencies = [
  "crossterm",
  "jiff",
  "libc",
+ "quorgi",
  "quorgi-core",
  "quorgi-providers",
  "ratatui",

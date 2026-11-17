@@ -6,39 +6,27 @@
 //! never observed, the tab bar starts a *detached* copy of itself that refreshes one
 //! account, and returns the stored value immediately.
 //!
-//! Three rules keep that child invisible to the line it was started from:
-//!
-//! - the parent never waits: the child is spawned and forgotten, never reaped;
-//! - the child's three standard streams are `/dev/null`, so it cannot write into the
-//!   parent's stdout — that one line *is* the tab bar;
-//! - a failing child cannot reach the parent: it reports nothing and the parent has
-//!   already chosen its exit code.
-//!
-//! The child is moved into its own process group. Herdr 0.9.5 runs a tab-bar command
-//! as a process-group leader and SIGKILLs that group as soon as the command exits, so
-//! a refresh left in the group would die before its first socket. A separate group
-//! lets the one-shot refresh finish after the command returns. ADR-0002 still holds:
-//! the child performs one account's one refresh and exits; it is never a poller.
-//!
 //! Two gates decide *whether* a child is worth starting at all:
 //!
 //! - the data must be stale or absent ([`pending`]), because fresh data is answered
 //!   from disk and a 30-second host tick must not become a 30-second request;
 //! - nobody else may hold the account lock, which is the cross-process in-flight
-//!   marker (C28). That check is the caller's, because it is a file operation.
+//!   marker (C28). That check is a file operation, so it stays with the caller.
+//!
+//! Starting the child is deliberately not here. Which program to run is a surface's
+//! own answer, and a surface that is not the CLI — an MCP server, a library caller —
+//! would inherit an argv it never had. This module decides *that* one account needs a
+//! refresh and hands back the account; the caller decides how to start it.
 //!
 //! Everything else — the minimum interval, the backoff, merging a failure into the
 //! previous snapshot — stays inside the child's own coordinator call. Scheduling has
 //! one owner, and the worst a gap between the two gates can cost is one child that
 //! finds nothing to do.
 
-use std::io;
-use std::process::{Command, Stdio};
-
 use jiff::Timestamp;
 
 use crate::coordinator::RefreshPolicy;
-use crate::domain::{Account, AccountId, Snapshot};
+use crate::domain::{Account, Snapshot};
 
 /// One account as the tab bar sees it when it decides what to refresh.
 #[derive(Debug, Clone, Copy)]
@@ -81,49 +69,6 @@ pub fn pending<'a>(candidates: &[Candidate<'a>], now: Timestamp) -> Vec<&'a Acco
     }
 
     chosen
-}
-
-/// Starts one detached `quorgi get <account>` and returns without waiting for it.
-///
-/// The command is this same binary, resolved from the running process, so the child
-/// reads the same config, the same `QUORGI_HOME` and the same snapshots. Its refresh
-/// goes through the ordinary coordinator path: the account lock, the minimum interval
-/// and the failure backoff all apply to it exactly as they apply to a hand-typed
-/// `get`, which is why a failing account is not retried on every host tick.
-///
-/// The child gets its own process group. Herdr runs the tab bar command as a group
-/// leader and kills that whole group when the command exits (`StatusCommandGuard` in
-/// herdr 0.9.5), so a child left in the command's group would be killed before it
-/// could reach the provider. The new group is what lets the refresh outlive the
-/// command; it is still one short-lived request, not a daemon.
-///
-/// The spawned `Child` is dropped at once: the tab bar has already printed its line,
-/// and nothing it could read from the child would change it.
-pub fn spawn(account: &AccountId) -> io::Result<()> {
-    let program = std::env::current_exe()?;
-
-    let mut command = Command::new(program);
-    command
-        .arg("get")
-        .arg(account.as_str())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // A new process group with the child as leader; the tab bar command's group
-        // can then be killed on its exit without taking this refresh with it.
-        command.process_group(0);
-    }
-
-    let child = command.spawn()?;
-
-    // Dropping the handle is the whole detachment: no `wait`, and no signal sent.
-    // When this process exits the child is adopted by the OS and reaped there.
-    drop(child);
-    Ok(())
 }
 
 #[cfg(test)]

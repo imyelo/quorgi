@@ -17,6 +17,12 @@
 //! sequence of independent per-account decisions: one account's lock or backoff never
 //! delays another's output.
 //!
+//! That sequence is not this crate's: `quorgi` opens the configuration, decides
+//! which accounts exist, runs the refresh loop and joins an account with its snapshot
+//! (ADR-0011). What stays here is what a surface alone can answer — argv, exit codes,
+//! whether stdout is a terminal, the ledger's bytes, and starting the tab bar's
+//! detached child.
+//!
 //! `doctor` is the exception: it diagnoses the same files without opening a socket,
 //! and `setup` installs the tab bar and the popup plugin into Herdr.
 //!
@@ -28,7 +34,6 @@ mod auth;
 mod doctor;
 mod ledger;
 mod pane;
-mod startup;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
@@ -38,25 +43,18 @@ use std::process::ExitCode;
 use jiff::Timestamp;
 use ratatui::text::Line;
 
-use quorgi_core::clock::SystemClock;
+use quorgi::{App, Report, StartupProblem};
 use quorgi_core::config::{self, Config, DisplayConfig};
-use quorgi_core::coordinator::{Coordinator, Outcome, RefreshPolicy, Trigger};
-use quorgi_core::credential;
-use quorgi_core::domain::{Account, ErrorInfo, Failure, Observation, Snapshot, Status};
+use quorgi_core::coordinator::Trigger;
+use quorgi_core::domain::{Account, AccountId, Snapshot};
 use quorgi_core::envelope;
-use quorgi_core::lock::AccountLock;
 use quorgi_core::paths::Paths;
 use quorgi_core::plugin;
 use quorgi_core::redact::redact;
 use quorgi_core::setup;
-use quorgi_core::state::StateStore;
-use quorgi_core::store::SnapshotStore;
 use quorgi_core::tabbar;
-use quorgi_core::trigger;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
-use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch, short as provider_short};
-
-use crate::startup::StartupProblem;
+use quorgi_providers::short as provider_short;
 
 const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi open\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]";
 
@@ -73,7 +71,7 @@ fn main() -> ExitCode {
             if let Some(argument) = arguments.next() {
                 return usage_error(&format!("pane takes no arguments (got \"{argument}\")"));
             }
-            pane::run(environment)
+            pane::run(App::open)
         }
         "open" => open(arguments),
         "tabbar" => tabbar(arguments),
@@ -122,49 +120,21 @@ fn parse(
     Ok(parsed)
 }
 
-/// Everything the coordination layer needs, resolved from one config read.
-struct Environment {
-    config: Config,
-    /// Whether the config file was there. A missing file is not an error — a fresh
-    /// install has none — but a surface showing nothing has to be able to say which
-    /// case it is in, and a default `Config` alone cannot.
-    config_present: bool,
-    /// Where the config file would be: a command that found none names it in a hint.
-    config_path: PathBuf,
-    store: SnapshotStore,
-    state: StateStore,
-    locks: PathBuf,
-    /// Where `kind = "secret"` accounts are resolved from. Never created here.
-    secrets: PathBuf,
-}
-
-/// Everything one account contributes to the printed output.
-///
-/// The label and the TTL travel with the snapshot, so the printer does not need two
-/// parallel maps keyed by account id.
-#[derive(Clone)]
-struct Report {
-    snapshot: Snapshot,
-    label: String,
-    ttl_secs: u64,
-}
-
 fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
     let parsed = match parse(arguments, true) {
         Ok(parsed) => parsed,
         Err(code) => return code,
     };
 
-    let environment = match environment() {
+    let environment = match App::open() {
         Ok(environment) => environment,
         Err(problem) => return fail_problem(&problem),
     };
-    let config = &environment.config;
     hint_missing_config(&environment);
 
-    let accounts = match selected(config, parsed.account.as_deref()) {
+    let accounts = match environment.accounts(parsed.account.as_deref()) {
         Ok(accounts) => accounts,
-        Err(code) => return code,
+        Err(error) => return fail(&error.to_string()),
     };
 
     // A cached read never takes a lock, never requests, and never writes state.
@@ -187,8 +157,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
     {
         return match stream(
             &environment,
-            &parsed,
-            config,
+            parsed.verbose,
             accounts,
             client,
             Trigger::Implicit,
@@ -201,9 +170,8 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
 
     let (reports, _) = match gather(
         &environment,
-        &parsed,
-        config,
-        accounts,
+        parsed.verbose,
+        &accounts,
         live,
         Trigger::Implicit,
     ) {
@@ -211,7 +179,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(code) => return code,
     };
 
-    print(&reports, parsed.json, &config.display);
+    print(&reports, parsed.json, &environment.config.display);
     ExitCode::SUCCESS
 }
 
@@ -221,16 +189,15 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(code) => return code,
     };
 
-    let environment = match environment() {
+    let environment = match App::open() {
         Ok(environment) => environment,
         Err(problem) => return fail_problem(&problem),
     };
-    let config = &environment.config;
     hint_missing_config(&environment);
 
-    let accounts = match selected(config, parsed.account.as_deref()) {
+    let accounts = match environment.accounts(parsed.account.as_deref()) {
         Ok(accounts) => accounts,
-        Err(code) => return code,
+        Err(error) => return fail(&error.to_string()),
     };
 
     let client = match ReqwestClient::new() {
@@ -244,8 +211,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
     {
         let (_, failed) = match stream(
             &environment,
-            &parsed,
-            config,
+            parsed.verbose,
             accounts,
             &client,
             Trigger::Explicit,
@@ -264,9 +230,8 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
 
     let (reports, failed) = match gather(
         &environment,
-        &parsed,
-        config,
-        accounts,
+        parsed.verbose,
+        &accounts,
         Some(&client),
         Trigger::Explicit,
     ) {
@@ -274,7 +239,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
         Err(code) => return code,
     };
 
-    print(&reports, parsed.json, &config.display);
+    print(&reports, parsed.json, &environment.config.display);
 
     if failed {
         ExitCode::from(1)
@@ -295,7 +260,7 @@ fn open(arguments: impl Iterator<Item = String>) -> ExitCode {
         return usage_error(&format!("open takes no arguments (got \"{argument}\")"));
     }
 
-    let (width, height) = match environment() {
+    let (width, height) = match App::open() {
         Ok(environment) => {
             let pane = &environment.config.pane;
             let height = match pane.height {
@@ -403,7 +368,7 @@ fn tabbar(arguments: impl Iterator<Item = String>) -> ExitCode {
 /// indistinguishable from a broken surface: a missing config, no enabled account, and
 /// accounts nobody has observed yet each get their own sentence.
 fn tabbar_line() -> String {
-    let environment = match environment() {
+    let environment = match App::open() {
         Ok(environment) => environment,
         Err(problem) => {
             // The detail has nowhere else to go: the tab slot takes one line, so the
@@ -442,8 +407,8 @@ fn tabbar_line() -> String {
 
     // One read per account, and nothing else: a snapshot that is not there stays
     // absent, so the renderer can skip the account instead of inventing a value.
-    let snapshots = snapshots_for(&environment.store, &accounts);
-    let entries = entries(config, &accounts, &snapshots);
+    let snapshots = environment.snapshots(&accounts);
+    let entries = tabbar_entries(&environment, &accounts, &snapshots);
 
     // One clock reading for the line and for the refresh decision, so the mark and
     // the spawn cannot disagree about whether the data is stale.
@@ -463,7 +428,6 @@ fn tabbar_line() -> String {
         let displayed = accounts.len().min(config.tabbar.max_accounts);
         refresh_in_background(
             &environment,
-            config,
             &accounts[..displayed],
             &snapshots[..displayed],
             now,
@@ -499,30 +463,23 @@ fn tabbar_accounts(config: &Config) -> Vec<&Account> {
     }
 }
 
-/// One stored snapshot per account, in the accounts' order, absent included.
-fn snapshots_for(store: &SnapshotStore, accounts: &[&Account]) -> Vec<Option<Snapshot>> {
-    accounts
-        .iter()
-        .map(|account| store.load(&account.id))
-        .collect()
-}
-
-/// The tab-bar entries for one account list, with the TTL each account is judged by.
-fn entries<'a>(
-    config: &Config,
+/// The tab-bar entries for one account list: the shared join, plus the short name the
+/// provider states for its own product, which only the tab bar prints.
+fn tabbar_entries<'a>(
+    environment: &App,
     accounts: &[&'a Account],
     snapshots: &'a [Option<Snapshot>],
 ) -> Vec<tabbar::Entry<'a>> {
-    accounts
-        .iter()
-        .zip(snapshots)
-        .map(|(account, snapshot)| tabbar::Entry {
-            id: account.id.as_str(),
-            label: &account.label,
-            provider: account.provider.as_str(),
-            short: provider_short(account.provider.as_str()),
-            snapshot: snapshot.as_ref(),
-            ttl_secs: policy(config, account).map(|policy| policy.ttl_secs),
+    environment
+        .entries(accounts, snapshots)
+        .into_iter()
+        .map(|entry| tabbar::Entry {
+            id: entry.account.id.as_str(),
+            label: &entry.account.label,
+            provider: entry.account.provider.as_str(),
+            short: provider_short(entry.account.provider.as_str()),
+            snapshot: entry.snapshot,
+            ttl_secs: entry.ttl_secs,
         })
         .collect()
 }
@@ -778,7 +735,7 @@ fn non_empty_var(name: &str) -> Option<OsString> {
 /// only costs the overrides: the manifest and the keybinding still get the defaults.
 fn pane_config() -> config::PaneConfig {
     let paths = Paths::from_env();
-    match config::load(&paths.config_file(), PROVIDER_IDS) {
+    match config::load(&paths.config_file(), quorgi_providers::PROVIDER_IDS) {
         Ok(Some(config)) => config.pane,
         Ok(None) => config::PaneConfig::default(),
         Err(error) => {
@@ -889,7 +846,8 @@ struct PreviewAccount {
 /// empty and says why on stderr; it does not stop the Herdr entry from being written.
 fn preview() -> Preview {
     let paths = Paths::from_env();
-    let config = match config::load(&paths.config_file(), PROVIDER_IDS) {
+    let config_path = paths.config_file();
+    let config = match config::load(&config_path, quorgi_providers::PROVIDER_IDS) {
         Ok(Some(config)) => config,
         Ok(None) => return Preview::default(),
         Err(error) => {
@@ -898,13 +856,15 @@ fn preview() -> Preview {
         }
     };
 
-    let store = SnapshotStore::new(paths.snapshots_dir());
-    let accounts = tabbar_accounts(&config);
-    let snapshots = snapshots_for(&store, &accounts);
-    let entries = entries(&config, &accounts, &snapshots);
+    // Built without `open`: a preview is a dry run, and `open` prepares the data
+    // directory, which a run that touches nothing must not do.
+    let environment = App::new(config, true, config_path, &paths);
+    let accounts = tabbar_accounts(&environment.config);
+    let snapshots = environment.snapshots(&accounts);
+    let entries = tabbar_entries(&environment, &accounts, &snapshots);
 
     Preview {
-        line: tabbar::render(&entries, &config.tabbar, Timestamp::now()),
+        line: tabbar::render(&entries, &environment.config.tabbar, Timestamp::now()),
         accounts: accounts
             .iter()
             .zip(&snapshots)
@@ -1110,302 +1070,79 @@ fn reload() -> Result<(), String> {
 /// and the worst a missed gate can cost here is one child that does nothing. A spawn
 /// that fails is ignored — the tab bar has already printed.
 fn refresh_in_background(
-    environment: &Environment,
-    config: &Config,
+    environment: &App,
     accounts: &[&Account],
     snapshots: &[Option<Snapshot>],
     now: Timestamp,
 ) {
-    let candidates: Vec<trigger::Candidate<'_>> = accounts
-        .iter()
-        .zip(snapshots)
-        .map(|(account, snapshot)| trigger::Candidate {
-            account,
-            snapshot: snapshot.as_ref(),
-            policy: policy(config, account),
-        })
-        .collect();
-
-    for account in trigger::pending(&candidates, now) {
-        if AccountLock::held_since(&environment.locks, &account.id).is_some() {
-            continue;
-        }
-
-        let _ = trigger::spawn(&account.id);
+    for account in environment.pending_refreshes(accounts, snapshots, now) {
+        let _ = spawn_refresh(&account.id);
     }
 }
 
-/// The per-account loop both commands share: policy lookup, the refresh decision,
-/// diagnostics and the report the printer needs.
+/// Starts one detached `quorgi get <account>` and returns without waiting for it.
 ///
-/// `live` is `None` for a cached read. The trigger decides two things: an implicit
-/// run reuses fresh data and turns a lock timeout into an output-only `unavailable`
-/// snapshot, while an explicit run ignores backoff and fails the command when an
-/// account did not end up `ok`.
+/// The command is this same binary, resolved from the running process, so the child
+/// reads the same config, the same `QUORGI_HOME` and the same snapshots. Its refresh
+/// goes through the ordinary coordinator path: the account lock, the minimum interval
+/// and the failure backoff all apply to it exactly as they apply to a hand-typed
+/// `get`, which is why a failing account is not retried on every host tick.
+///
+/// Which program to start is a surface's own answer, so it is asked here rather than
+/// in the application layer: an MCP server runs the same use cases in-process and must
+/// not be handed the CLI's argv.
+///
+/// The child gets its own process group. Herdr runs the tab bar command as a group
+/// leader and kills that whole group when the command exits (`StatusCommandGuard` in
+/// herdr 0.9.5), so a child left in the command's group would be killed before it
+/// could reach the provider. The new group is what lets the refresh outlive the
+/// command; it is still one short-lived request, not a daemon.
+///
+/// The spawned `Child` is dropped at once: the tab bar has already printed its line,
+/// and nothing it could read from the child would change it.
+fn spawn_refresh(account: &AccountId) -> io::Result<()> {
+    let program = std::env::current_exe()?;
+
+    let mut command = std::process::Command::new(program);
+    command
+        .arg("get")
+        .arg(account.as_str())
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // A new process group with the child as leader; the tab bar command's group
+        // can then be killed on its exit without taking this refresh with it.
+        command.process_group(0);
+    }
+
+    let child = command.spawn()?;
+
+    // Dropping the handle is the whole detachment: no `wait`, and no signal sent.
+    // When this process exits the child is adopted by the OS and reaped there.
+    drop(child);
+    Ok(())
+}
+
+/// The per-account loop both commands share, with the diagnostics going to stderr as
+/// each account lands: the order they have always arrived in.
 fn gather(
-    environment: &Environment,
-    parsed: &Parsed,
-    config: &Config,
-    accounts: Vec<&Account>,
+    environment: &App,
+    verbose: bool,
+    accounts: &[&Account],
     live: Option<&dyn HttpClient>,
     trigger: Trigger,
 ) -> Result<(Vec<Report>, bool), ExitCode> {
-    // A piped run prints each account's diagnostics as they happen, which is the
-    // order they have always arrived in.
-    gather_with(
-        environment,
-        parsed,
-        config,
-        accounts,
-        live,
-        trigger,
-        &mut |_report, lines| {
+    environment
+        .query(accounts, live, trigger, verbose, &mut |_report, lines| {
             for line in lines {
                 eprintln!("{line}");
             }
-        },
-    )
-}
-
-/// [`gather`] with a window on its progress: the callback sees each report as it
-/// lands, with the diagnostic lines that belong to it, so a terminal can redraw
-/// while the accounts after it are still being asked.
-fn gather_with(
-    environment: &Environment,
-    parsed: &Parsed,
-    config: &Config,
-    accounts: Vec<&Account>,
-    live: Option<&dyn HttpClient>,
-    trigger: Trigger,
-    on_account: &mut dyn FnMut(&Report, &[String]),
-) -> Result<(Vec<Report>, bool), ExitCode> {
-    let clock = SystemClock;
-    let coordinator = Coordinator::new(
-        &environment.store,
-        &environment.state,
-        &environment.locks,
-        &clock,
-    );
-    let mut reports = Vec::with_capacity(accounts.len());
-    let mut failed = false;
-
-    for account in accounts {
-        let Some(policy) = policy(config, account) else {
-            return Err(fail(&no_adapter(account)));
-        };
-
-        // What this account owes stderr, in the order it always printed: a timeout
-        // first, then the held note, then the verbose diagnostics.
-        let mut lines = Vec::new();
-        let mut note = None;
-        let snapshot = match live {
-            None => environment
-                .store
-                .load(&account.id)
-                .unwrap_or_else(|| Snapshot::unrefreshed(account)),
-            Some(client) => {
-                let outcome = coordinator.run(account, trigger, policy, |now| {
-                    attempt(account, client, &environment.secrets, now)
-                });
-                note = outcome.as_ref().ok().map(describe_outcome);
-
-                match outcome {
-                    // Reused is a legitimate outcome: the minimum interval has not
-                    // elapsed, or another process just refreshed the same account.
-                    Ok(Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot)) => snapshot,
-                    Ok(Outcome::TimedOut(previous)) => {
-                        if trigger == Trigger::Explicit {
-                            lines.push(format!(
-                                "error: timed out waiting for another quorgi refresh of {}; nothing written",
-                                account.id
-                            ));
-                            failed = true;
-                        }
-                        lines.extend(held_note(parsed.verbose, environment, account));
-                        if trigger == Trigger::Explicit {
-                            previous.unwrap_or_else(|| Snapshot::unrefreshed(account))
-                        } else {
-                            busy(account, previous)
-                        }
-                    }
-                    Err(error) => {
-                        return Err(fail(&format!("cannot refresh {}: {error}", account.id)));
-                    }
-                }
-            }
-        };
-
-        lines.extend(diagnostic_lines(parsed.verbose, account, note, &snapshot));
-        if trigger == Trigger::Explicit && snapshot.status != Status::Ok {
-            failed = true;
-        }
-        let report = Report {
-            snapshot,
-            label: account.label.clone(),
-            ttl_secs: policy.ttl_secs,
-        };
-        on_account(&report, &lines);
-        reports.push(report);
-    }
-
-    Ok((reports, failed))
-}
-
-/// Reads config and prepares the stores. Only hard errors reach the caller.
-/// Everything a command reads, or the reason it cannot start.
-///
-/// A missing config file is not a problem: a fresh install has none, and every command
-/// already handles an empty account list. Everything else here is — and it is a value
-/// rather than an exit code because the tab bar and the popup have no stderr anybody
-/// sees (`startup`).
-fn environment() -> Result<Environment, StartupProblem> {
-    let paths = Paths::from_env();
-    if let Err(error) = paths.ensure_layout() {
-        return Err(StartupProblem::new(
-            "cannot write data",
-            format!("cannot prepare the data directory: {error}"),
-            "quorgi doctor",
-        ));
-    }
-
-    let config_path = paths.config_file();
-    let (config, config_present) = match config::load(&config_path, PROVIDER_IDS) {
-        Ok(Some(config)) => (config, true),
-        Ok(None) => (Config::default(), false),
-        Err(error) => {
-            return Err(StartupProblem::new(
-                "invalid config",
-                error.to_string(),
-                "quorgi doctor",
-            ));
-        }
-    };
-
-    Ok(Environment {
-        config,
-        config_present,
-        config_path,
-        store: SnapshotStore::new(paths.snapshots_dir()),
-        state: StateStore::new(paths.state_file()),
-        locks: paths.locks_dir(),
-        secrets: paths.secrets_file(),
-    })
-}
-
-/// One refresh attempt: resolve the credential, then let the adapter fetch.
-///
-/// The credential is resolved in core, so the adapter is handed a token and never
-/// learns where it came from. A resolution failure is an attempt that produced no
-/// data; the coordinator turns it into a snapshot without erasing the last one.
-fn attempt(
-    account: &Account,
-    http: &dyn HttpClient,
-    secrets: &Path,
-    now: Timestamp,
-) -> Result<Observation, Failure> {
-    let credential = credential::resolve(&account.credential, secrets, now)?;
-    let context = FetchContext {
-        http,
-        now,
-        credential: &credential,
-    };
-    fetch(account, &context)
-}
-
-fn selected<'a>(config: &'a Config, requested: Option<&str>) -> Result<Vec<&'a Account>, ExitCode> {
-    match requested {
-        Some(id) => match config
-            .accounts
-            .iter()
-            .find(|account| account.id.as_str() == id)
-        {
-            Some(account) => Ok(vec![account]),
-            None => Err(unknown_account(config, id)),
-        },
-        None => Ok(config
-            .accounts
-            .iter()
-            .filter(|account| account.enabled)
-            .collect()),
-    }
-}
-
-/// The TTL and interval in force for one account.
-fn policy(config: &Config, account: &Account) -> Option<RefreshPolicy> {
-    quorgi_providers::limits(
-        account.provider.as_str(),
-        config.providers.get(account.provider.as_str()),
-    )
-}
-
-fn no_adapter(account: &Account) -> String {
-    format!(
-        "no adapter for provider \"{}\" (account {})",
-        account.provider, account.id
-    )
-}
-
-/// The snapshot to show when the refresh lock could not be taken in time.
-///
-/// This is an output-only status: the stored snapshot keeps its own values, so the
-/// next command still sees the last real observation.
-fn busy(account: &Account, previous: Option<Snapshot>) -> Snapshot {
-    let mut snapshot = previous.unwrap_or_else(|| Snapshot::unrefreshed(account));
-    snapshot.status = Status::Unavailable;
-    snapshot.error = Some(ErrorInfo::new(
-        "another quorgi refresh is still running; showing the last snapshot",
-    ));
-    snapshot
-}
-
-/// One phrase for what the coordinator did, as `--verbose` reports it.
-fn describe_outcome(outcome: &Outcome) -> &'static str {
-    match outcome {
-        Outcome::Reused(_) => "no request; using the stored snapshot",
-        Outcome::Refreshed(_) => "refresh ran",
-        Outcome::TimedOut(_) => "timed out waiting for another refresh",
-    }
-}
-
-/// The diagnostic lines one account owes `--verbose`, redacted. Returned rather
-/// than printed: a streamed report keeps them off the screen until its frame is
-/// final, where they cannot cut a redraw in half.
-fn diagnostic_lines(
-    verbose: bool,
-    account: &Account,
-    note: Option<&str>,
-    snapshot: &Snapshot,
-) -> Vec<String> {
-    let mut lines = Vec::new();
-    if !verbose {
-        return lines;
-    }
-
-    if let Some(note) = note {
-        lines.push(format!("diag: {}: {note}", account.id));
-    }
-    lines.push(format!(
-        "diag: {}: status {}",
-        account.id,
-        snapshot.status.as_str()
-    ));
-    if let Some(error) = &snapshot.error {
-        lines.push(format!("diag: {}: {}", account.id, redact(&error.message)));
-    }
-    lines
-}
-
-/// Says when the holder of a contended lock started, so `--verbose` explains a wait.
-///
-/// The lock file records the moment for exactly this: a timeout is silent about why
-/// it lasted as long as it did.
-fn held_note(verbose: bool, environment: &Environment, account: &Account) -> Vec<String> {
-    if !verbose {
-        return Vec::new();
-    }
-    AccountLock::held_since(&environment.locks, &account.id)
-        .map(|since| vec![format!("diag: {}: refreshing since {since}", account.id)])
-        .unwrap_or_default()
+        })
+        .map_err(|error| fail(&error.to_string()))
 }
 
 /// The report for one snapshot, which carries everything the printer looks up.
@@ -1586,9 +1323,8 @@ impl Redraw {
 /// first socket opens, and every account that finishes replaces it in place, so the
 /// scrollback keeps exactly one frame — the last.
 fn stream(
-    environment: &Environment,
-    parsed: &Parsed,
-    config: &Config,
+    environment: &App,
+    verbose: bool,
     accounts: Vec<&Account>,
     client: &dyn HttpClient,
     trigger: Trigger,
@@ -1600,19 +1336,19 @@ fn stream(
 
     draw_streamed(&mut redraw, &accounts, &reports, environment, false);
 
-    let result = gather_with(
-        environment,
-        parsed,
-        config,
-        accounts.clone(),
-        Some(client),
-        trigger,
-        &mut |report, lines| {
-            reports.push(report.clone());
-            buffered.extend(lines.iter().cloned());
-            draw_streamed(&mut redraw, &accounts, &reports, environment, false);
-        },
-    );
+    let result = environment
+        .query(
+            &accounts,
+            Some(client),
+            trigger,
+            verbose,
+            &mut |report, lines| {
+                reports.push(report.clone());
+                buffered.extend(lines.iter().cloned());
+                draw_streamed(&mut redraw, &accounts, &reports, environment, false);
+            },
+        )
+        .map_err(|error| fail(&error.to_string()));
 
     // The asking is over: whatever never landed says `not refreshed yet`, never
     // `refreshing…`, and the diagnostics land below the final frame, where they
@@ -1631,7 +1367,7 @@ fn draw_streamed(
     redraw: &mut Redraw,
     accounts: &[&Account],
     reports: &[Report],
-    environment: &Environment,
+    environment: &App,
     final_frame: bool,
 ) {
     let caches: Vec<Option<Snapshot>> = accounts
@@ -1664,7 +1400,7 @@ fn draw_streamed(
                     label: &account.label,
                     provider: account.provider.as_str(),
                     snapshot: cache.as_ref(),
-                    ttl_secs: crate::policy(&environment.config, account).map(|p| p.ttl_secs),
+                    ttl_secs: environment.policy(account).map(|p| p.ttl_secs),
                     refreshing: !final_frame,
                 },
             }
@@ -1684,30 +1420,13 @@ fn draw_streamed(
     redraw.draw(&ledger::lines(&view, redraw.width));
 }
 
-fn unknown_account(config: &Config, id: &str) -> ExitCode {
-    let known: Vec<&str> = config
-        .accounts
-        .iter()
-        .map(|account| account.id.as_str())
-        .collect();
-    let list = if known.is_empty() {
-        "none configured".to_string()
-    } else {
-        known.join(", ")
-    };
-
-    fail(&format!(
-        "unknown account \"{id}\"; configured accounts: {list}"
-    ))
-}
-
 /// The one line a command prints when there is no config file at all.
 ///
 /// A fresh install is not an error, so this stays a hint and the command still
 /// succeeds. Only the commands whose output a person reads directly say it here: the
 /// tab bar and the pane have no stderr anybody sees, and word the same absence in their
 /// own one line instead.
-fn hint_missing_config(environment: &Environment) {
+fn hint_missing_config(environment: &App) {
     if !environment.config_present {
         eprintln!(
             "hint: no config file at {}; no accounts to show",

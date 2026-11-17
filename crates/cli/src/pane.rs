@@ -48,7 +48,6 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -65,22 +64,18 @@ use ratatui::{Frame, Terminal};
 #[cfg(test)]
 use ratatui::backend::TestBackend;
 
-use quorgi_core::clock::SystemClock;
-use quorgi_core::config::{Config, DisplayConfig, PaneSize};
-use quorgi_core::coordinator::{Coordinator, Trigger, explicit_allowed};
+use quorgi::{App, StartupProblem};
+use quorgi_core::config::{DisplayConfig, PaneSize};
+use quorgi_core::coordinator::{Trigger, explicit_allowed};
 use quorgi_core::domain::{
     Account, Balance, ResetCards, Snapshot, Status, Unit, Window, WindowKind,
 };
 use quorgi_core::freshness::Freshness;
 use quorgi_core::normalise::{self, format_age, format_countdown, format_percent, status_marker};
 use quorgi_core::redact::redact;
-use quorgi_core::state::{CoordinationState, StateStore};
-use quorgi_core::store::SnapshotStore;
+use quorgi_core::state::CoordinationState;
 use quorgi_providers::http::ReqwestClient;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-
-use crate::Environment;
-use crate::startup::StartupProblem;
 
 // --- the frame ---------------------------------------------------------------
 
@@ -432,7 +427,7 @@ fn popup_height_for(view: &View<'_>, cells: usize) -> Option<usize> {
 /// The entries are built exactly as [`interactive`] builds them — enabled accounts,
 /// their stored snapshots, the TTL each is judged by — so the size asked for at launch
 /// is the size the frame drawn a moment later needs.
-pub fn popup_height(environment: &Environment) -> Option<usize> {
+pub fn popup_height(environment: &App) -> Option<usize> {
     let accounts: Vec<Account> = environment
         .config
         .accounts
@@ -440,21 +435,8 @@ pub fn popup_height(environment: &Environment) -> Option<usize> {
         .filter(|account| account.enabled)
         .cloned()
         .collect();
-    let snapshots: Vec<Option<Snapshot>> = accounts
-        .iter()
-        .map(|account| environment.store.load(&account.id))
-        .collect();
-    let entries: Vec<Entry<'_>> = accounts
-        .iter()
-        .zip(&snapshots)
-        .map(|(account, snapshot)| Entry {
-            label: &account.label,
-            provider: account.provider.as_str(),
-            snapshot: snapshot.as_ref(),
-            ttl_secs: crate::policy(&environment.config, account).map(|policy| policy.ttl_secs),
-            refreshing: false,
-        })
-        .collect();
+    let snapshots = environment.snapshots(&accounts.iter().collect::<Vec<_>>());
+    let entries = entries_for(environment, &accounts, &snapshots, false);
 
     let view = View {
         entries: &entries,
@@ -475,6 +457,28 @@ pub fn popup_height(environment: &Environment) -> Option<usize> {
         _ => LEDGER_CELLS,
     };
     popup_height_for(&view, cells)
+}
+
+/// One render entry per account: the shared join, plus the pane's own "being asked"
+/// flag. Assembly lives here once, so the height measured at launch and the frame
+/// drawn a moment later cannot disagree about what an account holds.
+fn entries_for<'a>(
+    environment: &App,
+    accounts: &'a [Account],
+    snapshots: &'a [Option<Snapshot>],
+    refreshing: bool,
+) -> Vec<Entry<'a>> {
+    environment
+        .entries(&accounts.iter().collect::<Vec<_>>(), snapshots)
+        .into_iter()
+        .map(|entry| Entry {
+            label: &entry.account.label,
+            provider: entry.account.provider.as_str(),
+            snapshot: entry.snapshot,
+            ttl_secs: entry.ttl_secs,
+            refreshing,
+        })
+        .collect()
 }
 
 /// The rows every account needs, drawn whole and separated.
@@ -2184,7 +2188,7 @@ impl Blocker {
 /// is not an account either, and a surface that shows nothing has to say which of
 /// the two it is in. A configuration that is there and holds no enabled account is
 /// the same kind of state with a different command.
-fn blocker(environment: &Environment) -> Option<Blocker> {
+fn blocker(environment: &App) -> Option<Blocker> {
     if !environment.config_present {
         return Some(Blocker::Empty(StartupProblem::no_config(
             &environment.config_path,
@@ -2214,7 +2218,7 @@ fn blocker(environment: &Environment) -> Option<Blocker> {
 ///
 /// The environment is the answer when there is something to draw, and the frame
 /// that says why there is not is the failure.
-fn next(attempt: Result<Environment, StartupProblem>) -> Result<Environment, Blocker> {
+fn next(attempt: Result<App, StartupProblem>) -> Result<App, Blocker> {
     match attempt {
         Ok(environment) => match blocker(&environment) {
             None => Ok(environment),
@@ -2410,7 +2414,7 @@ fn blocked_footer(width: u16) -> Line<'static> {
 /// so a person can fix a file without closing the popup. A configuration that cannot
 /// load therefore has to reach this function rather than end the process: the popup
 /// Herdr opens is the only place the reason can be read.
-pub fn run(start: fn() -> Result<Environment, StartupProblem>) -> ExitCode {
+pub fn run(start: fn() -> Result<App, StartupProblem>) -> ExitCode {
     if !io::stdout().is_terminal() {
         return piped(start);
     }
@@ -2423,7 +2427,7 @@ pub fn run(start: fn() -> Result<Environment, StartupProblem>) -> ExitCode {
 /// The bytes are the ones `get` prints, or the one line that says why there is
 /// nothing to print: a pipe that got nothing cannot be told apart from a pane that
 /// drew nothing.
-fn piped(start: fn() -> Result<Environment, StartupProblem>) -> ExitCode {
+fn piped(start: fn() -> Result<App, StartupProblem>) -> ExitCode {
     let state = match next(start()) {
         Ok(environment) => return degraded(&environment),
         Err(state) => state,
@@ -2443,7 +2447,7 @@ fn piped(start: fn() -> Result<Environment, StartupProblem>) -> ExitCode {
 /// opened the popup is the one who can fix it, and `r` asks again without closing
 /// the popup. When the answer is an environment with accounts in it, the pane takes
 /// over the same popup.
-fn popup(start: fn() -> Result<Environment, StartupProblem>) -> ExitCode {
+fn popup(start: fn() -> Result<App, StartupProblem>) -> ExitCode {
     let mut screen: Option<Screen> = None;
 
     loop {
@@ -2526,7 +2530,7 @@ fn draw_blocked<B: Backend>(
 }
 
 /// One run of a configuration that loaded.
-fn run_configured(environment: &Environment, screen: Screen) -> ExitCode {
+fn run_configured(environment: &App, screen: Screen) -> ExitCode {
     match interactive(environment, screen) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => cannot_draw(&error.to_string()),
@@ -2557,7 +2561,7 @@ fn cannot_draw_state(state: &Blocker, reason: &str) -> ExitCode {
 /// Nothing is drawn and no key is read; a consumer that pipes the pane gets the text
 /// shape the product already documents, and every account failure is in it as a
 /// status rather than as an exit code (C22 keeps 0 for a command that answered).
-fn degraded(environment: &Environment) -> ExitCode {
+fn degraded(environment: &App) -> ExitCode {
     let accounts: Vec<&Account> = environment
         .config
         .accounts
@@ -2572,17 +2576,15 @@ fn degraded(environment: &Environment) -> ExitCode {
         }
     };
 
-    let parsed = crate::Parsed::default();
-    let (reports, _) = match crate::gather(
-        environment,
-        &parsed,
-        &environment.config,
-        accounts,
+    let (reports, _) = match environment.query(
+        &accounts,
         Some(&client),
         Trigger::Implicit,
+        false,
+        &mut |_report, _lines| {},
     ) {
         Ok(result) => result,
-        Err(code) => return code,
+        Err(error) => return crate::fail(&error.to_string()),
     };
 
     crate::print(&reports, false, &environment.config.display);
@@ -2601,17 +2603,18 @@ fn degraded(environment: &Environment) -> ExitCode {
 fn refresh_ready(
     state: &CoordinationState,
     accounts: &[Account],
-    config: &Config,
+    environment: &App,
     now: Timestamp,
 ) -> bool {
     accounts.iter().any(|account| {
-        crate::policy(config, account)
+        environment
+            .policy(account)
             .is_some_and(|policy| explicit_allowed(state, account, policy, now))
     })
 }
 
 /// The interactive half: cache first, one refresh behind it, then keep drawing.
-fn interactive(environment: &Environment, mut screen: Screen) -> io::Result<()> {
+fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
     let accounts: Vec<Account> = environment
         .config
         .accounts
@@ -2634,33 +2637,15 @@ fn interactive(environment: &Environment, mut screen: Screen) -> io::Result<()> 
 
     loop {
         let now = Timestamp::now();
-        let snapshots: Vec<Option<Snapshot>> = accounts
-            .iter()
-            .map(|account| environment.store.load(&account.id))
-            .collect();
-        let entries: Vec<Entry<'_>> = accounts
-            .iter()
-            .zip(&snapshots)
-            .map(|(account, snapshot)| Entry {
-                label: &account.label,
-                provider: account.provider.as_str(),
-                snapshot: snapshot.as_ref(),
-                ttl_secs: crate::policy(&environment.config, account).map(|policy| policy.ttl_secs),
-                refreshing: false,
-            })
-            .collect();
+        let snapshots = environment.snapshots(&accounts.iter().collect::<Vec<_>>());
+        let entries = entries_for(environment, &accounts, &snapshots, false);
 
         let view = View {
             entries: &entries,
             display: &environment.config.display,
             now,
             refreshing,
-            refresh_ready: refresh_ready(
-                &environment.state.load(),
-                &accounts,
-                &environment.config,
-                now,
-            ),
+            refresh_ready: refresh_ready(&environment.state.load(), &accounts, environment, now),
             spinner_frame,
             notice: notice.as_deref(),
             scroll,
@@ -2712,7 +2697,7 @@ fn interactive(environment: &Environment, mut screen: Screen) -> io::Result<()> 
                             && refresh_ready(
                                 &environment.state.load(),
                                 &accounts,
-                                &environment.config,
+                                environment,
                                 Timestamp::now(),
                             ) =>
                     {
@@ -2758,23 +2743,15 @@ fn interactive(environment: &Environment, mut screen: Screen) -> io::Result<()> 
 /// One worker runs at a time: the pane's `refreshing` flag is the in-process gate, and
 /// the account lock is the cross-process one, so two panes cannot double the load.
 struct Worker {
-    config: Config,
+    environment: App,
     accounts: Vec<Account>,
-    store: SnapshotStore,
-    state: StateStore,
-    locks: PathBuf,
-    secrets: PathBuf,
 }
 
 impl Worker {
-    fn new(environment: &Environment, accounts: Vec<Account>) -> Self {
+    fn new(environment: &App, accounts: Vec<Account>) -> Self {
         Self {
-            config: environment.config.clone(),
+            environment: environment.clone(),
             accounts,
-            store: environment.store.clone(),
-            state: environment.state.clone(),
-            locks: environment.locks.clone(),
-            secrets: environment.secrets.clone(),
         }
     }
 
@@ -2783,12 +2760,8 @@ impl Worker {
     /// The trigger is the caller's: opening the pane is implicit, `r` is explicit.
     fn start(&self, sender: mpsc::Sender<Option<String>>, trigger: Trigger) {
         let job = Job {
-            config: self.config.clone(),
+            environment: self.environment.clone(),
             accounts: self.accounts.clone(),
-            store: self.store.clone(),
-            state: self.state.clone(),
-            locks: self.locks.clone(),
-            secrets: self.secrets.clone(),
         };
 
         std::thread::spawn(move || {
@@ -2800,30 +2773,25 @@ impl Worker {
 
 /// The owned half a thread needs; everything here is a clone of the environment.
 struct Job {
-    config: Config,
+    environment: App,
     accounts: Vec<Account>,
-    store: SnapshotStore,
-    state: StateStore,
-    locks: PathBuf,
-    secrets: PathBuf,
 }
 
 impl Job {
     fn run(self, trigger: Trigger) -> io::Result<()> {
         let client = ReqwestClient::new().map_err(io::Error::other)?;
-        let clock = SystemClock;
-        let coordinator = Coordinator::new(&self.store, &self.state, &self.locks, &clock);
+        let accounts: Vec<&Account> = self.accounts.iter().collect();
 
-        for account in &self.accounts {
-            let Some(policy) = crate::policy(&self.config, account) else {
-                continue;
-            };
-            coordinator.run(account, trigger, policy, |now| {
-                crate::attempt(account, &client, &self.secrets, now)
-            })?;
-        }
-
-        Ok(())
+        self.environment
+            .query(
+                &accounts,
+                Some(&client),
+                trigger,
+                false,
+                &mut |_report, _lines| {},
+            )
+            .map(|_| ())
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 }
 
@@ -2864,7 +2832,12 @@ impl Drop for Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    use quorgi_core::config::Config;
     use quorgi_core::domain::{AccountId, Amount, ErrorInfo, ProviderId, ResetCard, ResetCards};
+    use quorgi_core::state::StateStore;
+    use quorgi_core::store::SnapshotStore;
 
     const NOW: i64 = 1_794_528_000;
 
@@ -4309,6 +4282,7 @@ mod tests {
             "[[accounts]]\nid = \"codex-one\"\nprovider = \"codex\"\n\n\
              [[accounts]]\nid = \"codex-two\"\nprovider = \"codex\"\n",
         );
+        let app = environment(config.clone(), true);
         let accounts = &config.accounts;
         let inside = now() - jiff::SignedDuration::from_secs(59);
         let past = now() - jiff::SignedDuration::from_secs(60);
@@ -4318,7 +4292,7 @@ mod tests {
         state.entry(&accounts[0].id).record_success(past);
         state.entry(&accounts[1].id).record_success(inside);
         assert!(
-            refresh_ready(&state, accounts, &config, now()),
+            refresh_ready(&state, accounts, &app, now()),
             "one reachable account is enough for a key that refreshes all of them"
         );
 
@@ -4326,7 +4300,7 @@ mod tests {
         state.entry(&accounts[0].id).record_success(inside);
         state.entry(&accounts[1].id).record_success(inside);
         assert!(
-            !refresh_ready(&state, accounts, &config, now()),
+            !refresh_ready(&state, accounts, &app, now()),
             "every account inside its interval means the request would be refused"
         );
     }
@@ -4334,10 +4308,11 @@ mod tests {
     #[test]
     fn a_failed_attempt_or_a_missing_record_leaves_the_key_ready() {
         let config = config_with("[[accounts]]\nid = \"codex-one\"\nprovider = \"codex\"\n");
+        let app = environment(config.clone(), true);
         let accounts = &config.accounts;
 
         assert!(
-            refresh_ready(&CoordinationState::default(), accounts, &config, now()),
+            refresh_ready(&CoordinationState::default(), accounts, &app, now()),
             "nothing was ever attempted, so nothing is holding the key"
         );
 
@@ -4346,7 +4321,7 @@ mod tests {
             .entry(&accounts[0].id)
             .record_failure(now() - jiff::SignedDuration::from_secs(1));
         assert!(
-            refresh_ready(&state, accounts, &config, now()),
+            refresh_ready(&state, accounts, &app, now()),
             "a person retrying after a failure is asking whether the fix worked"
         );
     }
@@ -5446,9 +5421,9 @@ mod tests {
 
     /// An environment with the given configuration and config file, for the decision
     /// the retry makes.
-    fn environment(config: Config, present: bool) -> Environment {
+    fn environment(config: Config, present: bool) -> App {
         let home = std::env::temp_dir().join("quorgi-pane-decision");
-        Environment {
+        App {
             config,
             config_present: present,
             config_path: PathBuf::from("/home/u/.config/quorgi/config.toml"),
