@@ -397,7 +397,7 @@ fn a_failure_backs_off_across_processes() {
         &fs::read_to_string(home.path().join("state/state.json")).expect("state file"),
     )
     .expect("parseable state");
-    let record = &state["codex-work"];
+    let record = &state["accounts"]["codex-work"];
     assert_eq!(record["backoff_level"], 1);
     let last: Timestamp = record["last_attempt_at"]
         .as_str()

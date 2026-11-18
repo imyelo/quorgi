@@ -117,7 +117,7 @@ fn a_surface_gets_accounts_freshness_and_an_envelope_without_a_terminal() {
         Some(reports[0].ttl_secs)
     });
     let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
-    assert_eq!(parsed["schema_version"], 3);
+    assert_eq!(parsed["schema_version"], 4);
     assert_eq!(parsed["accounts"][0]["account"], "deepseek-main");
     assert_eq!(parsed["accounts"][0]["stale"], false);
 

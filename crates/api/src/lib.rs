@@ -17,23 +17,25 @@
 pub mod startup;
 
 use std::fmt;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 
-use quorgi_core::clock::SystemClock;
+use quorgi_core::clock::{Clock, SystemClock};
 use quorgi_core::config::{self, Config};
-use quorgi_core::coordinator::{Coordinator, Outcome, RefreshPolicy, Trigger};
+use quorgi_core::coordinator::{Coordinator, Outcome, REFRESH_TIMEOUT, RefreshPolicy, Trigger};
 use quorgi_core::credential;
 use quorgi_core::domain::{Account, ErrorInfo, Failure, Observation, Snapshot, Status};
 use quorgi_core::lock::AccountLock;
 use quorgi_core::paths::Paths;
+use quorgi_core::precondition::{self, Facts, PublicIpConfig, Verdict};
 use quorgi_core::redact::redact;
 use quorgi_core::state::StateStore;
 use quorgi_core::store::SnapshotStore;
 use quorgi_core::trigger;
 use quorgi_providers::http::HttpClient;
-use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch};
+use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch, pubip};
 
 pub use startup::StartupProblem;
 
@@ -269,6 +271,12 @@ impl App {
     ) -> Result<(Vec<Report>, bool), Error> {
         let clock = SystemClock;
         let coordinator = Coordinator::new(&self.store, &self.state, &self.locks, &clock);
+        // No account to ask means no reason to resolve a verdict, which costs a request.
+        let hold = if accounts.is_empty() {
+            None
+        } else {
+            self.precondition_hold(live.is_some(), trigger)
+        };
         let mut reports = Vec::with_capacity(accounts.len());
         let mut failed = false;
 
@@ -290,15 +298,23 @@ impl App {
                     .load(&account.id)
                     .unwrap_or_else(|| Snapshot::unrefreshed(account)),
                 Some(client) => {
-                    let outcome = coordinator.run(account, trigger, policy, |now| {
-                        attempt(account, client, &self.secrets, now)
-                    });
+                    let outcome =
+                        coordinator.run(account, trigger, policy, hold.as_deref(), |now| {
+                            attempt(account, client, &self.secrets, now)
+                        });
                     note = outcome.as_ref().ok().map(describe_outcome);
 
                     match outcome {
                         // Reused is a legitimate outcome: the minimum interval has not
                         // elapsed, or another process just refreshed the same account.
                         Ok(Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot)) => snapshot,
+                        // A hold wrote its snapshot already: the report shows what is on
+                        // disk, numbers and observation time included, and the explicit
+                        // run's "not Ok means failed" rule turns it into exit 1.
+                        Ok(Outcome::Held { .. }) => self
+                            .store
+                            .load(&account.id)
+                            .unwrap_or_else(|| Snapshot::unrefreshed(account)),
                         Ok(Outcome::TimedOut(previous)) => {
                             if trigger == Trigger::Explicit {
                                 lines.push(format!(
@@ -385,6 +401,58 @@ impl App {
             .map(|since| vec![format!("diag: {}: refreshing since {since}", account.id)])
             .unwrap_or_default()
     }
+
+    /// The reason this invocation is held, or `None` when every account may be asked.
+    ///
+    /// Resolved once, before the per-account loop: the precondition is global and
+    /// answering it costs a request, so one verdict serves every account of this run.
+    /// A cached read resolves nothing — it asks no provider, so there is no condition
+    /// to check and nothing that could be held.
+    fn precondition_hold(&self, live: bool, trigger: Trigger) -> Option<String> {
+        if !live {
+            return None;
+        }
+        let config = self.config.precondition.as_ref()?;
+
+        let public_ip = config
+            .public_ip
+            .as_ref()
+            .and_then(|condition| self.public_ip(condition, trigger));
+
+        match precondition::evaluate(Some(config), &Facts { public_ip }) {
+            Verdict::Pass => None,
+            Verdict::Hold { reason } => Some(reason),
+        }
+    }
+
+    /// The public address to judge the precondition by: the shared memo while it is
+    /// young, otherwise one echo request that also writes the memo.
+    ///
+    /// The memo lives in the coordination state, so the tab bar's child processes and
+    /// the pane's worker share one answer for a minute instead of each asking. An
+    /// explicit trigger ignores it, because a person retrying right after the network
+    /// changed must not be told the old story — and if that fresh request fails, the
+    /// hold stands rather than falling back to the remembered answer, which is the same
+    /// fail-closed rule as an address nobody could determine.
+    fn public_ip(&self, condition: &PublicIpConfig, trigger: Trigger) -> Option<IpAddr> {
+        let now = SystemClock.now();
+        if trigger != Trigger::Explicit
+            && let Some(address) = self.state.load().fresh_public_ip(now)
+        {
+            return Some(address);
+        }
+
+        let client = pubip::client().ok()?;
+        let address = pubip::public_ip(&client, condition.via.as_deref()).ok()?;
+
+        // A memo that cannot be written costs one echo request on the next invocation;
+        // it is never a reason to hold or fail this one.
+        let _ =
+            self.state
+                .record_public_ip(address, SystemClock.now(), REFRESH_TIMEOUT, &SystemClock);
+
+        Some(address)
+    }
 }
 
 /// One refresh attempt: resolve the credential, then let the adapter fetch.
@@ -426,6 +494,7 @@ fn describe_outcome(outcome: &Outcome) -> &'static str {
         Outcome::Reused(_) => "no request; using the stored snapshot",
         Outcome::Refreshed(_) => "refresh ran",
         Outcome::TimedOut(_) => "timed out waiting for another refresh",
+        Outcome::Held { .. } => "held by a precondition; no request",
     }
 }
 

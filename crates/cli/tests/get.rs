@@ -35,7 +35,7 @@ fn no_config_at_all_is_an_empty_envelope_and_a_hint() {
     let output = run(home.path(), &["get", "--json"]);
 
     assert_eq!(output.code, 0);
-    assert_eq!(output.stdout, "{\"schema_version\":3,\"accounts\":[]}\n");
+    assert_eq!(output.stdout, "{\"schema_version\":4,\"accounts\":[]}\n");
     assert_eq!(
         output.stderr.lines().count(),
         1,
@@ -82,7 +82,7 @@ fn an_unrefreshed_account_has_exactly_the_contract_shape() {
     assert_eq!(
         output.stdout,
         concat!(
-            "{\"schema_version\":3,\"accounts\":[{",
+            "{\"schema_version\":4,\"accounts\":[{",
             "\"account\":\"codex-work\",",
             "\"provider\":\"codex\",",
             "\"status\":\"unavailable\",",
@@ -257,7 +257,7 @@ fn a_disabled_account_is_not_listed_but_can_be_asked_for_by_id() {
 
     let listed = run(home.path(), &["get", "--cached-only", "--json"]);
     assert_eq!(listed.code, 0, "stderr: {}", listed.stderr);
-    assert_eq!(listed.stdout, "{\"schema_version\":3,\"accounts\":[]}\n");
+    assert_eq!(listed.stdout, "{\"schema_version\":4,\"accounts\":[]}\n");
 
     let asked = run(
         home.path(),

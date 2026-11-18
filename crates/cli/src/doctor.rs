@@ -42,9 +42,10 @@ use quorgi_core::doctor::{Check, Report, Verdict};
 use quorgi_core::domain::{Account, CredentialKind, Failure, Status};
 use quorgi_core::paths::Paths;
 use quorgi_core::plugin;
+use quorgi_core::precondition::{self, Facts};
 use quorgi_core::redact::{Redactor, redact};
 use quorgi_core::setup;
-use quorgi_core::state::{StateStore, StoredState};
+use quorgi_core::state::{PUBLIC_IP_TTL_SECS, StateStore, StoredState};
 use quorgi_core::store::{SnapshotStore, StoredSnapshot};
 use quorgi_providers as providers;
 use quorgi_providers::newapi::Mode;
@@ -100,10 +101,12 @@ pub fn run(arguments: impl Iterator<Item = String>) -> ExitCode {
     file_checks(&paths, accounts, &mut files);
     config_checks.push(keybinding_check(config.as_ref()));
 
+    let state = StateStore::new(paths.state_file()).inspect();
+    config_checks.extend(precondition_check(config.as_ref(), &state, now));
+
     let mut blocks = Vec::new();
     if let Some(config) = &config {
         let store = SnapshotStore::new(paths.snapshots_dir());
-        let state = StateStore::new(paths.state_file()).inspect();
 
         for account in &config.accounts {
             blocks.push(block(
@@ -340,6 +343,76 @@ fn keybinding_check(config: Option<&Config>) -> Check {
             "{key} is free: no Herdr {} default and no other [[keys.command]] uses it{stale}",
             plugin::MIN_HERDR_VERSION
         ),
+    )
+}
+
+/// The precondition as configured and as last resolved: what would stop a refresh.
+///
+/// Doctor never asks an echo endpoint — that is this command's contract, and
+/// `network.none` says so — so the verdict here is the one the memo's last answer
+/// gives, with the moment that answer arrived. With no memo nothing has been resolved
+/// yet and the row is a `skip`: a person has to run `get` or `refresh` before there is
+/// an answer to read.
+///
+/// The row appears only when a precondition is configured; without one there is nothing
+/// to judge.
+fn precondition_check(
+    config: Option<&Config>,
+    state: &StoredState,
+    now: Timestamp,
+) -> Option<Check> {
+    const ID: &str = "precondition.public_ip";
+
+    let settings = config?.precondition.as_ref()?;
+    let condition = settings.public_ip.as_ref()?;
+
+    let expect: Vec<String> = condition.expect.iter().map(ToString::to_string).collect();
+    let mut configured = format!("expect {}", expect.join(", "));
+    if let Some(via) = condition.via.as_deref() {
+        configured.push_str(&format!(", via {via}"));
+    }
+
+    let memo = match state {
+        StoredState::Loaded(state) => state.public_ip_memo(),
+        StoredState::Absent | StoredState::Unreadable(_) | StoredState::Corrupt => None,
+    };
+
+    let Some(memo) = memo else {
+        return Some(Check::skip(
+            ID,
+            format!(
+                "{configured}; no public address is known yet — doctor makes no requests, so the next get or refresh resolves it"
+            ),
+        ));
+    };
+
+    let age = now.as_second().saturating_sub(memo.at.as_second()).max(0) as u64;
+    let resolved = format!(
+        "{configured}; the last answer was {} at {} ({} ago, {})",
+        memo.address,
+        memo.at,
+        duration(age as i64),
+        if memo.is_fresh(now, PUBLIC_IP_TTL_SECS) {
+            "reused by the next implicit refresh"
+        } else {
+            "older than the memo, so the next implicit refresh asks again"
+        }
+    );
+
+    Some(
+        match precondition::evaluate(
+            Some(settings),
+            &Facts {
+                public_ip: Some(memo.address),
+            },
+        ) {
+            precondition::Verdict::Pass => {
+                Check::ok(ID, format!("{resolved}; every refresh may run"))
+            }
+            precondition::Verdict::Hold { reason } => {
+                Check::warn(ID, format!("{resolved}; refreshes are held: {reason}"))
+            }
+        },
     )
 }
 
@@ -708,7 +781,9 @@ fn status_check(stored: &StoredSnapshot, redactor: &Redactor) -> Check {
         None => status.as_str().to_string(),
     };
     let verdict = match status {
-        Status::Ok => Verdict::Ok,
+        // `held` is the precondition doing its job: the detail line already says which
+        // condition failed, so nothing here is a fault of the account.
+        Status::Ok | Status::Held => Verdict::Ok,
         Status::Unauthenticated | Status::Misconfigured => Verdict::Fail,
         Status::RateLimited | Status::Unavailable => Verdict::Warn,
     };

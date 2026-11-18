@@ -888,6 +888,152 @@ fn an_uncapped_newapi_key_says_where_the_balance_actually_lives() {
     assert!(text.contains("options.mode = \"account\""), "{text}");
 }
 
+// DOC-13
+#[test]
+fn doctor_holds_a_precondition_the_memo_disagrees_with() {
+    let home = temp_home();
+    write(
+        home.path(),
+        "config.toml",
+        concat!(
+            "[precondition.public_ip]\n",
+            "expect = [\"203.0.113.7\", \"2001:db8::1\"]\n",
+            "via = \"http://127.0.0.1:9/ip\"\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"codex-work\"\n",
+            "provider = \"codex\"\n",
+        ),
+    );
+    write(
+        home.path(),
+        "state/state.json",
+        &json!({
+            "accounts": {},
+            "public_ip": { "address": "198.51.100.4", "at": Timestamp::now().to_string() },
+        })
+        .to_string(),
+    );
+
+    let output = run(home.path(), &["doctor", "--json"]);
+
+    assert_eq!(
+        output.code, 0,
+        "a warning is not a failure: {}",
+        output.stderr
+    );
+    let value = envelope(&output);
+    assert_eq!(status(&value, "precondition.public_ip"), "warn");
+    let text = detail(&value, "precondition.public_ip");
+    assert!(text.contains("203.0.113.7"), "{text}");
+    assert!(
+        text.contains("2001:db8::1"),
+        "the whole list is reported: {text}"
+    );
+    assert!(text.contains("via http://127.0.0.1:9/ip"), "{text}");
+    assert!(text.contains("the last answer was 198.51.100.4"), "{text}");
+    assert!(text.contains("public IP mismatch"), "{text}");
+}
+
+// DOC-13
+#[test]
+fn doctor_passes_a_precondition_the_memo_satisfies() {
+    let home = temp_home();
+    write(
+        home.path(),
+        "config.toml",
+        concat!(
+            "[precondition.public_ip]\n",
+            "expect = \"203.0.113.7\"\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"codex-work\"\n",
+            "provider = \"codex\"\n",
+        ),
+    );
+    write(
+        home.path(),
+        "state/state.json",
+        &json!({
+            "accounts": {},
+            "public_ip": { "address": "203.0.113.7", "at": Timestamp::now().to_string() },
+        })
+        .to_string(),
+    );
+
+    let output = run(home.path(), &["doctor", "--json"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let value = envelope(&output);
+    assert_eq!(status(&value, "precondition.public_ip"), "ok");
+    let text = detail(&value, "precondition.public_ip");
+    assert!(text.contains("203.0.113.7"), "{text}");
+    assert!(text.contains("every refresh may run"), "{text}");
+}
+
+// DOC-13
+#[test]
+fn doctor_says_a_precondition_has_no_answer_yet() {
+    let home = temp_home();
+    write(
+        home.path(),
+        "config.toml",
+        concat!(
+            "[precondition.public_ip]\n",
+            "expect = \"203.0.113.7\"\n",
+            "\n",
+            "[[accounts]]\n",
+            "id = \"codex-work\"\n",
+            "provider = \"codex\"\n",
+        ),
+    );
+
+    let output = run(home.path(), &["doctor", "--json"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let value = envelope(&output);
+    assert_eq!(
+        status(&value, "precondition.public_ip"),
+        "skip",
+        "doctor never asks an echo endpoint, so an unresolved address is not a fault"
+    );
+    let text = detail(&value, "precondition.public_ip");
+    assert!(text.contains("no public address is known yet"), "{text}");
+    assert!(text.contains("doctor makes no requests"), "{text}");
+}
+
+// DOC-13
+#[test]
+fn a_held_account_is_not_a_problem_to_fix() {
+    let home = temp_home();
+    write(
+        home.path(),
+        "config.toml",
+        "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\n",
+    );
+    snapshot(
+        home.path(),
+        "codex-work",
+        "codex",
+        "held",
+        Some(Timestamp::now()),
+        Some("public IP mismatch: got 198.51.100.4, want 203.0.113.7"),
+    );
+
+    let output = run(home.path(), &["doctor", "--json"]);
+
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    let value = envelope(&output);
+    assert_eq!(
+        status(&value, "account.status"),
+        "ok",
+        "a precondition doing its job is configured behaviour, not a fault"
+    );
+    let text = detail(&value, "account.status");
+    assert!(text.contains("held:"), "the status and its reason: {text}");
+    assert!(text.contains("public IP mismatch"), "{text}");
+}
+
 fn base64url_encode(bytes: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();

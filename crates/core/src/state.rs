@@ -6,6 +6,11 @@
 //! files rather than next to the snapshots because it describes attempts, not
 //! observations.
 //!
+//! It also carries one fact that belongs to no account: the public address the last
+//! precondition check saw, with the moment it saw it. That is a memo, not a record —
+//! it saves an echo request per minute across processes, and losing it costs one
+//! request, never an answer.
+//!
 //! Missing and unreadable state are both treated as empty: a damaged state file must
 //! cost one extra refresh, never a failure.
 //!
@@ -26,6 +31,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -41,6 +47,14 @@ use crate::lock::FileLock;
 const BACKOFF_BASE_SECS: u64 = 60;
 /// Backoff stops growing here; repeated failures settle at one attempt per half hour.
 const BACKOFF_CAP_SECS: u64 = 1_800;
+
+/// How long one echo answer is reused before another request is spent on it.
+///
+/// The precondition is judged once per invocation, and the tab bar's children and the
+/// pane's worker are separate processes: a minute shared here is a minute of echo
+/// requests the machine does not make. Short on purpose — a person who just changed
+/// networks wants the next explicit refresh to see it.
+pub const PUBLIC_IP_TTL_SECS: u64 = 60;
 
 /// What one account's coordination record says.
 ///
@@ -114,11 +128,77 @@ pub fn backoff_secs(level: u32) -> u64 {
         .min(BACKOFF_CAP_SECS)
 }
 
-/// Every account's coordination record, keyed by account id.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+/// The last public address an echo endpoint reported, and when it reported it.
+///
+/// This is the cross-process memo the precondition reads: the tab bar's child
+/// processes and the pane's worker share one answer for [`PUBLIC_IP_TTL_SECS`] instead
+/// of each spending a request. It is a hint, never a fact: an explicit trigger ignores
+/// it and asks again, because a person retrying right after the network changed must
+/// not be told the old story.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicIpMemo {
+    pub address: IpAddr,
+    /// When the answer arrived, not when it was last read.
+    pub at: Timestamp,
+}
+
+impl PublicIpMemo {
+    /// Whether the answer is young enough to reuse, in the sense the TTL has everywhere
+    /// else here: the boundary itself is still fresh.
+    pub fn is_fresh(&self, now: Timestamp, ttl_secs: u64) -> bool {
+        let age = now.as_second().saturating_sub(self.at.as_second());
+        age <= ttl_secs as i64
+    }
+}
+
+/// Every account's coordination record, keyed by account id, plus the one fact every
+/// account shares: the public address the last check saw.
+///
+/// A file written before the memo existed held nothing but the account map. It still
+/// loads — with no memo and every record intact — because the shape is recognised, not
+/// guessed at: `accounts` is the only key the document form has, and a bare map has no
+/// such key.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CoordinationState {
     accounts: BTreeMap<AccountId, AccountState>,
+    /// Absent until an echo endpoint answers, and never serialised as `null`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_ip: Option<PublicIpMemo>,
+}
+
+impl<'de> Deserialize<'de> for CoordinationState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The document as it is written now.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Document {
+            #[serde(default)]
+            accounts: BTreeMap<AccountId, AccountState>,
+            #[serde(default)]
+            public_ip: Option<PublicIpMemo>,
+        }
+
+        /// Both shapes this file has ever had, newest first. `deny_unknown_fields` on
+        /// the document is what makes the old bare map fall through to the second arm
+        /// instead of being read as a document with no accounts.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Document(Document),
+            Accounts(BTreeMap<AccountId, AccountState>),
+        }
+
+        Ok(match Wire::deserialize(deserializer)? {
+            Wire::Document(document) => Self {
+                accounts: document.accounts,
+                public_ip: document.public_ip,
+            },
+            Wire::Accounts(accounts) => Self {
+                accounts,
+                public_ip: None,
+            },
+        })
+    }
 }
 
 impl CoordinationState {
@@ -129,6 +209,23 @@ impl CoordinationState {
     /// The record for one account, created empty on first use.
     pub fn entry(&mut self, account: &AccountId) -> &mut AccountState {
         self.accounts.entry(account.clone()).or_default()
+    }
+
+    /// The memo's answer when it is still young enough to reuse.
+    pub fn fresh_public_ip(&self, now: Timestamp) -> Option<IpAddr> {
+        self.public_ip
+            .filter(|memo| memo.is_fresh(now, PUBLIC_IP_TTL_SECS))
+            .map(|memo| memo.address)
+    }
+
+    /// The memo as it stands, fresh or not: what a diagnosis reports.
+    pub fn public_ip_memo(&self) -> Option<PublicIpMemo> {
+        self.public_ip
+    }
+
+    /// Records an answer for the next invocation to reuse.
+    pub fn record_public_ip(&mut self, address: IpAddr, at: Timestamp) {
+        self.public_ip = Some(PublicIpMemo { address, at });
     }
 }
 
@@ -230,6 +327,32 @@ impl StateStore {
         clock: &dyn Clock,
         update: impl FnOnce(&mut AccountState),
     ) -> io::Result<()> {
+        self.locked(timeout, clock, |state| update(state.entry(account)))
+    }
+
+    /// Records the public address an echo endpoint reported, under the same lock.
+    ///
+    /// The memo goes through the same read-merge-write as an account record, so two
+    /// processes resolving the precondition at once leave one answer rather than a
+    /// torn file. It is an optimisation: a caller may ignore the error and spend one
+    /// echo request on the next invocation instead.
+    pub fn record_public_ip(
+        &self,
+        address: IpAddr,
+        at: Timestamp,
+        timeout: Duration,
+        clock: &dyn Clock,
+    ) -> io::Result<()> {
+        self.locked(timeout, clock, |state| state.record_public_ip(address, at))
+    }
+
+    /// Takes the state lock, re-reads the file, applies `update` and writes it back.
+    fn locked(
+        &self,
+        timeout: Duration,
+        clock: &dyn Clock,
+        update: impl FnOnce(&mut CoordinationState),
+    ) -> io::Result<()> {
         let lock_path = self.lock_path();
         let Some(lock) = FileLock::acquire(&lock_path, timeout, clock)? else {
             return Err(io::Error::new(
@@ -242,7 +365,7 @@ impl StateStore {
         };
 
         let mut state = self.load();
-        update(state.entry(account));
+        update(&mut state);
         self.save(&state)?;
         drop(lock);
 
@@ -359,7 +482,8 @@ mod tests {
         store.save(&state).expect("seed both accounts");
 
         let before = read_json(&path);
-        let other_before = serde_json::to_string(&before["codex-two"]).expect("record bytes");
+        let other_before =
+            serde_json::to_string(&before["accounts"]["codex-two"]).expect("record bytes");
 
         store
             .locked_update(&updated, Duration::from_secs(8), &SystemClock, |entry| {
@@ -369,22 +493,28 @@ mod tests {
 
         let after = read_json(&path);
         assert_eq!(
-            serde_json::to_string(&after["codex-two"]).expect("record bytes"),
+            serde_json::to_string(&after["accounts"]["codex-two"]).expect("record bytes"),
             other_before,
             "the account this update did not touch is byte for byte the same"
         );
-        assert_ne!(after["codex-one"], before["codex-one"], "the entry changed");
+        assert_ne!(
+            after["accounts"]["codex-one"], before["accounts"]["codex-one"],
+            "the entry changed"
+        );
         assert_eq!(
-            after["codex-one"]["last_attempt_at"],
+            after["accounts"]["codex-one"]["last_attempt_at"],
             refreshed.to_string(),
             "the update saw the moment it was given"
         );
-        assert_eq!(after["codex-one"]["backoff_level"], 0);
+        assert_eq!(after["accounts"]["codex-one"]["backoff_level"], 0);
         assert_eq!(
-            after["codex-two"]["backoff_level"], 1,
+            after["accounts"]["codex-two"]["backoff_level"], 1,
             "the other account's failure is not merged away"
         );
-        assert_eq!(after["codex-two"]["last_failure_at"], seeded.to_string());
+        assert_eq!(
+            after["accounts"]["codex-two"]["last_failure_at"],
+            seeded.to_string()
+        );
     }
 
     #[test]
@@ -412,11 +542,14 @@ mod tests {
 
         let raw = read_json(&path);
         assert_eq!(
-            raw.as_object().map(serde_json::Map::len),
+            raw["accounts"].as_object().map(serde_json::Map::len),
             Some(1),
             "no other account appeared: {raw}"
         );
-        assert_eq!(raw["codex-never"]["last_attempt_at"], failed_at.to_string());
+        assert_eq!(
+            raw["accounts"]["codex-never"]["last_attempt_at"],
+            failed_at.to_string()
+        );
     }
 
     #[test]
@@ -459,6 +592,105 @@ mod tests {
             std::fs::read(&path).expect("state bytes"),
             before,
             "nothing was written without the lock"
+        );
+    }
+
+    #[test]
+    fn a_legacy_bare_map_of_accounts_still_loads_with_no_memo() {
+        use crate::domain::AccountId;
+
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let path = home.path().join("state.json");
+        // The file before the public-IP memo existed: the map was the whole document.
+        std::fs::write(
+            &path,
+            r#"{"codex-one":{"last_attempt_at":"2026-11-13T00:00:00Z","backoff_level":1,"last_failure_at":"2026-11-13T00:00:00Z"},"codex-two":{"last_attempt_at":"2026-11-13T00:05:00Z","backoff_level":0}}"#,
+        )
+        .expect("write legacy state");
+        let store = StateStore::new(&path);
+
+        let state = store.load();
+
+        let one = state
+            .get(&AccountId::new("codex-one"))
+            .expect("first record");
+        assert_eq!(one.backoff_level, 1, "an upgrade does not cost a backoff");
+        assert!(state.get(&AccountId::new("codex-two")).is_some());
+        assert_eq!(state.public_ip_memo(), None, "the old file has no memo");
+    }
+
+    #[test]
+    fn the_public_ip_memo_round_trips_and_is_reused_for_a_minute() {
+        use crate::domain::AccountId;
+
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let store = StateStore::new(home.path().join("state.json"));
+        let at: jiff::Timestamp = "2026-11-13T00:00:00Z".parse().expect("timestamp");
+        let address = "203.0.113.7".parse().expect("address");
+
+        let mut state = CoordinationState::default();
+        state.record_public_ip(address, at);
+        state
+            .entry(&AccountId::new("codex-work"))
+            .record_failure(at);
+        store.save(&state).expect("save");
+
+        let loaded = store.load();
+        let boundary =
+            jiff::Timestamp::from_second(at.as_second() + super::PUBLIC_IP_TTL_SECS as i64)
+                .expect("boundary");
+        assert_eq!(loaded.fresh_public_ip(at), Some(address));
+        assert_eq!(
+            loaded.fresh_public_ip(boundary),
+            Some(address),
+            "the boundary itself is still fresh, as a TTL is everywhere else"
+        );
+        assert_eq!(
+            loaded.fresh_public_ip(
+                jiff::Timestamp::from_second(boundary.as_second() + 1).expect("one second later")
+            ),
+            None,
+            "past the memo ttl the next invocation asks again"
+        );
+
+        let memo = loaded.public_ip_memo().expect("the memo survives");
+        assert_eq!(memo.address, address);
+        assert_eq!(memo.at, at);
+        assert!(
+            loaded.get(&AccountId::new("codex-work")).is_some(),
+            "the memo shares the file with the account records"
+        );
+    }
+
+    #[test]
+    fn a_locked_memo_write_keeps_the_account_records() {
+        use crate::clock::SystemClock;
+        use crate::domain::AccountId;
+        use std::time::Duration;
+
+        let home = tempfile::TempDir::new().expect("temp dir");
+        let store = StateStore::new(home.path().join("state.json"));
+        let account = AccountId::new("codex-work");
+        let seeded: jiff::Timestamp = "2026-11-13T00:00:00Z".parse().expect("timestamp");
+        let answered = "203.0.113.7".parse().expect("address");
+
+        let mut state = CoordinationState::default();
+        state.entry(&account).record_failure(seeded);
+        store.save(&state).expect("seed");
+
+        store
+            .record_public_ip(answered, seeded, Duration::from_secs(8), &SystemClock)
+            .expect("memo write");
+
+        let after = store.load();
+        assert_eq!(after.fresh_public_ip(seeded), Some(answered));
+        assert_eq!(
+            after
+                .get(&account)
+                .expect("the record survives")
+                .backoff_level,
+            1,
+            "a memo write is not a reason to forget an account"
         );
     }
 

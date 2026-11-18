@@ -544,6 +544,9 @@ fn a_failing_child_changes_neither_the_bytes_nor_the_exit_code() {
 }
 
 /// `state.json` as JSON, for asserting which attempt records survived.
+///
+/// The accounts live under their own key: the file also carries the public-IP memo,
+/// which belongs to no account.
 fn coordination_state(home: &Path) -> serde_json::Value {
     serde_json::from_str(
         &fs::read_to_string(home.join("state/state.json")).expect("state file on disk"),
@@ -553,9 +556,10 @@ fn coordination_state(home: &Path) -> serde_json::Value {
 
 /// The recorded attempt moment for one account, which must exist and be non-null.
 fn last_attempt_at(state: &serde_json::Value, id: &str) -> Timestamp {
-    state[id]["last_attempt_at"]
+    let record = &state["accounts"][id];
+    record["last_attempt_at"]
         .as_str()
-        .unwrap_or_else(|| panic!("no last_attempt_at for {id}: {}", state[id]))
+        .unwrap_or_else(|| panic!("no last_attempt_at for {id}: {record}"))
         .parse()
         .expect("timestamp")
 }
@@ -668,16 +672,19 @@ fn a_failed_accounts_backoff_survives_a_concurrent_success() {
     // The failure record is the fragile one: if the succeeding process wrote back an
     // older copy of the map, codex-two would look eligible again on the next tick.
     let state = coordination_state(home.path());
-    assert_eq!(state["codex-one"]["backoff_level"], 0, "{state}");
     assert_eq!(
-        state["codex-two"]["backoff_level"], 1,
+        state["accounts"]["codex-one"]["backoff_level"], 0,
+        "{state}"
+    );
+    assert_eq!(
+        state["accounts"]["codex-two"]["backoff_level"], 1,
         "the failure record survived the other account's success: {state}"
     );
     assert!(
         last_attempt_at(&state, "codex-two") > seeded_at,
         "the failed attempt was recorded"
     );
-    let failed_at: Timestamp = state["codex-two"]["last_failure_at"]
+    let failed_at: Timestamp = state["accounts"]["codex-two"]["last_failure_at"]
         .as_str()
         .unwrap_or_else(|| panic!("no last_failure_at: {state}"))
         .parse()

@@ -3663,12 +3663,13 @@ mod tests {
     }
 
     #[test]
-    fn every_failure_status_has_its_marker_in_the_state_row_and_a_placeholder() {
+    fn every_status_that_is_not_ok_has_its_marker_in_the_state_row_and_a_placeholder() {
         let cases = [
             (Status::Unauthenticated, "auth!"),
             (Status::RateLimited, "⏳"),
             (Status::Unavailable, "!"),
             (Status::Misconfigured, "cfg!"),
+            (Status::Held, "hold!"),
         ];
 
         for (status, marker) in cases {
