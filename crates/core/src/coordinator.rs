@@ -18,6 +18,11 @@
 //!
 //! An explicit refresh ignores backoff (the user asked for this), but still respects
 //! the minimum interval, so a held-down key cannot turn into a request storm.
+//!
+//! A precondition verdict arrives with the call: when it says hold, the refresh stops
+//! before the account lock is touched, because nothing will be requested and there is
+//! nothing to serialise. The hold is checked after the TTL and the gates, so fresh data
+//! is never replaced by a hold, and an explicit trigger does not bypass it.
 
 use std::io;
 use std::path::Path;
@@ -98,6 +103,10 @@ pub enum Outcome {
     /// Another process held the lock for the whole timeout. The snapshot is whatever
     /// was on disk at that moment.
     TimedOut(Option<Snapshot>),
+    /// A precondition held the refresh: no provider was asked, so no attempt and no
+    /// backoff were recorded. The held snapshot — the previous numbers, their
+    /// observation time and the reason — is already on disk.
+    Held { reason: String },
 }
 
 /// The filesystem and the clock a refresh decision reads.
@@ -130,11 +139,18 @@ impl<'a> Coordinator<'a> {
     /// `refresh` is called inside the account lock and before any file is updated. It
     /// returns what the provider gave or why it gave nothing; this method turns that
     /// into the snapshot to store, merging with the previous one on failure.
+    ///
+    /// `hold` is the precondition verdict this invocation already resolved: `Some`
+    /// reason stops the refresh with [`Outcome::Held`] before the account lock is
+    /// taken. It is checked after the TTL and the gates, so fresh data is reused
+    /// untouched, and an explicit trigger does not bypass it — a person asking "now"
+    /// still cannot query from the wrong network.
     pub fn run<F>(
         &self,
         account: &Account,
         trigger: Trigger,
         policy: RefreshPolicy,
+        hold: Option<&str>,
         refresh: F,
     ) -> io::Result<Outcome>
     where
@@ -149,6 +165,10 @@ impl<'a> Coordinator<'a> {
 
         if !gates_open(&self.state.load(), account, trigger, policy, now) {
             return Ok(Outcome::Reused(previous));
+        }
+
+        if let Some(reason) = hold {
+            return self.hold(account, reason);
         }
 
         let Some(lock) = AccountLock::acquire(self.locks, &account.id, self.timeout, self.clock)?
@@ -203,6 +223,22 @@ impl<'a> Coordinator<'a> {
         self.store
             .load(&account.id)
             .unwrap_or_else(|| Snapshot::unrefreshed(account))
+    }
+
+    /// Writes the held snapshot and reports the reason.
+    ///
+    /// No lock is taken: a hold issues no request, so no account is contended, and the
+    /// reason is the same one every process resolving it now holds. The previous
+    /// snapshot is read again here so the numbers kept are the ones on disk now, not
+    /// the ones read before the gates. Nothing is recorded in the coordination state,
+    /// which is what leaves the next due refresh free to try again.
+    fn hold(&self, account: &Account, reason: &str) -> io::Result<Outcome> {
+        self.store
+            .save(&Snapshot::held(&self.previous(account), reason))?;
+
+        Ok(Outcome::Held {
+            reason: reason.to_string(),
+        })
     }
 }
 

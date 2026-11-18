@@ -10,17 +10,19 @@
 
 use std::cell::Cell;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use tempfile::TempDir;
 
-use quorgi_core::clock::{Clock, ManualClock};
+use quorgi_core::clock::{Clock, ManualClock, SystemClock};
 use quorgi_core::coordinator::{Coordinator, Outcome, RefreshPolicy, Trigger};
 use quorgi_core::domain::{
     Account, AccountId, CredentialKind, CredentialRef, Failure, Observation, ProviderId, ResetCard,
     ResetCards, Snapshot, Status, Window, WindowKind,
 };
 use quorgi_core::envelope;
+use quorgi_core::lock::AccountLock;
 use quorgi_core::state::{AccountState, StateStore};
 use quorgi_core::store::SnapshotStore;
 
@@ -78,11 +80,23 @@ impl Harness {
         limits: RefreshPolicy,
         response: Response,
     ) -> Outcome {
+        self.run_holding(account, trigger, limits, None, response)
+    }
+
+    /// A run with the precondition verdict a caller would have resolved first.
+    fn run_holding(
+        &self,
+        account: &Account,
+        trigger: Trigger,
+        limits: RefreshPolicy,
+        hold: Option<&str>,
+        response: Response,
+    ) -> Outcome {
         let coordinator = Coordinator::new(&self.store, &self.state, &self.locks, &self.clock);
         let calls = &self.calls;
 
         coordinator
-            .run(account, trigger, limits, |now| {
+            .run(account, trigger, limits, hold, |now| {
                 calls.set(calls.get() + 1);
                 match response {
                     Response::Ok => Ok(observed(now)),
@@ -176,10 +190,14 @@ fn snapshot_of(outcome: &Outcome) -> &Snapshot {
     match outcome {
         Outcome::Reused(snapshot) | Outcome::Refreshed(snapshot) => snapshot,
         Outcome::TimedOut(previous) => previous.as_ref().expect("a previous snapshot"),
+        Outcome::Held { .. } => panic!("a held run writes its snapshot; read it with `stored`"),
     }
 }
 
 const T0: &str = "2026-11-13T00:00:00Z";
+
+/// A reason shaped like the one `precondition::evaluate` produces for a mismatch.
+const MISMATCH: &str = "public IP mismatch: got 198.51.100.4, want 203.0.113.7";
 
 #[test]
 fn crd_01_a_first_get_refreshes_once_and_stores_the_observation_time() {
@@ -518,4 +536,177 @@ fn crd_05b_an_explicit_refresh_after_a_failure_ignores_the_interval() {
     assert!(matches!(outcome, Outcome::Refreshed(_)));
     assert_eq!(harness.calls(), 2, "a failed last attempt lets it through");
     assert_eq!(snapshot_of(&outcome).status, Status::Ok);
+}
+
+#[test]
+fn crd_09_a_hold_never_replaces_fresh_data() {
+    let harness = Harness::new(T0);
+    let account = account();
+    let limits = RefreshPolicy::new(60, 300);
+
+    harness.run(&account, Trigger::Implicit, limits, Response::Ok);
+    harness.at("2026-11-13T00:01:00Z");
+
+    let outcome = harness.run_holding(
+        &account,
+        Trigger::Implicit,
+        limits,
+        Some(MISMATCH),
+        Response::Ok,
+    );
+
+    assert!(
+        matches!(outcome, Outcome::Reused(_)),
+        "the TTL is the first rule, so a hold is not even reached"
+    );
+    assert_eq!(harness.calls(), 1, "a hold asks no provider");
+
+    let stored = harness.stored(&account);
+    assert_eq!(stored.status, Status::Ok, "fresh data keeps its own status");
+    assert_eq!(stored.error, None, "and its lack of an error");
+}
+
+#[test]
+fn crd_10_a_held_refresh_keeps_the_numbers_and_records_no_attempt() {
+    let harness = Harness::new(T0);
+    let account = account();
+    let limits = RefreshPolicy::new(60, 300);
+
+    harness.run(&account, Trigger::Implicit, limits, Response::Ok);
+    let observed_at = harness.now();
+    harness.at("2026-11-13T00:10:00Z");
+
+    let outcome = harness.run_holding(
+        &account,
+        Trigger::Implicit,
+        limits,
+        Some(MISMATCH),
+        Response::Ok,
+    );
+
+    assert!(
+        matches!(&outcome, Outcome::Held { reason } if reason == MISMATCH),
+        "the reason travels out with the outcome"
+    );
+    assert_eq!(harness.calls(), 1, "a held refresh issues no request");
+
+    let held = harness.stored(&account);
+    assert_eq!(held.status, Status::Held);
+    assert_eq!(
+        held.observed_at,
+        Some(observed_at),
+        "a hold does not move the observation time"
+    );
+    assert_eq!(held.windows.len(), 1, "the numbers are kept");
+    assert_eq!(held.windows[0].used_percent, Some(42.0));
+    assert_eq!(
+        held.error.as_ref().expect("the reason").message,
+        MISMATCH,
+        "the account says why it was held"
+    );
+
+    let wire = harness.envelope(&held, limits);
+    assert_eq!(wire["accounts"][0]["status"], "held");
+    assert_eq!(wire["accounts"][0]["error"]["message"], MISMATCH);
+    assert_eq!(wire["accounts"][0]["observed_at"], "2026-11-13T00:00:00Z");
+    assert_eq!(wire["accounts"][0]["stale"], true);
+
+    let recorded = harness.recorded(&account);
+    assert_eq!(
+        recorded.last_attempt_at,
+        Some(observed_at),
+        "no attempt was recorded"
+    );
+    assert_eq!(recorded.backoff_level, 0, "a hold applies no backoff");
+    assert_eq!(recorded.next_attempt_at(), None);
+
+    // The next due refresh is not held back by anything the hold left behind: same
+    // clock, no verdict, one request.
+    let outcome = harness.run(&account, Trigger::Implicit, limits, Response::Ok);
+
+    assert!(
+        matches!(outcome, Outcome::Refreshed(_)),
+        "a hold must not suppress the next implicit refresh"
+    );
+    assert_eq!(harness.calls(), 2);
+    assert_eq!(harness.stored(&account).status, Status::Ok);
+}
+
+#[test]
+fn crd_11_an_explicit_trigger_is_held_too() {
+    let harness = Harness::new(T0);
+    let account = account();
+    let limits = RefreshPolicy::new(600, 300);
+
+    harness.run(
+        &account,
+        Trigger::Implicit,
+        limits,
+        Response::Failed(Status::Unavailable),
+    );
+    harness.at("2026-11-13T00:00:05Z");
+
+    let outcome = harness.run_holding(
+        &account,
+        Trigger::Explicit,
+        limits,
+        Some(MISMATCH),
+        Response::Ok,
+    );
+
+    assert!(
+        matches!(outcome, Outcome::Held { .. }),
+        "an explicit trigger bypasses backoff, not the precondition"
+    );
+    assert_eq!(harness.calls(), 1, "the person asking now gets no request");
+
+    let held = harness.stored(&account);
+    assert_eq!(held.status, Status::Held);
+    assert_eq!(
+        held.observed_at, None,
+        "a hold never invents an observation time"
+    );
+
+    let recorded = harness.recorded(&account);
+    assert_eq!(
+        recorded.last_attempt_at,
+        Some(T0.parse().expect("T0")),
+        "the failed attempt is still the last one"
+    );
+    assert_eq!(recorded.backoff_level, 1, "the hold recorded nothing");
+}
+
+#[test]
+fn crd_12_a_held_refresh_returns_before_the_account_lock() {
+    let harness = Harness::new(T0);
+    let account = account();
+
+    // Somebody else is already refreshing this account. A refresh of our own would wait
+    // for them and time out after REFRESH_TIMEOUT; a hold must not wait at all.
+    let other = AccountLock::acquire(&harness.locks, &account.id, Duration::ZERO, &SystemClock)
+        .expect("acquire")
+        .expect("the lock is free before this test holds it");
+
+    let started = Instant::now();
+    let outcome = harness.run_holding(
+        &account,
+        Trigger::Implicit,
+        RefreshPolicy::new(60, 300),
+        Some(MISMATCH),
+        Response::Ok,
+    );
+    let waited = started.elapsed();
+
+    assert!(
+        matches!(outcome, Outcome::Held { .. }),
+        "a hold that waited for the lock would have come back as TimedOut"
+    );
+    assert_eq!(harness.calls(), 0, "no refresh ran");
+    assert!(
+        waited < Duration::from_secs(2),
+        "a held account never contends the lock; waited {waited:?}"
+    );
+    assert_eq!(harness.stored(&account).status, Status::Held);
+
+    drop(other);
 }
