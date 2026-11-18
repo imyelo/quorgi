@@ -255,6 +255,31 @@ min_interval_secs = 120
 ttl_secs = 600
 ```
 
+### Precondition
+
+An optional gate in front of every refresh: the query runs only when the
+machine's public IP is one of the configured addresses, so subscriptions are
+not queried from networks you do not trust.
+
+```toml
+[precondition.public_ip]
+expect = "203.0.113.7"                    # one address, or a list
+# expect = ["203.0.113.7", "2001:db8::1"]
+# via = "https://your-mirror.example/ip"  # replace the default echo endpoints
+```
+
+The endpoint must answer with the bare address as plain text — one address,
+nothing around it. Endpoints that wrap the address in JSON or another format
+(such as postman-echo) are not supported and fail with a preview of what
+they did answer; the built-in endpoints are all plain text.
+
+A refresh stopped this way is *held*, not failed: no provider request is
+made, the last numbers stay with their age, the account shows a `hold!`
+marker with the reason, and `quorgi refresh` exits non-zero. When the
+address matches again, the next due refresh simply runs. If no echo
+endpoint can be reached, the check fails closed — the query is held with
+`public IP unknown`.
+
 ## Providers
 
 | id | Reads | Credential | Discovery |
@@ -300,7 +325,7 @@ One refresh is one coordinated attempt at one account. It may issue several prov
 
 ```json
 {
-  "schema_version": 3,
+  "schema_version": 4,
   "accounts": [
     {
       "account": "codex-work",

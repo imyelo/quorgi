@@ -1,7 +1,12 @@
 //! What public address the machine queries from.
 //!
-//! An echo endpoint answers one request with the address it saw, as plain text. That
-//! is the whole protocol, so the fetch is one GET, a trim and an `IpAddr` parse.
+//! An echo endpoint answers one request with the address it saw, and nothing
+//! else: one GET, a trim and an `IpAddr` parse is the whole protocol. A body
+//! that is not the bare address — JSON such as postman-echo's `{"ip": "…"}`,
+//! HTML, anything structured — fails that endpoint, with the reason naming
+//! it and previewing what it did answer. Endpoints that wrap the address in
+//! a format are not supported, for the defaults and for `via` alike: pick or
+//! run one that answers plain text.
 //!
 //! The config may name one endpoint (`via`), which then replaces the defaults: a
 //! network that cannot reach the well-known services names its own, and a test names

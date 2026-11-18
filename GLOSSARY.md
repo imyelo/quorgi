@@ -79,3 +79,11 @@ _Avoid_: rate limiter, scheduler, daemon
 **Stale**:
 A snapshot older than its provider's freshness target. It is still shown, marked as old.
 _Avoid_: expired, outdated
+
+**Precondition**:
+A configured condition evaluated before a refresh issues any provider request. A refresh whose precondition fails is held, not failed.
+_Avoid_: guard, gate, filter, check
+
+**Held**:
+The state of a refresh whose precondition failed: no provider request was made, no attempt or backoff is recorded, the previous numbers stay with their observation time, and the account says why it was held.
+_Avoid_: skipped, blocked, failed
