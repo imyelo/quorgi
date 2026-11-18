@@ -205,6 +205,7 @@ pub fn status_marker(status: Status) -> Option<&'static str> {
         Status::RateLimited => Some("⏳"),
         Status::Unavailable => Some("!"),
         Status::Misconfigured => Some("cfg!"),
+        Status::Held => Some("hold!"),
     }
 }
 

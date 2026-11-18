@@ -296,6 +296,34 @@ fn every_failure_status_has_its_own_marker_and_a_reset_moment_reads_now() {
 }
 
 #[test]
+fn a_held_account_reads_hold_and_keeps_the_numbers_and_their_observation_time() {
+    let observed = at("2026-11-13T00:00:00Z");
+    let now = at("2026-11-13T00:30:00Z");
+    let mut fresh = snapshot(Some(observed));
+    fresh.status = Status::Ok;
+    fresh.windows = vec![window("5h", Some(42.0), 3_600, now)];
+
+    let held = Snapshot::held(
+        &fresh,
+        "public IP mismatch: got 198.51.100.4, want 203.0.113.7",
+    );
+
+    assert_eq!(held.status, Status::Held);
+    assert_eq!(held.observed_at, Some(observed), "the read moment is kept");
+    assert_eq!(held.windows.len(), fresh.windows.len(), "numbers are kept");
+    assert_eq!(held.plan, fresh.plan);
+    assert_eq!(
+        held.error.as_ref().expect("the reason").message,
+        "public IP mismatch: got 198.51.100.4, want 203.0.113.7"
+    );
+
+    assert_eq!(
+        render(&held, now, Some(300)),
+        "codex-work  5h  58%  1h0m  hold!  ~30m\n"
+    );
+}
+
+#[test]
 fn a_stale_account_trails_its_age_and_still_shows_the_last_numbers() {
     let now = at("2026-11-13T00:12:03Z");
     let observed = at("2026-11-13T00:00:00Z");

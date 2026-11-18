@@ -113,6 +113,10 @@ pub enum Status {
     RateLimited,
     Unavailable,
     Misconfigured,
+    /// A precondition held the refresh: no provider was asked, and the numbers are
+    /// still the last ones observed. Not a failure, so nothing was attempted and no
+    /// backoff applies (ADR-0012).
+    Held,
 }
 
 impl Status {
@@ -123,6 +127,7 @@ impl Status {
             Self::RateLimited => "rate_limited",
             Self::Unavailable => "unavailable",
             Self::Misconfigured => "misconfigured",
+            Self::Held => "held",
         }
     }
 }
@@ -384,6 +389,20 @@ impl Snapshot {
         Self {
             status: failure.status,
             error: Some(ErrorInfo::new(failure.message)),
+            ..previous.clone()
+        }
+    }
+
+    /// A held refresh: a precondition said no, so no provider was asked.
+    ///
+    /// The numbers and their observation time are the previous ones untouched — the
+    /// account was not read, so nothing about it is newer than it was, and only the
+    /// reason is new. A held refresh is not a failure: `refresh` still reports it as
+    /// an error, but it records no attempt and earns no backoff (ADR-0012).
+    pub fn held(previous: &Snapshot, reason: impl Into<String>) -> Self {
+        Self {
+            status: Status::Held,
+            error: Some(ErrorInfo::new(reason)),
             ..previous.clone()
         }
     }

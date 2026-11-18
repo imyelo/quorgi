@@ -262,13 +262,15 @@ fn combined_failure(attempts: Vec<(&str, Failure)>) -> Failure {
 /// A rate limit is a definite answer — some host accepted the request and asked for
 /// patience. A host that never answered (5xx, a transport error) cannot judge the
 /// key, so its `unavailable` must not be masked by another host's rejection. A
-/// rejection therefore stands only when no attempt failed to answer.
+/// rejection therefore stands only when no attempt failed to answer. A held attempt
+/// made no request, so it says nothing about the key or the hosts; it cannot occur in
+/// an attempt today, and the arm is here for exhaustiveness.
 fn rank(status: Status) -> u8 {
     match status {
         Status::RateLimited => 0,
         Status::Unavailable => 1,
         Status::Unauthenticated => 2,
-        Status::Misconfigured | Status::Ok => 3,
+        Status::Misconfigured | Status::Ok | Status::Held => 3,
     }
 }
 

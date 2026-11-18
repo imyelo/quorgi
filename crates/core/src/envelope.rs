@@ -34,9 +34,12 @@ use crate::redact::redact;
 /// shape change even though the key set did not (C32).
 /// 3: every account object carries `unlimited`, the provider saying spending is
 /// uncapped. The key set grew, so the version moves with it (C32).
-pub const SCHEMA_VERSION: u32 = 3;
+/// 4: `status` may be `held`, a refresh a precondition stopped before any provider was
+/// asked (ADR-0012). The key set did not change, but a consumer comparing status
+/// strings must know the value exists.
+pub const SCHEMA_VERSION: u32 = 4;
 
-/// `{"schema_version":3,"accounts":[...]}`, with age measured against `now` and no
+/// `{"schema_version":4,"accounts":[...]}`, with age measured against `now` and no
 /// TTL known, so nothing is reported as stale.
 pub fn render_json_at<S: Borrow<Snapshot>>(snapshots: &[S], now: Timestamp) -> String {
     render_json_at_with(snapshots, now, |_| None)
