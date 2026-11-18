@@ -15,7 +15,7 @@ fn configured(expect: &[&str]) -> PreconditionConfig {
     PreconditionConfig {
         public_ip: Some(PublicIpConfig {
             expect: expect.iter().map(|text| address(text)).collect(),
-            via: None,
+            endpoint: None,
         }),
     }
 }

@@ -443,7 +443,7 @@ impl App {
         }
 
         let client = pubip::client().ok()?;
-        let address = pubip::public_ip(&client, condition.via.as_deref()).ok()?;
+        let address = pubip::public_ip(&client, condition.endpoint.as_deref()).ok()?;
 
         // A memo that cannot be written costs one echo request on the next invocation;
         // it is never a reason to hold or fail this one.

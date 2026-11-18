@@ -27,7 +27,7 @@ pub struct PublicIpConfig {
     /// list, because a condition no address can satisfy would hold forever.
     pub expect: Vec<IpAddr>,
     /// An echo endpoint to ask instead of the built-in list.
-    pub via: Option<String>,
+    pub endpoint: Option<String>,
 }
 
 /// What one invocation resolved before any provider was asked.

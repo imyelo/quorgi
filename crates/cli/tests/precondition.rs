@@ -1,7 +1,7 @@
 //! `[precondition.public_ip]` as a person can observe it.
 //!
 //! The echo endpoint is a loopback server this file owns and the config names it in
-//! `via`, so nothing here reaches a real echo service; the provider answers from the
+//! `endpoint`, so nothing here reaches a real echo service; the provider answers from the
 //! shared loopback stub. Every case drives the real binary, because "the refresh did
 //! not ask the provider" is only observable as a request that never arrived.
 //!
@@ -110,7 +110,7 @@ fn write_config(home: &Path, base_url: &str, echo: &str, expect: &str) {
                 "\n",
                 "[precondition.public_ip]\n",
                 "expect = \"{expect}\"\n",
-                "via = \"{echo}\"\n",
+                "endpoint = \"{echo}\"\n",
                 "\n",
                 "[[accounts]]\n",
                 "id = \"codex-work\"\n",

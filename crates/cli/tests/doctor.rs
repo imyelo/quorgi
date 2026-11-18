@@ -898,7 +898,7 @@ fn doctor_holds_a_precondition_the_memo_disagrees_with() {
         concat!(
             "[precondition.public_ip]\n",
             "expect = [\"203.0.113.7\", \"2001:db8::1\"]\n",
-            "via = \"http://127.0.0.1:9/ip\"\n",
+            "endpoint = \"http://127.0.0.1:9/ip\"\n",
             "\n",
             "[[accounts]]\n",
             "id = \"codex-work\"\n",
@@ -930,7 +930,7 @@ fn doctor_holds_a_precondition_the_memo_disagrees_with() {
         text.contains("2001:db8::1"),
         "the whole list is reported: {text}"
     );
-    assert!(text.contains("via http://127.0.0.1:9/ip"), "{text}");
+    assert!(text.contains("endpoint http://127.0.0.1:9/ip"), "{text}");
     assert!(text.contains("the last answer was 198.51.100.4"), "{text}");
     assert!(text.contains("public IP mismatch"), "{text}");
 }

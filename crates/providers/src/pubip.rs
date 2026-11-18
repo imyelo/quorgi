@@ -5,12 +5,12 @@
 //! that is not the bare address — JSON such as postman-echo's `{"ip": "…"}`,
 //! HTML, anything structured — fails that endpoint, with the reason naming
 //! it and previewing what it did answer. Endpoints that wrap the address in
-//! a format are not supported, for the defaults and for `via` alike: pick or
-//! run one that answers plain text.
+//! a format are not supported, for the defaults and for a configured one alike:
+//! pick or run one that answers plain text.
 //!
-//! The config may name one endpoint (`via`), which then replaces the defaults: a
-//! network that cannot reach the well-known services names its own, and a test names
-//! its local stub. Without `via` the defaults are tried in order and the first
+//! The config may name one endpoint, which then replaces the defaults: a network
+//! that cannot reach the well-known services names its own, and a test names its
+//! local stub. Without one, the defaults are tried in order and the first
 //! parseable answer wins.
 //!
 //! Nothing about an account or a credential is sent — the endpoint's function is to
@@ -47,11 +47,11 @@ pub fn client() -> Result<ReqwestClient, HttpError> {
 
 /// The machine's public address, or why no endpoint answered with one.
 ///
-/// `via` names a single endpoint, replacing [`DEFAULT_ENDPOINTS`] rather than joining
-/// them. The error is a summary of every attempt, for a log or a diagnosis; the
-/// verdict's wording belongs to the caller.
-pub fn public_ip(http: &dyn HttpClient, via: Option<&str>) -> Result<IpAddr, String> {
-    let endpoints: Vec<&str> = match via {
+/// A configured `endpoint` replaces [`DEFAULT_ENDPOINTS`] rather than joining them —
+/// one URL, not a list. The error is a summary of every attempt, for a log or a
+/// diagnosis; the verdict's wording belongs to the caller.
+pub fn public_ip(http: &dyn HttpClient, endpoint: Option<&str>) -> Result<IpAddr, String> {
+    let endpoints: Vec<&str> = match endpoint {
         Some(endpoint) => vec![endpoint],
         None => DEFAULT_ENDPOINTS.to_vec(),
     };

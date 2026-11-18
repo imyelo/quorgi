@@ -265,7 +265,7 @@ not queried from networks you do not trust.
 [precondition.public_ip]
 expect = "203.0.113.7"                    # one address, or a list
 # expect = ["203.0.113.7", "2001:db8::1"]
-# via = "https://your-mirror.example/ip"  # replace the default echo endpoints
+# endpoint = "https://your-mirror.example/ip"  # replace the default echo endpoints
 ```
 
 The endpoint must answer with the bare address as plain text — one address,

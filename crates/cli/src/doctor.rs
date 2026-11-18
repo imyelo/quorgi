@@ -368,8 +368,8 @@ fn precondition_check(
 
     let expect: Vec<String> = condition.expect.iter().map(ToString::to_string).collect();
     let mut configured = format!("expect {}", expect.join(", "));
-    if let Some(via) = condition.via.as_deref() {
-        configured.push_str(&format!(", via {via}"));
+    if let Some(endpoint) = condition.endpoint.as_deref() {
+        configured.push_str(&format!(", endpoint {endpoint}"));
     }
 
     let memo = match state {

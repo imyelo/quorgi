@@ -852,13 +852,13 @@ fn parse_public_ip_condition(
     };
 
     let mut expect = None;
-    let mut via = None;
+    let mut endpoint = None;
     for (key, setting) in table.iter() {
         let name = format!("{field}.{key}");
         match key {
             "expect" => expect = Some(addresses(text, path, &name, setting)?),
-            "via" => {
-                via = Some(required_str(
+            "endpoint" => {
+                endpoint = Some(required_str(
                     text,
                     path,
                     &name,
@@ -872,7 +872,9 @@ fn parse_public_ip_condition(
                     path,
                     &name,
                     item_span(setting),
-                    format!("unknown setting \"{other}\"; this condition reads expect and via"),
+                    format!(
+                        "unknown setting \"{other}\"; this condition reads expect and endpoint"
+                    ),
                 ));
             }
         }
@@ -888,7 +890,7 @@ fn parse_public_ip_condition(
         ));
     };
 
-    Ok(PublicIpConfig { expect, via })
+    Ok(PublicIpConfig { expect, endpoint })
 }
 
 /// Reads `public_ip.expect`: one address, or an array any member of which passes.
@@ -2453,7 +2455,7 @@ provider = "codex"
 
     #[test]
     fn every_public_ip_condition_setting_is_read() {
-        let text = "[precondition.public_ip]\nexpect = \"203.0.113.7\"\nvia = \"http://192.168.1.10:8080/ip\"\n";
+        let text = "[precondition.public_ip]\nexpect = \"203.0.113.7\"\nendpoint = \"http://192.168.1.10:8080/ip\"\n";
 
         let config = parse(text, config_path(), PROVIDERS).expect("valid config");
         let condition = config
@@ -2464,7 +2466,7 @@ provider = "codex"
 
         assert_eq!(condition.expect, [address("203.0.113.7")]);
         assert_eq!(
-            condition.via.as_deref(),
+            condition.endpoint.as_deref(),
             Some("http://192.168.1.10:8080/ip")
         );
     }
@@ -2481,14 +2483,14 @@ provider = "codex"
             single.precondition.expect("configured").public_ip,
             Some(PublicIpConfig {
                 expect: vec![address("203.0.113.7")],
-                via: None,
+                endpoint: None,
             })
         );
         assert_eq!(
             listed.precondition.expect("configured").public_ip,
             Some(PublicIpConfig {
                 expect: vec![address("203.0.113.7"), address("2001:db8::1")],
-                via: None,
+                endpoint: None,
             })
         );
     }
@@ -2506,14 +2508,14 @@ provider = "codex"
 
     #[test]
     fn an_unknown_public_ip_setting_names_the_field_and_the_line() {
-        let text = "[precondition.public_ip]\nexpect = \"203.0.113.7\"\nendpoint = \"http://192.168.1.10/ip\"\n";
+        let text = "[precondition.public_ip]\nexpect = \"203.0.113.7\"\ntimeout = 3\n";
 
         let error = parse(text, config_path(), PROVIDERS).expect_err("unknown setting");
 
-        assert_eq!(error.field, "precondition.public_ip.endpoint");
+        assert_eq!(error.field, "precondition.public_ip.timeout");
         assert_eq!(error.line, 3);
         assert!(
-            error.detail.contains("expect") && error.detail.contains("via"),
+            error.detail.contains("expect") && error.detail.contains("endpoint"),
             "the message lists the settings this build knows: {}",
             error.detail
         );
@@ -2540,7 +2542,7 @@ provider = "codex"
 
     #[test]
     fn a_public_ip_condition_needs_an_address_to_compare_with() {
-        let missing = "[precondition.public_ip]\nvia = \"http://192.168.1.10/ip\"\n";
+        let missing = "[precondition.public_ip]\nendpoint = \"http://192.168.1.10/ip\"\n";
         let error = parse(missing, config_path(), PROVIDERS).expect_err("no expect");
         assert_eq!(error.field, "precondition.public_ip");
         assert!(error.detail.contains("expect"), "{}", error.detail);

@@ -3,7 +3,7 @@
 //! Every case drives the real [`ReqwestClient`] through the [`HttpClient`] seam at a
 //! local stub: the endpoint answers over a real socket, but nothing leaves the
 //! machine, and the client's timeout is exercised for real rather than simulated.
-//! The `via` parameter is what points the fetch at the stub — the same escape hatch
+//! The `endpoint` parameter is what points the fetch at the stub — the same escape hatch
 //! the config offers a locked-down network.
 
 use std::io::{BufRead, BufReader, Write};
@@ -209,7 +209,7 @@ fn a_reachable_endpoint_that_never_answers_like_a_server_is_reported() {
 
 #[test]
 fn the_configured_endpoint_replaces_the_defaults_instead_of_being_tried_first() {
-    // `via` must not fall back to the well-known endpoints: a test (or a locked-down
+    // `endpoint` must not fall back to the well-known endpoints: a test (or a locked-down
     // network) would otherwise reach the internet after its own endpoint failed.
     let echo = Echo::start(200, "not an address");
     let client = ReqwestClient::new().expect("client");
