@@ -34,6 +34,11 @@
 //! row between the table and the footer, so the bottom rule never sits against it. A
 //! key is offered only while it would move, exactly like `r`.
 //!
+//! [`draw`] puts the mascot above the frame when the popup has the room: the same
+//! drawing `get` prints, in the ledger's own column. It costs the accounts exactly
+//! its own rows, which is why the height measured at launch pays for them — the
+//! corgi is a signature, and a signature never pushes a row of data off the screen.
+//!
 //! When stdout is not a terminal there is nothing to draw on, so the command degrades
 //! to the same text `get` prints and exits 0: a pipe gets bytes, not escape codes.
 //!
@@ -57,6 +62,8 @@ use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use jiff::Timestamp;
 use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::style::{Color, Modifier, Style};
+
+use crate::art;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::{Frame, Terminal};
@@ -133,6 +140,14 @@ const CARD_BORDER_CELLS: usize = 4;
 /// never the table itself — a person reads the same columns at row three whatever the
 /// fold is doing.
 const LEDGER_CHROME_ROWS: usize = 4;
+
+/// The rows the mascot costs inside the frame: the drawing and the blank row that
+/// keeps it off the table's top rule.
+const MASCOT_ROWS: usize = art::ROWS as usize + 1;
+
+/// The smallest frame that earns the mascot: the banner, the ledger's chrome and
+/// the footer's row. A popup shorter than this keeps every row for the accounts.
+const MASCOT_MIN_INNER: usize = MASCOT_ROWS + LEDGER_CHROME_ROWS + 2;
 /// Narrower than this and there is no card left to draw.
 const CARD_MIN_WIDTH: usize = 8;
 /// How often the loop wakes up with no input, to move countdowns along and to turn
@@ -414,12 +429,17 @@ fn scroll_measure(
 ///
 /// `None` when there is no account to measure — the no-config and no-accounts frames
 /// keep the manifest's default height — or the width is too narrow to draw.
-fn popup_height_for(view: &View<'_>, cells: usize) -> Option<usize> {
+fn popup_height_for(view: &View<'_>, cells: usize, colour: bool) -> Option<usize> {
     let measure = measure(view, cells)?;
     if measure.heights.is_empty() {
         return None;
     }
-    Some(measure.chrome + needed(&measure.heights, measure.separator) + 1 + 1 + 2)
+
+    let frame = measure.chrome + needed(&measure.heights, measure.separator) + 1 + 1;
+    // The popup is asked for the height the frame needs *with* the banner, so the
+    // corgi never costs a row the accounts were measured for.
+    let banner = mascot(cells, frame, colour);
+    Some(frame + banner + 2)
 }
 
 /// The outer popup height the stored data needs, for `quorgi open`.
@@ -427,7 +447,7 @@ fn popup_height_for(view: &View<'_>, cells: usize) -> Option<usize> {
 /// The entries are built exactly as [`interactive`] builds them — enabled accounts,
 /// their stored snapshots, the TTL each is judged by — so the size asked for at launch
 /// is the size the frame drawn a moment later needs.
-pub fn popup_height(environment: &App) -> Option<usize> {
+pub fn popup_height(environment: &App, colour: bool) -> Option<usize> {
     let accounts: Vec<Account> = environment
         .config
         .accounts
@@ -456,7 +476,7 @@ pub fn popup_height(environment: &App) -> Option<usize> {
         // not change above LEDGER_CELLS, so that is the width to measure at.
         _ => LEDGER_CELLS,
     };
-    popup_height_for(&view, cells)
+    popup_height_for(&view, cells, colour)
 }
 
 /// One render entry per account: the shared join, plus the pane's own "being asked"
@@ -589,12 +609,78 @@ fn frame<'a>(view: &View<'a>, width: usize) -> FrameCards<'a> {
     }
 }
 
-/// Draws one frame. The only thing this adds to [`render`] is the area ratatui
-/// already knows, so the event loop never computes layout twice.
+/// Draws one frame: the mascot above it when the popup has the room, then the
+/// ledger in the rows that are left.
+///
+/// The banner is composed here rather than inside [`render`] so the frame keeps
+/// being a pure function of its size, and so the rows the mascot takes are simply
+/// rows the ledger is not asked to fill.
 pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) {
     let area = frame.area();
-    let lines = render(view, area.width, area.height);
+    let lines = compose(view, area.width, area.height, crate::colour());
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// One frame as the pane shows it, colour or not: the banner the popup earns, then
+/// the ledger in the rows that are left.
+fn compose(view: &View<'_>, width: u16, height: u16, colour: bool) -> Vec<Line<'static>> {
+    let rows = mascot(width as usize, height as usize, colour);
+    let mut lines = banner(width as usize, rows);
+    lines.extend(render(view, width, drawn_height(width, height, colour)));
+    lines
+}
+
+/// The rows left for the ledger once the banner has taken its own.
+///
+/// Both the drawing and the key handler ask this, and they have to get the same
+/// answer: a `j` measured against the terminal's full height would promise rows
+/// the frame never draws, and the key would look dead while it silently pushed the
+/// scroll past the end.
+fn drawn_height(width: u16, height: u16, colour: bool) -> u16 {
+    height - mascot(width as usize, height as usize, colour) as u16
+}
+
+/// The furthest the list can start at this frame, as the key handler asks it.
+fn scroll_limit(view: &View<'_>, width: u16, height: u16, colour: bool) -> usize {
+    scroll_plan(
+        view,
+        width as usize,
+        drawn_height(width, height, colour) as usize,
+    )
+    .max
+}
+
+/// How many rows the mascot takes, given the frame it shares: none when the
+/// terminal says no to colour, the popup is narrower than the drawing, or the
+/// frame would be too short to read with the banner on top of it.
+fn mascot(width: usize, height: usize, colour: bool) -> usize {
+    if colour && width >= art::COLUMNS as usize && height >= MASCOT_MIN_INNER {
+        MASCOT_ROWS
+    } else {
+        0
+    }
+}
+
+/// The banner itself: the drawing in the ledger's own column, and the blank row
+/// under it. Empty when [`mascot`] said the frame has no room.
+fn banner(width: usize, rows: usize) -> Vec<Line<'static>> {
+    if rows == 0 {
+        return Vec::new();
+    }
+
+    // Centred in the frame, which is the column the ledger or the cards are
+    // centred on: the corgi sits over the middle of the table, not over its names.
+    let inset = width.saturating_sub(art::COLUMNS as usize) / 2;
+    let Some(drawn) = art::banner(width as u16) else {
+        return Vec::new();
+    };
+
+    let mut lines: Vec<Line<'static>> = drawn
+        .into_iter()
+        .map(|line| indented(line, inset))
+        .collect();
+    lines.push(Line::raw(""));
+    lines
 }
 
 /// One account's rows with the variable text already resolved: the marks that belong
@@ -2659,8 +2745,10 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
         // notice would fight a live borrow of it — and a few measured rows cost less
         // than a key handler that guessed.
         let size = screen.terminal.size()?;
-        let scroll_limit =
-            scroll_plan(&view, usize::from(size.width), usize::from(size.height)).max;
+        // Measured at the height the frame is drawn at: the banner is rows the
+        // accounts cannot use, and a limit that ignored them would let a key ask
+        // for a frame the drawing never shows.
+        let scroll_limit = scroll_limit(&view, size.width, size.height, crate::colour());
 
         // Opening the pane asks only for what the cache cannot answer: one implicit
         // refresh starts behind the first frame, so fresh data costs no request and
@@ -2933,8 +3021,19 @@ mod tests {
 
     /// The frame as the cells a person would see — colours included.
     fn drawn(view: &View<'_>, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        drawn_at(view, width, height, false)
+    }
+
+    /// The same frame with the mascot the terminal would give it.
+    fn drawn_at(view: &View<'_>, width: u16, height: u16, colour: bool) -> ratatui::buffer::Buffer {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
-        terminal.draw(|f| draw(f, view)).expect("draw");
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                let lines = compose(view, area.width, area.height, colour);
+                f.render_widget(Paragraph::new(lines), area);
+            })
+            .expect("draw");
         terminal.backend().buffer().clone()
     }
 
@@ -2951,10 +3050,17 @@ mod tests {
         }
     }
 
+    /// Every row of a frame with the mascot on top, padded to the frame's width.
+    fn bannered(view: &View<'_>, width: u16, height: u16) -> Vec<String> {
+        rows_of(&drawn_at(view, width, height, true), width, height)
+    }
+
     /// Every row of the frame, padded to the frame's width.
     fn grid(view: &View<'_>, width: u16, height: u16) -> Vec<String> {
-        let buffer = drawn(view, width, height);
+        rows_of(&drawn(view, width, height), width, height)
+    }
 
+    fn rows_of(buffer: &ratatui::buffer::Buffer, width: u16, height: u16) -> Vec<String> {
         (0..height)
             .map(|y| {
                 (0..width)
@@ -4748,9 +4854,9 @@ mod tests {
         let display = DisplayConfig::default();
         let view = pane(&entries, &display);
 
-        let outer = popup_height_for(&view, 84).expect("six accounts measure");
+        let outer = popup_height_for(&view, 84, true).expect("six accounts measure");
         let inner = outer - 2;
-        let rows = grid(&view, 84, inner as u16);
+        let rows = bannered(&view, 84, inner as u16);
 
         assert!(
             rows.join("\n").contains("main · Codex"),
@@ -4765,7 +4871,7 @@ mod tests {
             "the frame keeps a blank row above the footer: {rows:#?}"
         );
 
-        let shorter = grid(&view, 84, (inner - 1) as u16);
+        let shorter = bannered(&view, 84, (inner - 1) as u16);
         assert!(
             shorter.iter().any(|row| row.contains("of 6 accounts")),
             "one row less must show the count: {shorter:#?}"
@@ -4779,9 +4885,9 @@ mod tests {
         let display = DisplayConfig::default();
         let view = pane(&entries, &display);
 
-        let outer = popup_height_for(&view, 76).expect("six accounts measure");
+        let outer = popup_height_for(&view, 76, true).expect("six accounts measure");
         let inner = outer - 2;
-        let rows = grid(&view, 76, inner as u16);
+        let rows = bannered(&view, 76, inner as u16);
 
         assert!(
             rows.join("\n").contains("main · Codex"),
@@ -4796,10 +4902,185 @@ mod tests {
             "the frame keeps a blank row above the footer: {rows:#?}"
         );
 
-        let shorter = grid(&view, 76, (inner - 1) as u16);
+        let shorter = bannered(&view, 76, (inner - 1) as u16);
         assert!(
             shorter.iter().any(|row| row.contains("of 6 accounts")),
             "one row less must show the count: {shorter:#?}"
+        );
+    }
+
+    #[test]
+    fn the_banner_sits_above_the_ledger_and_costs_only_its_own_rows() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        let view = pane(&entries, &display);
+
+        let (width, height) = (110u16, 40u16);
+        let rows = bannered(&view, width, height);
+
+        assert!(
+            rows[0].contains('▀') || rows[0].contains('▄'),
+            "the corgi peeks over the ledger: {rows:#?}"
+        );
+        assert!(
+            rows[MASCOT_ROWS - 1].trim().is_empty(),
+            "one blank row keeps it off the rule: {rows:#?}"
+        );
+        assert!(
+            rows[MASCOT_ROWS].contains('+'),
+            "the ledger starts under the banner: {rows:#?}"
+        );
+        assert!(
+            rows[height as usize - 1].contains("q close"),
+            "the footer keeps the last row: {rows:#?}"
+        );
+
+        // The ledger loses exactly the banner's rows and not one more: the frame
+        // one banner shorter holds what this one holds, minus those rows.
+        let bare = grid(&view, width, height - MASCOT_ROWS as u16);
+        assert_eq!(
+            rows[MASCOT_ROWS..].join("\n"),
+            bare.join("\n"),
+            "the ledger under the banner is the frame without it"
+        );
+    }
+
+    #[test]
+    fn the_banner_is_centred_over_the_ledger_it_crowns() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        let view = pane(&entries, &display);
+
+        // The ledger is centred in the frame, so its own middle is the column the
+        // corgi has to stand on; the rule line says where the table's edges are.
+        for width in [LEDGER_CELLS, 110, 140] {
+            let rows = bannered(&view, width as u16, 40);
+            let rule = &rows[MASCOT_ROWS];
+
+            // Columns, not bytes: a half block is three bytes wide in UTF-8.
+            let rule_cells: Vec<char> = rule.chars().collect();
+            let first = rule_cells
+                .iter()
+                .position(|cell| *cell == '+')
+                .expect("left edge");
+            let last = rule_cells
+                .iter()
+                .rposition(|cell| *cell == '+')
+                .expect("right edge");
+            let table = (first + last).div_ceil(2);
+
+            let drawn: Vec<char> = rows[0].chars().collect();
+            let left = drawn
+                .iter()
+                .position(|cell| matches!(cell, '▀' | '▄' | '█'))
+                .expect("the corgi's first drawn column");
+            // Only the banner's own rows: the ledger below draws bars of the same
+            // characters, far to the right of the drawing.
+            let right = rows[..MASCOT_ROWS]
+                .iter()
+                .filter_map(|row| {
+                    let cells: Vec<char> = row.chars().collect();
+                    cells
+                        .iter()
+                        .rposition(|cell| matches!(cell, '▀' | '▄' | '█'))
+                })
+                .max()
+                .expect("the corgi's last drawn column");
+
+            // How far into its own grid the drawing's first ink sits, taken from the
+            // drawing itself rather than from a number written down here.
+            let own: String = art::banner(width as u16)
+                .expect("room for the drawing")
+                .remove(0)
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect();
+            let first_ink = own.chars().count() - own.trim_start().chars().count();
+
+            let grid = left - first_ink;
+            assert_eq!(
+                grid + art::COLUMNS as usize / 2,
+                table,
+                "at {width} columns the mascot stands over the table's middle: {drawn:?}"
+            );
+            assert!(
+                right < grid + art::COLUMNS as usize,
+                "the drawing fits inside its own width at {width}: {drawn:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_press_of_j_moves_the_frame_the_banner_grew() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        let (width, height) = (84u16, 20u16);
+
+        let view = scrolled(&entries, &display, 0);
+        let limit = scroll_limit(&view, width, height, true);
+        assert!(limit > 0, "six accounts do not fit twenty rows");
+
+        let mut previous: Option<String> = None;
+        for scroll in 0..=limit {
+            let frame = bannered(&scrolled(&entries, &display, scroll), width, height).join("\n");
+
+            if let Some(before) = &previous {
+                assert_ne!(
+                    frame, *before,
+                    "pressing j at scroll {scroll} drew the frame above it"
+                );
+            }
+            previous = Some(frame);
+        }
+        assert!(
+            previous.expect("a last frame").contains("main · Codex"),
+            "the last press shows the last account"
+        );
+
+        // Measuring the terminal's full height instead of the frame's promises
+        // fewer steps than the frame has, which is how the key went dead before the
+        // last accounts came into view.
+        let full = scroll_plan(&view, width as usize, height as usize).max;
+        assert!(
+            full < limit,
+            "the full height promises {full} steps; the frame allows {limit}"
+        );
+    }
+
+    #[test]
+    fn a_narrow_or_shorter_popup_spends_every_row_on_the_accounts() {
+        assert_eq!(mascot(art::COLUMNS as usize, 40, true), MASCOT_ROWS);
+        assert_eq!(
+            mascot(art::COLUMNS as usize - 1, 40, true),
+            0,
+            "too narrow for the drawing"
+        );
+        assert_eq!(mascot(80, 40, false), 0, "a terminal without colour");
+        assert_eq!(
+            mascot(80, MASCOT_MIN_INNER - 1, true),
+            0,
+            "no room for a frame under it"
+        );
+    }
+
+    #[test]
+    fn the_popup_is_asked_for_the_height_the_banner_will_take() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        let view = pane(&entries, &display);
+
+        let plain = popup_height_for(&view, LEDGER_CELLS, false).expect("measured");
+        let painted = popup_height_for(&view, LEDGER_CELLS, true).expect("measured");
+
+        assert_eq!(
+            painted - plain,
+            MASCOT_ROWS,
+            "the popup grows by the banner and only by it"
         );
     }
 
@@ -4808,7 +5089,7 @@ mod tests {
         let entries: Vec<Entry<'_>> = Vec::new();
         let display = DisplayConfig::default();
 
-        assert_eq!(popup_height_for(&pane(&entries, &display), 84), None);
+        assert_eq!(popup_height_for(&pane(&entries, &display), 84, true), None);
     }
 
     #[test]

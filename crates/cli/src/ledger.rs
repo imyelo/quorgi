@@ -754,20 +754,35 @@ pub fn plain(lines: &[Line<'static>]) -> String {
 }
 
 /// The SGR parameters for one span's style, empty when the span is unstyled.
+///
+/// Only what the surfaces use is emitted — bold, dim, the three tier colours on
+/// the default foreground, and the logo's own colours for the mascot — so the
+/// bytes stay few, and a terminal that says no to colour still gets every word
+/// through [`plain`].
 fn sgr(style: &Style) -> String {
-    let mut codes: Vec<&str> = Vec::new();
+    let mut codes: Vec<String> = Vec::new();
     if style.add_modifier.contains(Modifier::BOLD) {
-        codes.push("1");
+        codes.push("1".to_string());
     }
     if style.add_modifier.contains(Modifier::DIM) {
-        codes.push("2");
+        codes.push("2".to_string());
     }
     match style.fg {
-        Some(Color::Red) => codes.push("31"),
-        Some(Color::Green) => codes.push("32"),
-        Some(Color::Yellow) => codes.push("33"),
+        Some(Color::Red) => codes.push("31".to_string()),
+        Some(Color::Green) => codes.push("32".to_string()),
+        Some(Color::Yellow) => codes.push("33".to_string()),
+        // The mascot wears the logo's own colours, which are not among the
+        // eight the ledger uses.
+        Some(Color::Rgb(red, green, blue)) => codes.push(format!("38;2;{red};{green};{blue}")),
         // The default foreground only needs stating when a modifier precedes it.
-        Some(Color::Reset) if !codes.is_empty() => codes.push("39"),
+        Some(Color::Reset) if !codes.is_empty() => codes.push("39".to_string()),
+        _ => {}
+    }
+    match style.bg {
+        // Half blocks put a second colour under one glyph, which only the
+        // mascot needs.
+        Some(Color::Rgb(red, green, blue)) => codes.push(format!("48;2;{red};{green};{blue}")),
+        Some(Color::Reset) if !codes.is_empty() => codes.push("49".to_string()),
         _ => {}
     }
     codes.join(";")

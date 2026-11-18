@@ -74,6 +74,8 @@ NewAPI       Relay         balance       $64.99
 updated 53s ago
 ```
 
+The corgi above the ledger is the logo in half blocks, in the logo's own colours. It is a signature, not data: it needs a colour terminal at least 22 columns wide and 12 rows tall, a terminal that says no to colour or has less room gets the ledger alone, and the ledger never moves to make room for it.
+
 One row per window. The lines under an account carry its plan and reset cards, the rightmost column marks an account with a state to report (`*`), and the footer says how old the oldest snapshot is. On a pipe the same data prints one window per line as `label  window  percent  countdown`, with no frame and no colour.
 
 ## Put it in a tab bar
@@ -92,6 +94,8 @@ quorgi tabbar   # the line Herdr splices into the tab slot
 quorgi pane     # the popup body; falls back to the text ledger on a pipe
 quorgi open     # ask Herdr to open the popup at the height its data needs
 ```
+
+The popup draws the same corgi above the same ledger, and asks Herdr for the rows it takes: the height `open` measures is the frame `pane` will draw, banner included, so the accounts lose nothing to the mascot.
 
 ## Commands
 

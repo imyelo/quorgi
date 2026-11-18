@@ -3,8 +3,9 @@
 //! `refresh` fetches one account (or all enabled accounts), normalises the answer
 //! and writes a snapshot. `get` refreshes by default and reads the same snapshots,
 //! while `get --cached-only` never opens a socket. On a terminal, `get` and
-//! `refresh` stream the ledger: the cached frame first, a redraw each time an
-//! account lands, one final frame; on a pipe they keep the byte-stable text.
+//! `refresh` stream the ledger: the mascot above it, the cached frame first, a
+//! redraw each time an account lands, one final frame; on a pipe they keep the
+//! byte-stable text.
 //! `tabbar` prints one line from the snapshots and starts a detached refresh for
 //! accounts whose data is stale — that is the only query it ever makes, and
 //! `[tabbar] trigger_refresh = false` removes it.
@@ -30,6 +31,7 @@
 //! it runs the provider's device flow and writes a managed credential (ADR-0006).
 
 mod accounts;
+mod art;
 mod auth;
 mod doctor;
 mod ledger;
@@ -153,7 +155,7 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
     // keep the one print they always had.
     if !parsed.json
         && !parsed.cached_only
-        && let (Some(width), Some(client)) = (stream_target(), live)
+        && let (Some((columns, rows)), Some(client)) = (stream_target(), live)
     {
         return match stream(
             &environment,
@@ -161,7 +163,8 @@ fn get(arguments: impl Iterator<Item = String>) -> ExitCode {
             accounts,
             client,
             Trigger::Implicit,
-            width,
+            columns,
+            rows,
         ) {
             Ok(_) => ExitCode::SUCCESS,
             Err(code) => code,
@@ -207,7 +210,7 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
 
     // The streamed frames carry the same failure flag the one-shot print does.
     if !parsed.json
-        && let Some(width) = stream_target()
+        && let Some((columns, rows)) = stream_target()
     {
         let (_, failed) = match stream(
             &environment,
@@ -215,7 +218,8 @@ fn refresh(arguments: impl Iterator<Item = String>) -> ExitCode {
             accounts,
             &client,
             Trigger::Explicit,
-            width,
+            columns,
+            rows,
         ) {
             Ok(result) => result,
             Err(code) => return code,
@@ -266,7 +270,7 @@ fn open(arguments: impl Iterator<Item = String>) -> ExitCode {
             let height = match pane.height {
                 // The person asked for a height; spend it as written.
                 Some(_) => plugin::height_label(pane),
-                None => pane::popup_height(&environment).map_or_else(
+                None => pane::popup_height(&environment, colour()).map_or_else(
                     || plugin::DEFAULT_HEIGHT.to_string(),
                     |rows| rows.to_string(),
                 ),
@@ -1201,7 +1205,7 @@ fn ledger_for_terminal(
     if !io::stdout().is_terminal() {
         return None;
     }
-    let columns = crossterm::terminal::size().map_or(80, |(columns, _)| columns);
+    let (columns, rows) = crossterm::terminal::size().unwrap_or((80, 24));
 
     let entries: Vec<pane::Entry<'_>> = reports
         .iter()
@@ -1224,12 +1228,35 @@ fn ledger_for_terminal(
         scroll: 0,
     };
 
-    let lines = ledger::lines(&view, columns);
-    Some(if colour() {
+    // The mascot answers the terminal's colour question itself: its eyes and
+    // nose are pixels when the terminal paints them and gaps when it does not.
+    let colour = colour();
+    let lines = frame(&view, columns, rows, colour);
+    Some(if colour {
         ledger::ansi(&lines)
     } else {
         ledger::plain(&lines)
     })
+}
+
+/// The frame a terminal shows: the ledger, with the mascot above it when the
+/// terminal has room for both.
+///
+/// The mascot is a signature, not data, so it never pushes the ledger out of
+/// the way: a terminal too narrow for it, or too short for it and a readable
+/// ledger, gets the ledger alone.
+fn frame(view: &pane::View<'_>, columns: u16, rows: u16, colour: bool) -> Vec<Line<'static>> {
+    let mut lines = ledger::lines(view, columns);
+
+    // The mascot is colour art: a terminal that says no to colour gets the
+    // ledger alone rather than half blocks with nothing to say.
+    if colour && let Some(mascot) = art::lines(columns, rows) {
+        let height = mascot.len();
+        lines.splice(0..0, mascot);
+        lines.insert(height, Line::raw(""));
+    }
+
+    lines
 }
 
 /// Whether escape codes are welcome: `NO_COLOR` set to anything non-empty, or a
@@ -1239,9 +1266,10 @@ fn colour() -> bool {
         && std::env::var("TERM").as_deref() != Ok("dumb")
 }
 
-/// The width a streamed report draws to, when drawing is worth it: a terminal that
-/// is not `dumb` and will say its size. A pipe keeps the one-print contract.
-fn stream_target() -> Option<u16> {
+/// The size a streamed report draws to, when drawing is worth it: a terminal
+/// that is not `dumb` and will say its size. A pipe keeps the one-print
+/// contract.
+fn stream_target() -> Option<(u16, u16)> {
     if !io::stdout().is_terminal() {
         return None;
     }
@@ -1249,8 +1277,7 @@ fn stream_target() -> Option<u16> {
         return None;
     }
 
-    let (columns, _) = crossterm::terminal::size().ok()?;
-    Some(columns)
+    crossterm::terminal::size().ok()
 }
 
 // --- the streamed report ------------------------------------------------------
@@ -1262,6 +1289,7 @@ fn stream_target() -> Option<u16> {
 /// no cell does not flicker.
 struct Redraw {
     width: u16,
+    rows: u16,
     colour: bool,
     /// The lines the last frame took; where the cursor has to climb from.
     painted: usize,
@@ -1270,9 +1298,10 @@ struct Redraw {
 }
 
 impl Redraw {
-    fn new(width: u16, colour: bool) -> Self {
+    fn new(width: u16, rows: u16, colour: bool) -> Self {
         Self {
             width,
+            rows,
             colour,
             painted: 0,
             last: String::new(),
@@ -1329,8 +1358,9 @@ fn stream(
     client: &dyn HttpClient,
     trigger: Trigger,
     width: u16,
+    rows: u16,
 ) -> Result<(Vec<Report>, bool), ExitCode> {
-    let mut redraw = Redraw::new(width, colour());
+    let mut redraw = Redraw::new(width, rows, colour());
     let mut reports: Vec<Report> = Vec::new();
     let mut buffered: Vec<String> = Vec::new();
 
@@ -1417,7 +1447,7 @@ fn draw_streamed(
         notice: None,
         scroll: 0,
     };
-    redraw.draw(&ledger::lines(&view, redraw.width));
+    redraw.draw(&frame(&view, redraw.width, redraw.rows, redraw.colour));
 }
 
 /// The one line a command prints when there is no config file at all.
@@ -1491,7 +1521,7 @@ mod tests {
 
     #[test]
     fn a_redraw_replaces_the_frame_above_and_skips_one_that_changed_nothing() {
-        let mut redraw = Redraw::new(64, false);
+        let mut redraw = Redraw::new(64, 40, false);
 
         let first = redraw
             .next(&[Line::raw("one"), Line::raw("two")])
@@ -1515,5 +1545,50 @@ mod tests {
             "climb two lines, then clear: {second:?}"
         );
         assert!(second.ends_with("one\ntwo\nthree\n"), "{second:?}");
+    }
+
+    #[test]
+    fn the_mascot_sits_above_the_ledger_when_the_terminal_has_room_for_both() {
+        let view = pane::View {
+            entries: &[],
+            display: &DisplayConfig::default(),
+            now: Timestamp::now(),
+            refreshing: false,
+            refresh_ready: true,
+            spinner_frame: 0,
+            notice: None,
+            scroll: 0,
+        };
+
+        let roomy = ledger::plain(&frame(&view, 80, 40, true));
+        assert!(
+            roomy
+                .lines()
+                .next()
+                .is_some_and(|first| first.contains('▀') || first.contains('▄')),
+            "the corgi peeks over the ledger from above: {roomy:?}"
+        );
+        assert!(
+            roomy.contains("PROVIDER"),
+            "the ledger is still there: {roomy:?}"
+        );
+
+        let short = ledger::plain(&frame(&view, 64, art::ROWS, true));
+        assert!(
+            short.starts_with("PROVIDER"),
+            "a short terminal gets the ledger alone: {short:?}"
+        );
+
+        let narrow = ledger::plain(&frame(&view, art::COLUMNS - 1, 40, true));
+        assert!(
+            !narrow.contains('▀') && !narrow.contains('█'),
+            "a narrow terminal gets the ledger alone: {narrow:?}"
+        );
+
+        let bare = ledger::plain(&frame(&view, 80, 40, false));
+        assert!(
+            bare.starts_with("PROVIDER"),
+            "a terminal without colour gets the ledger alone: {bare:?}"
+        );
     }
 }
