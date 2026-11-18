@@ -185,6 +185,7 @@ pub mod magpie;
 pub mod minimax;
 pub mod newapi;
 pub mod opencode_go;
+pub mod pubip;
 pub mod qianwen;
 pub mod zai;
 

@@ -103,10 +103,23 @@ pub struct ReqwestClient {
     client: reqwest::blocking::Client,
 }
 
+/// The client-wide timeout every adapter request gets.
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+
 impl ReqwestClient {
     pub fn new() -> Result<Self, HttpError> {
+        Self::with_timeout(DEFAULT_TIMEOUT)
+    }
+
+    /// The same client with a shorter or longer client-wide timeout.
+    ///
+    /// The default stays 20 s, as [`ReqwestClient::new`] builds it; a caller whose
+    /// request is deliberately cheaper than an adapter's — the public-IP echo gets
+    /// [`crate::pubip::TIMEOUT`] — builds its own client here instead of inheriting
+    /// the adapter budget.
+    pub fn with_timeout(timeout: Duration) -> Result<Self, HttpError> {
         reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(20))
+            .timeout(timeout)
             .build()
             .map(|client| Self { client })
             .map_err(|error| HttpError::Transport(error.to_string()))
