@@ -369,12 +369,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The workspace has three crates:
+The workspace has four crates:
 
 ```
 crates/core/       domain model, config, credentials, coordination, snapshots, formatting
 crates/providers/  one module per provider behind the registry; no scheduling or formatting
-crates/cli/        the `quorgi` binary and the ledgers it draws
+crates/api/        the `quorgi` library: the use cases every surface runs, the crate an embedder adds
+crates/cli/        the `quorgi-cli` package: the `quorgi` binary and the ledgers it draws
 ```
 
 CI runs format, clippy and tests on macOS and Linux. Provider responses are kept as fixtures under `crates/providers/tests/fixtures/`, including live captures, so a changed response shows up as a failing parse rather than a wrong number.
