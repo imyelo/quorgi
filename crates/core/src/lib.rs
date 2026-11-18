@@ -33,6 +33,7 @@ mod atomic;
 
 // --- coordination: whether a refresh may happen, and what it may read ---
 pub mod coordinator;
+pub mod precondition;
 pub mod trigger;
 
 // --- the contract and the surfaces' input shapes ---

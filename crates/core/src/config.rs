@@ -6,11 +6,13 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{ArrayOfTables, Document, DocumentMut, InlineTable, Item, Table, Value, value};
 
 use crate::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
+use crate::precondition::{PreconditionConfig, PublicIpConfig};
 
 /// A byte range in the config text, kept `Copy` so it can be passed around freely.
 type Span = Option<(usize, usize)>;
@@ -33,6 +35,11 @@ pub struct Config {
     pub display: DisplayConfig,
     /// The size of the popup herdr opens for `quorgi pane`.
     pub pane: PaneConfig,
+    /// Conditions a refresh must meet before any provider is asked.
+    ///
+    /// `None` is the feature off: every refresh runs as it always did. An absent
+    /// section, rather than an empty one, is what turns it off.
+    pub precondition: Option<PreconditionConfig>,
 }
 
 /// `[pane]`: the popup size and the key that opens it.
@@ -226,7 +233,7 @@ pub fn unknown_fields(
     for (key, item) in table.iter() {
         if !matches!(
             key,
-            "accounts" | "providers" | "tabbar" | "display" | "pane"
+            "accounts" | "providers" | "tabbar" | "display" | "pane" | "precondition"
         ) {
             push(&mut unknown, text, key, item_span(item));
         }
@@ -347,6 +354,7 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
             tabbar: parse_tabbar(text, path, &document, &[])?,
             display: parse_display(text, path, &document)?,
             pane: parse_pane(text, path, &document)?,
+            precondition: parse_precondition(text, path, &document)?,
         });
     };
 
@@ -371,6 +379,7 @@ pub fn parse(text: &str, path: &Path, known_providers: &[&str]) -> Result<Config
         providers: parse_providers(text, path, &document)?,
         display: parse_display(text, path, &document)?,
         pane: parse_pane(text, path, &document)?,
+        precondition: parse_precondition(text, path, &document)?,
     })
 }
 
@@ -765,6 +774,185 @@ fn parse_pane(
     }
 
     Ok(pane)
+}
+
+/// Reads `[precondition]`. No section means no precondition: today's behaviour.
+///
+/// Every condition is a table of its own, and a refresh must satisfy all of them, so a
+/// future kind is a sibling section this parser grows a branch for. A section that
+/// names no condition is rejected: `[precondition]` on its own reads as "guard the
+/// refresh" and would hold nothing.
+fn parse_precondition(
+    text: &str,
+    path: &Path,
+    document: &Document<String>,
+) -> Result<Option<PreconditionConfig>, ConfigError> {
+    let Some(item) = document.as_table().get("precondition") else {
+        return Ok(None);
+    };
+    let Some(table) = to_table(item) else {
+        return Err(invalid(
+            text,
+            path,
+            "precondition",
+            item_span(item),
+            "expected a table of conditions (`[precondition.public_ip]`)",
+        ));
+    };
+
+    let mut precondition = PreconditionConfig::default();
+    for (key, setting) in table.iter() {
+        let field = format!("precondition.{key}");
+        match key {
+            "public_ip" => {
+                precondition.public_ip =
+                    Some(parse_public_ip_condition(text, path, &field, setting)?);
+            }
+            other => {
+                return Err(invalid(
+                    text,
+                    path,
+                    &field,
+                    item_span(setting),
+                    format!("unknown condition \"{other}\"; this build knows public_ip"),
+                ));
+            }
+        }
+    }
+
+    if precondition.public_ip.is_none() {
+        return Err(invalid(
+            text,
+            path,
+            "precondition",
+            item_span(item),
+            "expected a condition table such as `[precondition.public_ip]`",
+        ));
+    }
+
+    Ok(Some(precondition))
+}
+
+/// Reads `[precondition.public_ip]`: the addresses a refresh may run from, and
+/// optionally the echo endpoint that answers with the current one.
+fn parse_public_ip_condition(
+    text: &str,
+    path: &Path,
+    field: &str,
+    item: &Item,
+) -> Result<PublicIpConfig, ConfigError> {
+    let Some(table) = to_table(item) else {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "expected a table (`[precondition.public_ip]`)",
+        ));
+    };
+
+    let mut expect = None;
+    let mut via = None;
+    for (key, setting) in table.iter() {
+        let name = format!("{field}.{key}");
+        match key {
+            "expect" => expect = Some(addresses(text, path, &name, setting)?),
+            "via" => {
+                via = Some(required_str(
+                    text,
+                    path,
+                    &name,
+                    Some(setting),
+                    item_span(setting),
+                )?);
+            }
+            other => {
+                return Err(invalid(
+                    text,
+                    path,
+                    &name,
+                    item_span(setting),
+                    format!("unknown setting \"{other}\"; this condition reads expect and via"),
+                ));
+            }
+        }
+    }
+
+    let Some(expect) = expect else {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "missing `expect`; expected an IP address or an array of them",
+        ));
+    };
+
+    Ok(PublicIpConfig { expect, via })
+}
+
+/// Reads `public_ip.expect`: one address, or an array any member of which passes.
+///
+/// Exact addresses only. A dual-stack machine may answer with either family, so
+/// listing one address of each is the remedy rather than matching loosely.
+fn addresses(
+    text: &str,
+    path: &Path,
+    field: &str,
+    item: &Item,
+) -> Result<Vec<IpAddr>, ConfigError> {
+    if let Some(value) = item.as_str() {
+        return Ok(vec![ip(text, path, field, value, item_span(item))?]);
+    }
+
+    let Some(values) = item.as_array() else {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "expected an IP address or an array of them",
+        ));
+    };
+
+    if values.is_empty() {
+        return Err(invalid(
+            text,
+            path,
+            field,
+            item_span(item),
+            "must name at least one address",
+        ));
+    }
+
+    let mut expect = Vec::with_capacity(values.len());
+    for value in values.iter() {
+        let span = value.span().map(|span| (span.start, span.end));
+        let Some(address) = value.as_str() else {
+            return Err(invalid(text, path, field, span, "expected an IP address"));
+        };
+        expect.push(ip(text, path, field, address, span)?);
+    }
+
+    Ok(expect)
+}
+
+fn ip(
+    text: &str,
+    path: &Path,
+    field: &str,
+    address: &str,
+    span: Span,
+) -> Result<IpAddr, ConfigError> {
+    address.parse().map_err(|_| {
+        invalid(
+            text,
+            path,
+            field,
+            span,
+            format!("expected an IP address, such as 203.0.113.7; got \"{address}\""),
+        )
+    })
 }
 
 /// The modifiers Herdr understands before the key itself.
@@ -1386,17 +1574,23 @@ fn line_of(text: &str, offset: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::net::IpAddr;
     use std::path::Path;
 
-    use super::{load, parse};
+    use super::{load, parse, unknown_fields};
     use crate::config::{ProviderConfig, TabbarConfig};
     use crate::domain::CredentialKind;
+    use crate::precondition::PublicIpConfig;
 
     const PATH: &str = "/tmp/quorgi-test/config.toml";
     const PROVIDERS: &[&str] = &["codex"];
 
     fn config_path() -> &'static Path {
         Path::new(PATH)
+    }
+
+    fn address(text: &str) -> IpAddr {
+        text.parse().expect("an IP address")
     }
 
     #[test]
@@ -2246,5 +2440,137 @@ provider = "codex"
             "{}",
             error.detail
         );
+    }
+
+    #[test]
+    fn a_config_without_a_precondition_section_runs_every_refresh() {
+        let text = "[[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\n";
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+
+        assert_eq!(config.precondition, None);
+    }
+
+    #[test]
+    fn every_public_ip_condition_setting_is_read() {
+        let text = "[precondition.public_ip]\nexpect = \"203.0.113.7\"\nvia = \"http://192.168.1.10:8080/ip\"\n";
+
+        let config = parse(text, config_path(), PROVIDERS).expect("valid config");
+        let condition = config
+            .precondition
+            .expect("the section is configured")
+            .public_ip
+            .expect("public_ip is configured");
+
+        assert_eq!(condition.expect, [address("203.0.113.7")]);
+        assert_eq!(
+            condition.via.as_deref(),
+            Some("http://192.168.1.10:8080/ip")
+        );
+    }
+
+    #[test]
+    fn expect_accepts_one_address_or_a_list_of_them() {
+        let single = "[precondition.public_ip]\nexpect = \"203.0.113.7\"\n";
+        let listed = "[precondition.public_ip]\nexpect = [\"203.0.113.7\", \"2001:db8::1\"]\n";
+
+        let single = parse(single, config_path(), PROVIDERS).expect("one address");
+        let listed = parse(listed, config_path(), PROVIDERS).expect("a list");
+
+        assert_eq!(
+            single.precondition.expect("configured").public_ip,
+            Some(PublicIpConfig {
+                expect: vec![address("203.0.113.7")],
+                via: None,
+            })
+        );
+        assert_eq!(
+            listed.precondition.expect("configured").public_ip,
+            Some(PublicIpConfig {
+                expect: vec![address("203.0.113.7"), address("2001:db8::1")],
+                via: None,
+            })
+        );
+    }
+
+    #[test]
+    fn an_unknown_precondition_condition_names_the_field_and_the_line() {
+        let text = "[precondition.time_window]\nfrom = \"09:00\"\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("unknown condition");
+
+        assert_eq!(error.field, "precondition.time_window");
+        assert_eq!(error.line, 1);
+        assert!(error.detail.contains("public_ip"), "{}", error.detail);
+    }
+
+    #[test]
+    fn an_unknown_public_ip_setting_names_the_field_and_the_line() {
+        let text = "[precondition.public_ip]\nexpect = \"203.0.113.7\"\nendpoint = \"http://192.168.1.10/ip\"\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("unknown setting");
+
+        assert_eq!(error.field, "precondition.public_ip.endpoint");
+        assert_eq!(error.line, 3);
+        assert!(
+            error.detail.contains("expect") && error.detail.contains("via"),
+            "the message lists the settings this build knows: {}",
+            error.detail
+        );
+    }
+
+    #[test]
+    fn a_malformed_address_is_rejected_at_its_own_line() {
+        let single = "[precondition.public_ip]\nexpect = \"203.0.113.700\"\n";
+        let error = parse(single, config_path(), PROVIDERS).expect_err("not an address");
+        assert_eq!(error.field, "precondition.public_ip.expect");
+        assert_eq!(error.line, 2);
+        assert!(
+            error.detail.contains("203.0.113.700"),
+            "the message names the value that failed to parse: {}",
+            error.detail
+        );
+
+        let listed =
+            "[precondition.public_ip]\nexpect = [\n  \"203.0.113.7\",\n  \"not an address\",\n]\n";
+        let error = parse(listed, config_path(), PROVIDERS).expect_err("one bad member");
+        assert_eq!(error.field, "precondition.public_ip.expect");
+        assert_eq!(error.line, 4);
+    }
+
+    #[test]
+    fn a_public_ip_condition_needs_an_address_to_compare_with() {
+        let missing = "[precondition.public_ip]\nvia = \"http://192.168.1.10/ip\"\n";
+        let error = parse(missing, config_path(), PROVIDERS).expect_err("no expect");
+        assert_eq!(error.field, "precondition.public_ip");
+        assert!(error.detail.contains("expect"), "{}", error.detail);
+
+        let empty = "[precondition.public_ip]\nexpect = []\n";
+        let error = parse(empty, config_path(), PROVIDERS).expect_err("an empty list");
+        assert_eq!(error.field, "precondition.public_ip.expect");
+        assert_eq!(error.line, 2);
+    }
+
+    #[test]
+    fn a_precondition_section_that_guards_nothing_is_rejected() {
+        let text = "[precondition]\n";
+
+        let error = parse(text, config_path(), PROVIDERS).expect_err("no condition");
+
+        assert_eq!(error.field, "precondition");
+        assert!(
+            error.detail.contains("public_ip"),
+            "the message names the condition this build knows: {}",
+            error.detail
+        );
+    }
+
+    #[test]
+    fn a_precondition_section_is_not_an_unknown_field() {
+        let text = "[precondition.public_ip]\nexpect = \"203.0.113.7\"\n";
+
+        let unknown = unknown_fields(text, PROVIDERS, |_| &[]);
+
+        assert!(unknown.is_empty(), "{unknown:?}");
     }
 }
