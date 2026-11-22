@@ -55,7 +55,7 @@ use std::collections::BTreeMap;
 use std::io::{self, IsTerminal};
 use std::process::ExitCode;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
@@ -197,6 +197,11 @@ pub struct View<'a> {
     /// and the renderer clamps it to what the frame can hold: a resize may leave it
     /// past the end, and every frame must still draw.
     pub scroll: usize,
+    /// What the mascot is doing in this frame. The pane derives it from its
+    /// own age — [`art::pose_after`] — so the corgi rises when the popup opens
+    /// and then lives there, blinking, perking an ear, stepping a paw; every
+    /// pose takes the banner's full height, so nothing below it ever moves.
+    pub pose: art::Pose,
 }
 
 /// The whole frame: one ledger from the top, the footer on the last line.
@@ -467,6 +472,7 @@ pub fn popup_height(environment: &App, colour: bool) -> Option<usize> {
         spinner_frame: 0,
         notice: None,
         scroll: 0,
+        pose: art::Pose::Idle(art::Idle::Rest),
     };
 
     let cells = match environment.config.pane.width.as_ref() {
@@ -625,7 +631,7 @@ pub fn draw(frame: &mut Frame<'_>, view: &View<'_>) {
 /// the ledger in the rows that are left.
 fn compose(view: &View<'_>, width: u16, height: u16, colour: bool) -> Vec<Line<'static>> {
     let rows = mascot(width as usize, height as usize, colour);
-    let mut lines = banner(width as usize, rows);
+    let mut lines = banner(width as usize, rows, view.pose);
     lines.extend(render(view, width, drawn_height(width, height, colour)));
     lines
 }
@@ -661,9 +667,11 @@ fn mascot(width: usize, height: usize, colour: bool) -> usize {
     }
 }
 
-/// The banner itself: the drawing in the ledger's own column, and the blank row
-/// under it. Empty when [`mascot`] said the frame has no room.
-fn banner(width: usize, rows: usize) -> Vec<Line<'static>> {
+/// The banner itself: the drawing in the ledger's own column, in the pose it is
+/// in, and the blank row under it. Empty when [`mascot`] said the frame has no
+/// room. Rise and idle alike take the banner's full height, so the ledger
+/// under it never moves while the corgi arrives or fidgets.
+fn banner(width: usize, rows: usize, pose: art::Pose) -> Vec<Line<'static>> {
     if rows == 0 {
         return Vec::new();
     }
@@ -671,7 +679,7 @@ fn banner(width: usize, rows: usize) -> Vec<Line<'static>> {
     // Centred in the frame, which is the column the ledger or the cards are
     // centred on: the corgi sits over the middle of the table, not over its names.
     let inset = width.saturating_sub(art::COLUMNS as usize) / 2;
-    let Some(drawn) = art::banner(width as u16) else {
+    let Some(drawn) = art::banner_at(width as u16, pose) else {
         return Vec::new();
     };
 
@@ -2720,9 +2728,14 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
     // its completion and a resize all leave it where the person put it, and the
     // renderer clamps it to whatever the new frame can hold.
     let mut scroll = 0usize;
+    // The clock the mascot counts from: the rise when the popup opens, then
+    // the idle script — the same poses, the same shared pace, as the streamed
+    // report plays its entrance.
+    let started = Instant::now();
 
     loop {
         let now = Timestamp::now();
+        let pose = art::pose_after(started.elapsed());
         let snapshots = environment.snapshots(&accounts.iter().collect::<Vec<_>>());
         let entries = entries_for(environment, &accounts, &snapshots, false);
 
@@ -2735,6 +2748,7 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
             spinner_frame,
             notice: notice.as_deref(),
             scroll,
+            pose,
         };
 
         screen.terminal.draw(|frame| draw(frame, &view))?;
@@ -2769,7 +2783,16 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
             notice = result;
         }
 
-        if event::poll(TICK)? {
+        // While the mascot is still rising the loop wakes at the rise's own
+        // pace, so its bands land as one motion; once it has arrived the
+        // spinner's quarter-second tick is fine, for every idle hold is at
+        // least half a second and cannot fall between two frames.
+        let wait = if matches!(pose, art::Pose::Rising(_)) {
+            art::RISE_STEP
+        } else {
+            TICK
+        };
+        if event::poll(wait)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break,
@@ -3016,6 +3039,19 @@ mod tests {
             spinner_frame: 0,
             notice: None,
             scroll: 0,
+            pose: art::Pose::Idle(art::Idle::Rest),
+        }
+    }
+
+    /// The same view with the mascot in another frame of its life.
+    fn posed_pane<'a>(
+        entries: &'a [Entry<'a>],
+        display: &'a DisplayConfig,
+        pose: art::Pose,
+    ) -> View<'a> {
+        View {
+            pose,
+            ..pane(entries, display)
         }
     }
 
@@ -4947,6 +4983,104 @@ mod tests {
     }
 
     #[test]
+    fn the_banner_rises_in_place_over_the_ledger() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        let (width, height) = (110u16, 40u16);
+        let full = bannered(&pane(&entries, &display), width, height);
+        assert_eq!(full.len(), height as usize);
+
+        for risen in 0..=art::ROWS {
+            let part = bannered(
+                &posed_pane(&entries, &display, art::Pose::Rising(risen)),
+                width,
+                height,
+            );
+
+            assert_eq!(part.len(), height as usize, "the frame keeps its height");
+            assert_eq!(
+                part[MASCOT_ROWS..].join("\n"),
+                full[MASCOT_ROWS..].join("\n"),
+                "the ledger under a rising banner is the one under a risen one"
+            );
+            assert_eq!(
+                part[MASCOT_ROWS - 1].trim(),
+                "",
+                "the blank row before the ledger never moves"
+            );
+
+            // The rows above the risen bands are blank, and the risen bands are
+            // the drawing's own top bands, centred where the full banner centres.
+            let blank = MASCOT_ROWS - 1 - risen as usize;
+            for row in &part[..blank] {
+                assert!(row.trim().is_empty(), "blank above the rise: {row:?}");
+            }
+            let own: Vec<String> = art::banner_at(art::COLUMNS, art::Pose::Rising(risen))
+                .expect("the drawing at this step")
+                .iter()
+                .map(|line| {
+                    let inset = width as usize / 2 - art::COLUMNS as usize / 2;
+                    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+                    format!("{}{}", " ".repeat(inset), text)
+                })
+                .collect();
+            let bands: Vec<String> = part[blank..MASCOT_ROWS - 1]
+                .iter()
+                .map(|row| row.trim_end().to_string())
+                .collect();
+            let own: Vec<String> = own[blank..]
+                .iter()
+                .map(|row| row.trim_end().to_string())
+                .collect();
+            assert_eq!(
+                bands.join("\n"),
+                own.join("\n"),
+                "the risen bands are the drawing's own, centred"
+            );
+        }
+    }
+
+    #[test]
+    fn the_banner_fidgets_in_place_over_the_ledger() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        let (width, height) = (110u16, 40u16);
+        let rest = bannered(&pane(&entries, &display), width, height);
+
+        for pose in [art::Idle::Blink, art::Idle::Ear, art::Idle::Paw] {
+            let part = bannered(
+                &posed_pane(&entries, &display, art::Pose::Idle(pose)),
+                width,
+                height,
+            );
+
+            assert_eq!(
+                part.len(),
+                height as usize,
+                "{pose:?} keeps the frame height"
+            );
+            assert_eq!(
+                part[MASCOT_ROWS..].join("\n"),
+                rest[MASCOT_ROWS..].join("\n"),
+                "{pose:?}: the ledger never moves under a fidgeting mascot"
+            );
+            assert_eq!(
+                part[MASCOT_ROWS - 1].trim(),
+                "",
+                "{pose:?}: the blank row before the ledger stays"
+            );
+            assert!(
+                part[..MASCOT_ROWS - 1] != rest[..MASCOT_ROWS - 1],
+                "{pose:?} is visible in the banner"
+            );
+        }
+    }
+
+    #[test]
     fn the_banner_is_centred_over_the_ledger_it_crowns() {
         let fixtures = six_accounts();
         let entries = entries_of(&fixtures);
@@ -4991,7 +5125,7 @@ mod tests {
 
             // How far into its own grid the drawing's first ink sits, taken from the
             // drawing itself rather than from a number written down here.
-            let own: String = art::banner(width as u16)
+            let own: String = art::banner_at(width as u16, art::Pose::Idle(art::Idle::Rest))
                 .expect("room for the drawing")
                 .remove(0)
                 .spans

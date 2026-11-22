@@ -871,6 +871,7 @@ mod tests {
             spinner_frame: 0,
             notice: None,
             scroll: 0,
+            pose: crate::art::Pose::Idle(crate::art::Idle::Rest),
         }
     }
 

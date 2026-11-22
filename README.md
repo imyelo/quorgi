@@ -76,6 +76,8 @@ updated 53s ago
 
 The corgi above the ledger is the logo in half blocks, in the logo's own colours. It is a signature, not data: it needs a colour terminal at least 22 columns wide and 12 rows tall, a terminal that says no to colour or has less room gets the ledger alone, and the ledger never moves to make room for it.
 
+When `get` or `refresh` streams its frames in such a terminal, and when the popup opens, the corgi rises into place over the ledger — the ears clear the edge first, the paws land last — one band every tenth of a second on a clock both surfaces share, each step replacing the one before it in place. The stream's corgi blinks once after arriving, and the popup's keeps living there: it blinks, perks an ear, and steps a paw on a fixed six-and-a-half-second script, every action held at least half a second so the quarter-second redraw never misses one. The scrollback still keeps exactly one frame, and the ledger below stands still through all of it: rise and idle alike happen inside the banner's own height, above the blank line that always separates it from the table.
+
 One row per window. The lines under an account carry its plan and reset cards, the rightmost column marks an account with a state to report (`*`), and the footer says how old the oldest snapshot is. On a pipe the same data prints one window per line as `label  window  percent  countdown`, with no frame and no colour.
 
 ## Put it in a tab bar
@@ -95,7 +97,7 @@ quorgi pane     # the popup body; falls back to the text ledger on a pipe
 quorgi open     # ask Herdr to open the popup at the height its data needs
 ```
 
-The popup draws the same corgi above the same ledger, and asks Herdr for the rows it takes: the height `open` measures is the frame `pane` will draw, banner included, so the accounts lose nothing to the mascot.
+The popup draws the same corgi above the same ledger, and asks Herdr for the rows it takes: the height `open` measures is the frame `pane` will draw, banner included, so the accounts lose nothing to the mascot. The corgi rises when the popup opens and then lives there — blinking, perking an ear, stepping a paw — and no pose it strikes changes the banner's height, so the measured frame is the frame it draws.
 
 ## Commands
 

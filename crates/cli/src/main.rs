@@ -41,6 +41,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use jiff::Timestamp;
 use ratatui::text::Line;
@@ -1226,6 +1227,7 @@ fn ledger_for_terminal(
         spinner_frame: 0,
         notice: None,
         scroll: 0,
+        pose: art::Pose::Idle(art::Idle::Rest),
     };
 
     // The mascot answers the terminal's colour question itself: its eyes and
@@ -1244,13 +1246,14 @@ fn ledger_for_terminal(
 ///
 /// The mascot is a signature, not data, so it never pushes the ledger out of
 /// the way: a terminal too narrow for it, or too short for it and a readable
-/// ledger, gets the ledger alone.
+/// ledger, gets the ledger alone. How much of it has risen is the view's own
+/// [`pane::View::pose`].
 fn frame(view: &pane::View<'_>, columns: u16, rows: u16, colour: bool) -> Vec<Line<'static>> {
     let mut lines = ledger::lines(view, columns);
 
     // The mascot is colour art: a terminal that says no to colour gets the
     // ledger alone rather than half blocks with nothing to say.
-    if colour && let Some(mascot) = art::lines(columns, rows) {
+    if colour && let Some(mascot) = art::lines_at(columns, rows, view.pose) {
         let height = mascot.len();
         lines.splice(0..0, mascot);
         lines.insert(height, Line::raw(""));
@@ -1258,6 +1261,21 @@ fn frame(view: &pane::View<'_>, columns: u16, rows: u16, colour: bool) -> Vec<Li
 
     lines
 }
+
+/// Whether the mascot will rise over the ledger when the stream opens: the
+/// colour and the room [`art::lines`] already asks for. A terminal that gets no
+/// mascot gets no wait for one either.
+fn rising(colour: bool, columns: u16, rows: u16) -> bool {
+    colour && art::lines(columns, rows).is_some()
+}
+
+/// How long the settled corgi holds still in the stream before it blinks once
+/// for the road: long enough to read as "it lives here", short enough that the
+/// asking is not kept waiting.
+const BLINK_AFTER: Duration = Duration::from_millis(300);
+
+/// How long that one blink stays closed.
+const BLINK_HOLD: Duration = Duration::from_millis(250);
 
 /// Whether escape codes are welcome: `NO_COLOR` set to anything non-empty, or a
 /// `TERM` of `dumb`, are the two standard ways a terminal says no.
@@ -1364,7 +1382,53 @@ fn stream(
     let mut reports: Vec<Report> = Vec::new();
     let mut buffered: Vec<String> = Vec::new();
 
-    draw_streamed(&mut redraw, &accounts, &reports, environment, false);
+    // The mascot's entrance plays over the first, cached frame: the rise —
+    // the ears clear the ledger's edge, the head follows, the paws land — and
+    // one blink once it is up, because a dog that has just arrived looks
+    // around. Every step replaces the one before it in place, so the
+    // scrollback keeps exactly one frame, and a terminal that shows no mascot
+    // skips the show and its wait.
+    if rising(redraw.colour, width, rows) {
+        for step in 1..art::ROWS {
+            draw_streamed(
+                &mut redraw,
+                &accounts,
+                &reports,
+                environment,
+                false,
+                art::Pose::Rising(step),
+            );
+            std::thread::sleep(art::RISE_STEP);
+        }
+
+        draw_streamed(
+            &mut redraw,
+            &accounts,
+            &reports,
+            environment,
+            false,
+            art::Pose::Idle(art::Idle::Rest),
+        );
+        std::thread::sleep(BLINK_AFTER);
+        draw_streamed(
+            &mut redraw,
+            &accounts,
+            &reports,
+            environment,
+            false,
+            art::Pose::Idle(art::Idle::Blink),
+        );
+        std::thread::sleep(BLINK_HOLD);
+    } else {
+        draw_streamed(
+            &mut redraw,
+            &accounts,
+            &reports,
+            environment,
+            false,
+            art::Pose::Idle(art::Idle::Rest),
+        );
+    }
 
     let result = environment
         .query(
@@ -1375,7 +1439,14 @@ fn stream(
             &mut |report, lines| {
                 reports.push(report.clone());
                 buffered.extend(lines.iter().cloned());
-                draw_streamed(&mut redraw, &accounts, &reports, environment, false);
+                draw_streamed(
+                    &mut redraw,
+                    &accounts,
+                    &reports,
+                    environment,
+                    false,
+                    art::Pose::Idle(art::Idle::Rest),
+                );
             },
         )
         .map_err(|error| fail(&error.to_string()));
@@ -1383,7 +1454,14 @@ fn stream(
     // The asking is over: whatever never landed says `not refreshed yet`, never
     // `refreshing…`, and the diagnostics land below the final frame, where they
     // cannot cut a redraw in half.
-    draw_streamed(&mut redraw, &accounts, &reports, environment, true);
+    draw_streamed(
+        &mut redraw,
+        &accounts,
+        &reports,
+        environment,
+        true,
+        art::Pose::Idle(art::Idle::Rest),
+    );
     for line in buffered {
         eprintln!("{line}");
     }
@@ -1393,12 +1471,16 @@ fn stream(
 
 /// The frame as it stands mid-refresh: an account the loop has finished keeps its
 /// report, the rest show what the store holds and say they are being asked.
+///
+/// `pose` is what the mascot is doing in this frame; the steady state is the
+/// idle rest.
 fn draw_streamed(
     redraw: &mut Redraw,
     accounts: &[&Account],
     reports: &[Report],
     environment: &App,
     final_frame: bool,
+    pose: art::Pose,
 ) {
     let caches: Vec<Option<Snapshot>> = accounts
         .iter()
@@ -1446,6 +1528,7 @@ fn draw_streamed(
         spinner_frame: 0,
         notice: None,
         scroll: 0,
+        pose,
     };
     redraw.draw(&frame(&view, redraw.width, redraw.rows, redraw.colour));
 }
@@ -1558,6 +1641,7 @@ mod tests {
             spinner_frame: 0,
             notice: None,
             scroll: 0,
+            pose: art::Pose::Idle(art::Idle::Rest),
         };
 
         let roomy = ledger::plain(&frame(&view, 80, 40, true));
@@ -1590,5 +1674,59 @@ mod tests {
             bare.starts_with("PROVIDER"),
             "a terminal without colour gets the ledger alone: {bare:?}"
         );
+    }
+
+    #[test]
+    fn the_entrance_moves_only_the_mascot() {
+        let display = DisplayConfig::default();
+        let at = |risen: u16| pane::View {
+            entries: &[],
+            display: &display,
+            now: Timestamp::now(),
+            refreshing: false,
+            refresh_ready: true,
+            spinner_frame: 0,
+            notice: None,
+            scroll: 0,
+            pose: if risen == art::ROWS {
+                art::Pose::Idle(art::Idle::Rest)
+            } else {
+                art::Pose::Rising(risen)
+            },
+        };
+
+        let full = frame(&at(art::ROWS), 80, 40, true);
+        let below = art::ROWS as usize + 1; // the banner and its blank line
+
+        for risen in 0..=art::ROWS {
+            let part = frame(&at(risen), 80, 40, true);
+            assert_eq!(
+                part.len(),
+                full.len(),
+                "a rising mascot never changes the frame's height"
+            );
+            assert_eq!(
+                &part[below..],
+                &full[below..],
+                "the ledger never moves under a rising mascot"
+            );
+        }
+
+        // The last step of the rise is the frame itself, and the step before it
+        // still owes the top one band: the ears have not reached it.
+        assert_eq!(frame(&at(art::ROWS), 80, 40, true), full);
+        let almost = frame(&at(art::ROWS - 1), 80, 40, true);
+        assert!(
+            ledger::plain(&almost[..1]).trim().is_empty(),
+            "one step from the top, the row the ears will reach is still blank"
+        );
+    }
+
+    #[test]
+    fn the_rise_plays_only_where_the_mascot_can() {
+        assert!(rising(true, art::COLUMNS, art::ROWS + 1 + 6));
+        assert!(!rising(false, art::COLUMNS, 40), "no colour, no mascot");
+        assert!(!rising(true, art::COLUMNS - 1, 40), "too narrow");
+        assert!(!rising(true, art::COLUMNS, art::ROWS), "too short");
     }
 }
