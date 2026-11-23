@@ -4,7 +4,7 @@
 //! "please make an account". No function here writes a file, and the CLI turns a
 //! candidate into configuration only when a person runs `accounts add` (PRD §4.7).
 //!
-//! Three providers can answer in this build:
+//! Four providers can answer in this build:
 //!
 //! - **codex** enumerates `CODEX_HOME` and `~/.codex`, looks for `auth.json` in each,
 //!   canonicalises the path and keeps one candidate per distinct file. Canonicalising
@@ -17,6 +17,11 @@
 //! - **qianwen** reports one keychain candidate when the official CLI's `~/.qianwen`
 //!   directory exists. It does not read the keychain entry; the candidate names the
 //!   `qianwen-cli/cli_credentials` item for the user to confirm.
+//! - **pen** enumerates the two session files pen.dev writes under `~/.pencil`: the
+//!   desktop app's and the one `pen login` leaves behind. The `PEN_CLI_KEY`
+//!   environment variable is a third source the documentation names, but only the two
+//!   files are offered: a developer key is unproven against the endpoint this adapter
+//!   reads, and a candidate that cannot answer is worse than none.
 //!
 //! Every other registered provider answers [`Availability::Unsupported`], so the
 //! command says "not in this build" instead of staying silent.
@@ -37,7 +42,7 @@ use quorgi_core::redact::Redactor;
 
 use crate::common::{endpoint_url, lenient_text};
 use crate::http::{HttpClient, HttpError, HttpRequest, USER_AGENT};
-use crate::{codex, magpie, qianwen};
+use crate::{codex, magpie, pen, qianwen};
 
 /// Everything discovery can look at. Nothing here is used to write.
 pub struct Context<'a> {
@@ -90,6 +95,7 @@ pub fn discover(provider: &'static str, ctx: &Context<'_>) -> Report {
         codex::ID => codex_homes(ctx),
         magpie::ID => magpie_upstreams(ctx),
         qianwen::ID => qianwen_cli(ctx),
+        pen::ID => pen_sessions(ctx),
         _ => Report {
             provider,
             availability: Availability::Unsupported,
@@ -164,6 +170,54 @@ fn codex_id(home: &Path) -> String {
         codex::ID.to_string()
     } else {
         format!("{}-{slug}", codex::ID)
+    }
+}
+
+// --- pen ----------------------------------------------------------------------
+
+/// One candidate per session file pen.dev has written, desktop first.
+///
+/// The desktop file holds `{email, token, lastOnlineAt}`; the CLI's is documented only
+/// as a session token, so its field names are unverified here. Both are read, never
+/// written. The backend tells the two clients apart by which file the token came from,
+/// which is why they are two candidates and not one: the same account can be signed in
+/// twice, and a person who uses both clients should see both.
+fn pen_sessions(ctx: &Context<'_>) -> Report {
+    let Some(home) = ctx.home else {
+        return report(pen::ID, Vec::new());
+    };
+    let directory = home.join(".pencil");
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut candidates = Vec::new();
+
+    for file in ["session-desktop.json", "session-cli.json"] {
+        let Ok(canonical) = std::fs::canonicalize(directory.join(file)) else {
+            continue;
+        };
+        if !canonical.is_file() || !seen.insert(canonical.clone()) {
+            continue;
+        }
+
+        let source = canonical.display().to_string();
+        candidates.push(Candidate {
+            provider: pen::ID,
+            source: source.clone(),
+            suggested_id: pen_id(file),
+            credential_kind: CredentialKind::File,
+            credential_name: Some(source),
+            options: Vec::new(),
+        });
+    }
+
+    report(pen::ID, candidates)
+}
+
+/// `pen` for the desktop app's session, `pen-cli` for the one the CLI writes.
+fn pen_id(file: &str) -> String {
+    match file {
+        "session-cli.json" => format!("{}-cli", pen::ID),
+        _ => pen::ID.to_string(),
     }
 }
 

@@ -297,3 +297,80 @@ fn a_plaintext_cli_file_carries_a_root_access_token_and_expiry() {
         Some("2026-12-01T00:00:00Z".parse().expect("timestamp"))
     );
 }
+
+#[test]
+fn a_session_file_that_spells_the_token_without_the_underscore_resolves() {
+    // pen.dev writes `{email, token, lastOnlineAt}`; the field is the same credential a
+    // root `access_token` states, spelled the way its own client spells it.
+    let directory = TempDir::new().expect("temp dir");
+    let path = directory.path().join("session-desktop.json");
+    std::fs::write(
+        &path,
+        r#"{"email":"someone@example.com","token":"pen-session-token","lastOnlineAt":0}"#,
+    )
+    .expect("write a session file");
+
+    let credential = CredentialRef {
+        kind: CredentialKind::File,
+        name: Some(path.display().to_string()),
+    };
+    let stored = read(&credential, Path::new("/nonexistent/secrets.toml")).expect("reads");
+
+    assert_eq!(stored.access_token.as_deref(), Some("pen-session-token"));
+    assert_eq!(
+        stored.expires_at, None,
+        "an opaque session states no expiry"
+    );
+}
+
+#[test]
+fn a_token_set_under_tokens_wins_over_a_root_token() {
+    // An OAuth file carries both spellings only by accident; the nested set is the
+    // documented shape and stays the one that answers.
+    let directory = TempDir::new().expect("temp dir");
+    let path = directory.path().join("auth.json");
+    std::fs::write(
+        &path,
+        r#"{"tokens":{"access_token":"nested-token"},"token":"root-token"}"#,
+    )
+    .expect("write an OAuth file");
+
+    let credential = CredentialRef {
+        kind: CredentialKind::File,
+        name: Some(path.display().to_string()),
+    };
+    let stored = read(&credential, Path::new("/nonexistent/secrets.toml")).expect("reads");
+
+    assert_eq!(stored.access_token.as_deref(), Some("nested-token"));
+}
+
+#[test]
+fn a_token_field_that_is_not_a_string_is_ignored_rather_than_fatal() {
+    // The field is read from many tools' files; one that happens to keep an object
+    // there must not cost the file its readable credential.
+    let directory = TempDir::new().expect("temp dir");
+    let path = directory.path().join("mixed.json");
+    std::fs::write(
+        &path,
+        r#"{"access_token":"plain-token","token":{"kind":"not-a-token"}}"#,
+    )
+    .expect("write a file with both spellings");
+
+    let credential = CredentialRef {
+        kind: CredentialKind::File,
+        name: Some(path.display().to_string()),
+    };
+    let stored = read(&credential, Path::new("/nonexistent/secrets.toml")).expect("reads");
+    assert_eq!(stored.access_token.as_deref(), Some("plain-token"));
+
+    // With nothing else to read, the file still parses: the complaint is the missing
+    // token, not an unreadable file.
+    std::fs::write(&path, r#"{"token":123}"#).expect("rewrite the file");
+    let failure = failure(&credential, Path::new("/nonexistent/secrets.toml"));
+    assert_eq!(failure.status, Status::Misconfigured);
+    assert!(
+        failure.message.contains("has no access token"),
+        "{}",
+        failure.message
+    );
+}

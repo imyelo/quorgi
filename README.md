@@ -7,7 +7,7 @@
 **How much of each AI subscription is left, when it resets, and what prepaid balance remains — one line in a tab bar, a popup panel, or JSON for scripts.**
 
 A local-first Rust CLI over the credentials your other tools already store.
-Eight providers, one snapshot per account, no daemon and no account to create.
+Nine providers, one snapshot per account, no daemon and no account to create.
 
 ```text
 CX 57% · GLM 81%
@@ -298,6 +298,7 @@ endpoint can be reached, the check fails closed — the query is held with
 | `magpie` | One upstream selected from a local [magpie](https://github.com/yetone/magpie) service. | None | The running service's upstream list |
 | `qianwen` | Qianwen Token Plan windows and pay-as-you-go balance, through the official CLI's console session. | `keychain` or `managed` | `~/.qianwen` |
 | `deepseek` | DeepSeek prepaid balance, per currency. No windows. | API key | — |
+| `pen` | pen.dev plan allowances for the personal organization: image generations, agent days, the hosted-model credit, and the plan name. | `file` pointing at a pen.dev session file | `~/.pencil` |
 
 Every provider accepts `options.base_url` for a mirror or a relay; `newapi` requires it, because it has no default host. `newapi` also takes `mode = "account" | "token"` and an optional `user_id`; `magpie` takes `upstream = "<provider>/<kind>"`.
 

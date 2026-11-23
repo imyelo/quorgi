@@ -1,0 +1,11 @@
+# A real capture, not a design example. Recorded from this machine while signed in to
+# the pen.dev desktop app, which is where the credential came from.
+synthetic = false
+recorded = true
+recorded_on = "2026-11-23"
+source = "live calls from this machine to https://api.pen.dev: usage.json from GET /usage/summary (200, plan label placeholder), upgrade.json from POST /public/upgrade-options with an empty body (200, same token), and the two 401 bodies from the same GET with no Authorization header and then with a deliberately invalid Bearer token."
+request_header = "Authorization: Bearer <desktop session token from ~/.pencil/session-desktop.json>"
+http_status = 200
+redaction = "the account's own workspace slug is replaced with someone in upgrade.json's upgradeUrl; the plan label, the renewal instant, the billing-period instants and the Stripe product and price ids are placeholders of the same shape; nothing else was rewritten. usage.json carries no email, account id or token, and the 401 body is the service's bare {\"message\":\"Unauthorized\"}."
+note = "usage.json is the paid plan as it actually answered: image_generations 0/350 and the inference credit 0/20 state numbers, while mcp_usage_days, premium_image_models and pen_inference say unlimited, and premium_image_models and pen_inference are binary. parallel_agents states 3, which is why a cap needs dropping by key rather than by shape. The free-plan shape is written in tests/pen.rs instead of this directory: it follows the published limits (5 agent days, 25 generations) rather than an account on this machine, and a directory that says synthetic = false must not hold an invented body."
+referenced_by = ["PEN-01", "PEN-02", "PEN-08"]

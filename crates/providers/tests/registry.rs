@@ -167,3 +167,72 @@ fn qianwen_discovery_is_empty_without_the_cli_directory() {
     );
     assert!(report.candidates.is_empty());
 }
+
+#[test]
+fn pen_discovery_offers_both_session_files_and_reads_neither() {
+    let home = tempfile::TempDir::new().expect("temp home");
+    let directory = home.path().join(".pencil");
+    std::fs::create_dir(&directory).expect("the pen.dev config directory");
+    std::fs::write(
+        directory.join("session-desktop.json"),
+        "{\"email\":\"a@b.c\",\"token\":\"x\"}",
+    )
+    .expect("the desktop session");
+    std::fs::write(
+        directory.join("session-cli.json"),
+        "{\"email\":\"a@b.c\",\"token\":\"y\"}",
+    )
+    .expect("the CLI session");
+    let replay = Replay::new(Vec::new());
+    let context = quorgi_providers::discover::Context {
+        http: &replay,
+        home: Some(home.path()),
+        codex_home: None,
+        magpie_base_url: "http://127.0.0.1:1",
+    };
+
+    let report = quorgi_providers::discover::discover(quorgi_providers::pen::ID, &context);
+
+    assert_eq!(
+        report.availability,
+        quorgi_providers::discover::Availability::Supported
+    );
+    let ids: Vec<&str> = report
+        .candidates
+        .iter()
+        .map(|candidate| candidate.suggested_id.as_str())
+        .collect();
+    // Two clients of one account: the backend tells them apart by which file the token
+    // came from, so discovery offers both rather than merging them.
+    assert_eq!(ids, vec!["pen", "pen-cli"]);
+    for candidate in &report.candidates {
+        assert_eq!(candidate.provider, "pen");
+        assert_eq!(
+            candidate.credential_kind,
+            quorgi_core::domain::CredentialKind::File
+        );
+        assert!(candidate.credential_name.is_some());
+    }
+    assert!(replay.requests().is_empty(), "discovery reads no secret");
+}
+
+#[test]
+fn pen_discovery_is_empty_without_a_session_file() {
+    let home = tempfile::TempDir::new().expect("temp home");
+    std::fs::create_dir(home.path().join(".pencil")).expect("the pen.dev config directory");
+    let replay = Replay::new(Vec::new());
+    let context = quorgi_providers::discover::Context {
+        http: &replay,
+        home: Some(home.path()),
+        codex_home: None,
+        magpie_base_url: "http://127.0.0.1:1",
+    };
+
+    let report = quorgi_providers::discover::discover(quorgi_providers::pen::ID, &context);
+
+    assert_eq!(
+        report.availability,
+        quorgi_providers::discover::Availability::Supported
+    );
+    assert!(report.candidates.is_empty());
+}

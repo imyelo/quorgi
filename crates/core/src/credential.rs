@@ -151,6 +151,10 @@ fn read_file(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
     let access_token = tokens
         .access_token
         .or(file.access_token)
+        .or_else(|| {
+            file.token
+                .and_then(|value| value.as_str().map(str::to_string))
+        })
         .filter(|token| !token.trim().is_empty())
         .ok_or_else(|| {
             Failure::misconfigured(format!("credential file {path} has no access token"))
@@ -575,6 +579,10 @@ struct AuthFile {
     tokens: Option<AuthTokens>,
     /// The qianwen CLI's plaintext fallback writes the token at the root.
     access_token: Option<String>,
+    /// Some tools spell the same credential `token`: pen.dev's session file is
+    /// `{email, token, lastOnlineAt}`. Read as a value so that a file carrying an
+    /// object or a number under that name still parses — only a string is a token.
+    token: Option<serde_json::Value>,
     account_id: Option<String>,
     expires_at: Option<String>,
 }

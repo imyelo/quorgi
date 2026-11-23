@@ -93,7 +93,8 @@ registry!(
     newapi,
     magpie,
     qianwen,
-    deepseek => "DS"
+    deepseek => "DS",
+    pen => "PEN"
 );
 
 /// The registry entry for one id, if this build registers it.
@@ -185,6 +186,7 @@ pub mod magpie;
 pub mod minimax;
 pub mod newapi;
 pub mod opencode_go;
+pub mod pen;
 pub mod pubip;
 pub mod qianwen;
 pub mod zai;
@@ -204,6 +206,7 @@ mod tests {
         "magpie",
         "qianwen",
         "deepseek",
+        "pen",
     ];
 
     #[test]
