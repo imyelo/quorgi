@@ -160,6 +160,20 @@ const TICK: Duration = Duration::from_millis(250);
 /// as it turns; [`next_frame`] relies on the length, not on the glyphs.
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
+/// Add a wait to the spinner's own clock and say whether a whole [`TICK`] has
+/// passed, carrying the leftover. A wake-up that came early — because the
+/// mascot changed pose — must not turn the spinner, and a clock that is close
+/// to a tick still gets its tick from a short wait.
+fn ticked(since_tick: &mut Duration, waited: Duration) -> bool {
+    *since_tick += waited;
+    if *since_tick >= TICK {
+        *since_tick -= TICK;
+        true
+    } else {
+        false
+    }
+}
+
 /// One account as the renderer sees it: the caller has already chosen the accounts
 /// and their order, and read their snapshots.
 #[derive(Debug, Clone, Copy)]
@@ -198,9 +212,10 @@ pub struct View<'a> {
     /// past the end, and every frame must still draw.
     pub scroll: usize,
     /// What the mascot is doing in this frame. The pane derives it from its
-    /// own age — [`art::pose_after`] — so the corgi rises when the popup opens
-    /// and then lives there, blinking, perking an ear, stepping a paw; every
-    /// pose takes the banner's full height, so nothing below it ever moves.
+    /// own age — [`art::Life::pose_after`] — so the corgi comes over the edge
+    /// when the popup opens and then lives there, blinking, perking an ear,
+    /// stepping a paw; every pose takes the banner's full height, so nothing
+    /// below it ever moves.
     pub pose: art::Pose,
 }
 
@@ -669,7 +684,7 @@ fn mascot(width: usize, height: usize, colour: bool) -> usize {
 
 /// The banner itself: the drawing in the ledger's own column, in the pose it is
 /// in, and the blank row under it. Empty when [`mascot`] said the frame has no
-/// room. Rise and idle alike take the banner's full height, so the ledger
+/// room. Entrance and idle alike take the banner's full height, so the ledger
 /// under it never moves while the corgi arrives or fidgets.
 fn banner(width: usize, rows: usize, pose: art::Pose) -> Vec<Line<'static>> {
     if rows == 0 {
@@ -2728,14 +2743,18 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
     // its completion and a resize all leave it where the person put it, and the
     // renderer clamps it to whatever the new frame can hold.
     let mut scroll = 0usize;
-    // The clock the mascot counts from: the rise when the popup opens, then
-    // the idle script — the same poses, the same shared pace, as the streamed
-    // report plays its entrance.
+    // The clock the mascot counts from: when the popup opens, the entrance
+    // plays and then its own idle life runs — the same drawings the streamed
+    // report plays, but with the dog's own timing rather than a fixed script.
     let started = Instant::now();
+    let mut life = art::Life::new();
+    // What the spinner has waited towards its next turn, so a wake-up for a
+    // pose boundary does not count as a full tick.
+    let mut since_tick = Duration::ZERO;
 
     loop {
         let now = Timestamp::now();
-        let pose = art::pose_after(started.elapsed());
+        let (pose, left) = life.pose_after(started.elapsed());
         let snapshots = environment.snapshots(&accounts.iter().collect::<Vec<_>>());
         let entries = entries_for(environment, &accounts, &snapshots, false);
 
@@ -2783,15 +2802,10 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
             notice = result;
         }
 
-        // While the mascot is still rising the loop wakes at the rise's own
-        // pace, so its bands land as one motion; once it has arrived the
-        // spinner's quarter-second tick is fine, for every idle hold is at
-        // least half a second and cannot fall between two frames.
-        let wait = if matches!(pose, art::Pose::Rising(_)) {
-            art::RISE_STEP
-        } else {
-            TICK
-        };
+        // The loop wakes when the mascot changes pose, or on the spinner's
+        // quarter-second tick if that comes first, so every hold — even a
+        // 60 ms entrance frame — lands as its own drawing.
+        let wait = TICK.min(left);
         if event::poll(wait)? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
@@ -2840,7 +2854,7 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
                 // key cannot spin the glyph faster than the clock does.
                 _ => {}
             }
-        } else {
+        } else if ticked(&mut since_tick, wait) {
             spinner_frame = next_frame(spinner_frame);
         }
     }
@@ -4983,7 +4997,7 @@ mod tests {
     }
 
     #[test]
-    fn the_banner_rises_in_place_over_the_ledger() {
+    fn the_banner_enters_in_place_over_the_ledger() {
         let fixtures = six_accounts();
         let entries = entries_of(&fixtures);
         let display = DisplayConfig::default();
@@ -4992,52 +5006,56 @@ mod tests {
         let full = bannered(&pane(&entries, &display), width, height);
         assert_eq!(full.len(), height as usize);
 
-        for risen in 0..=art::ROWS {
-            let part = bannered(
-                &posed_pane(&entries, &display, art::Pose::Rising(risen)),
-                width,
-                height,
-            );
+        // The drawing's own lines, centred where the banner puts them.
+        let centred = |pose: art::Pose| -> Vec<String> {
+            let inset = width as usize / 2 - art::COLUMNS as usize / 2;
+            art::banner_at(art::COLUMNS, pose)
+                .expect("the drawing at this pose")
+                .iter()
+                .map(|line| {
+                    let text: String = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    format!("{}{}", " ".repeat(inset), text)
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        };
 
-            assert_eq!(part.len(), height as usize, "the frame keeps its height");
+        for pose in art::ENTRANCE
+            .iter()
+            .map(|(pose, _)| *pose)
+            .chain(std::iter::once(art::Pose::Idle(art::Idle::Rest)))
+        {
+            let part = bannered(&posed_pane(&entries, &display, pose), width, height);
+
+            assert_eq!(
+                part.len(),
+                height as usize,
+                "{pose:?} keeps the frame height"
+            );
             assert_eq!(
                 part[MASCOT_ROWS..].join("\n"),
                 full[MASCOT_ROWS..].join("\n"),
-                "the ledger under a rising banner is the one under a risen one"
+                "{pose:?}: the ledger never moves under the mascot"
             );
             assert_eq!(
                 part[MASCOT_ROWS - 1].trim(),
                 "",
-                "the blank row before the ledger never moves"
+                "{pose:?}: the blank row before the ledger never moves"
             );
 
-            // The rows above the risen bands are blank, and the risen bands are
-            // the drawing's own top bands, centred where the full banner centres.
-            let blank = MASCOT_ROWS - 1 - risen as usize;
-            for row in &part[..blank] {
-                assert!(row.trim().is_empty(), "blank above the rise: {row:?}");
-            }
-            let own: Vec<String> = art::banner_at(art::COLUMNS, art::Pose::Rising(risen))
-                .expect("the drawing at this step")
-                .iter()
-                .map(|line| {
-                    let inset = width as usize / 2 - art::COLUMNS as usize / 2;
-                    let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                    format!("{}{}", " ".repeat(inset), text)
-                })
-                .collect();
-            let bands: Vec<String> = part[blank..MASCOT_ROWS - 1]
-                .iter()
-                .map(|row| row.trim_end().to_string())
-                .collect();
-            let own: Vec<String> = own[blank..]
+            let banner: Vec<String> = part[..MASCOT_ROWS - 1]
                 .iter()
                 .map(|row| row.trim_end().to_string())
                 .collect();
             assert_eq!(
-                bands.join("\n"),
-                own.join("\n"),
-                "the risen bands are the drawing's own, centred"
+                banner.join("\n"),
+                centred(pose).join("\n"),
+                "{pose:?}: the banner is the drawing itself, centred"
             );
         }
     }
@@ -5051,33 +5069,58 @@ mod tests {
         let (width, height) = (110u16, 40u16);
         let rest = bannered(&pane(&entries, &display), width, height);
 
-        for pose in [art::Idle::Blink, art::Idle::Ear, art::Idle::Paw] {
-            let part = bannered(
-                &posed_pane(&entries, &display, art::Pose::Idle(pose)),
-                width,
-                height,
-            );
+        let actions = [
+            art::Idle::Blink,
+            art::Idle::Ear(art::Side::Left),
+            art::Idle::Ear(art::Side::Right),
+            art::Idle::Paw(art::Side::Left),
+            art::Idle::Paw(art::Side::Right),
+        ];
+        for action in actions {
+            let pose = art::Pose::Idle(action);
+            let part = bannered(&posed_pane(&entries, &display, pose), width, height);
 
             assert_eq!(
                 part.len(),
                 height as usize,
-                "{pose:?} keeps the frame height"
+                "{action:?} keeps the frame height"
             );
             assert_eq!(
                 part[MASCOT_ROWS..].join("\n"),
                 rest[MASCOT_ROWS..].join("\n"),
-                "{pose:?}: the ledger never moves under a fidgeting mascot"
+                "{action:?}: the ledger never moves under a fidgeting mascot"
             );
             assert_eq!(
                 part[MASCOT_ROWS - 1].trim(),
                 "",
-                "{pose:?}: the blank row before the ledger stays"
+                "{action:?}: the blank row before the ledger stays"
             );
             assert!(
                 part[..MASCOT_ROWS - 1] != rest[..MASCOT_ROWS - 1],
-                "{pose:?} is visible in the banner"
+                "{action:?} is visible in the banner"
             );
         }
+    }
+
+    #[test]
+    fn the_spinner_waits_for_a_whole_tick() {
+        let mut since = Duration::ZERO;
+
+        assert!(!ticked(&mut since, Duration::from_millis(60)));
+        assert!(!ticked(&mut since, Duration::from_millis(70)));
+        assert!(!ticked(&mut since, Duration::from_millis(80)));
+
+        assert!(ticked(&mut since, Duration::from_millis(80)));
+        assert_eq!(
+            since,
+            Duration::from_millis(40),
+            "the spinner keeps its leftover"
+        );
+
+        assert!(
+            ticked(&mut since, Duration::from_millis(250)),
+            "a full tick always turns it"
+        );
     }
 
     #[test]

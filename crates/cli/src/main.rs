@@ -41,7 +41,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
 use ratatui::text::Line;
@@ -1246,7 +1246,7 @@ fn ledger_for_terminal(
 ///
 /// The mascot is a signature, not data, so it never pushes the ledger out of
 /// the way: a terminal too narrow for it, or too short for it and a readable
-/// ledger, gets the ledger alone. How much of it has risen is the view's own
+/// ledger, gets the ledger alone. Which pose it is in is the view's own
 /// [`pane::View::pose`].
 fn frame(view: &pane::View<'_>, columns: u16, rows: u16, colour: bool) -> Vec<Line<'static>> {
     let mut lines = ledger::lines(view, columns);
@@ -1262,10 +1262,10 @@ fn frame(view: &pane::View<'_>, columns: u16, rows: u16, colour: bool) -> Vec<Li
     lines
 }
 
-/// Whether the mascot will rise over the ledger when the stream opens: the
+/// Whether the mascot will come over the ledger when the stream opens: the
 /// colour and the room [`art::lines`] already asks for. A terminal that gets no
 /// mascot gets no wait for one either.
-fn rising(colour: bool, columns: u16, rows: u16) -> bool {
+fn entering(colour: bool, columns: u16, rows: u16) -> bool {
     colour && art::lines(columns, rows).is_some()
 }
 
@@ -1274,8 +1274,9 @@ fn rising(colour: bool, columns: u16, rows: u16) -> bool {
 /// asking is not kept waiting.
 const BLINK_AFTER: Duration = Duration::from_millis(300);
 
-/// How long that one blink stays closed.
-const BLINK_HOLD: Duration = Duration::from_millis(250);
+/// How long that one blink stays closed: the middle of the idle's blink, since
+/// the stream draws its one blink on a fixed clock rather than at random.
+const BLINK_HOLD: Duration = Duration::from_millis(140);
 
 /// Whether escape codes are welcome: `NO_COLOR` set to anything non-empty, or a
 /// `TERM` of `dumb`, are the two standard ways a terminal says no.
@@ -1382,23 +1383,20 @@ fn stream(
     let mut reports: Vec<Report> = Vec::new();
     let mut buffered: Vec<String> = Vec::new();
 
-    // The mascot's entrance plays over the first, cached frame: the rise —
-    // the ears clear the ledger's edge, the head follows, the paws land — and
-    // one blink once it is up, because a dog that has just arrived looks
-    // around. Every step replaces the one before it in place, so the
-    // scrollback keeps exactly one frame, and a terminal that shows no mascot
-    // skips the show and its wait.
-    if rising(redraw.colour, width, rows) {
-        for step in 1..art::ROWS {
-            draw_streamed(
-                &mut redraw,
-                &accounts,
-                &reports,
-                environment,
-                false,
-                art::Pose::Rising(step),
-            );
-            std::thread::sleep(art::RISE_STEP);
+    // The mascot's entrance plays over the first, cached frame: the paws hook
+    // over the ledger's edge, the left a beat before the right, then the head
+    // rises between them — and one blink once it is up, because a dog that has
+    // just arrived looks around. Every frame replaces the one before it in
+    // place, so the scrollback keeps exactly one frame, and a terminal that
+    // shows no mascot skips the show and its wait.
+    if entering(redraw.colour, width, rows) {
+        // Each frame is due at its own instant on one clock, so the time a
+        // frame takes to draw is not added to the hold after it.
+        let mut due = Instant::now();
+        for (pose, hold) in art::ENTRANCE {
+            draw_streamed(&mut redraw, &accounts, &reports, environment, false, pose);
+            due += hold;
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
 
         draw_streamed(
@@ -1679,7 +1677,7 @@ mod tests {
     #[test]
     fn the_entrance_moves_only_the_mascot() {
         let display = DisplayConfig::default();
-        let at = |risen: u16| pane::View {
+        let at = |pose: art::Pose| pane::View {
             entries: &[],
             display: &display,
             now: Timestamp::now(),
@@ -1688,45 +1686,51 @@ mod tests {
             spinner_frame: 0,
             notice: None,
             scroll: 0,
-            pose: if risen == art::ROWS {
-                art::Pose::Idle(art::Idle::Rest)
-            } else {
-                art::Pose::Rising(risen)
-            },
+            pose,
         };
 
-        let full = frame(&at(art::ROWS), 80, 40, true);
+        let rest = art::Pose::Idle(art::Idle::Rest);
+        let full = frame(&at(rest), 80, 40, true);
         let below = art::ROWS as usize + 1; // the banner and its blank line
 
-        for risen in 0..=art::ROWS {
-            let part = frame(&at(risen), 80, 40, true);
+        for pose in art::ENTRANCE
+            .iter()
+            .map(|(pose, _)| *pose)
+            .chain(std::iter::once(rest))
+        {
+            let part = frame(&at(pose), 80, 40, true);
             assert_eq!(
                 part.len(),
                 full.len(),
-                "a rising mascot never changes the frame's height"
+                "{pose:?} never changes the frame's height"
             );
             assert_eq!(
                 &part[below..],
                 &full[below..],
-                "the ledger never moves under a rising mascot"
+                "{pose:?}: the ledger never moves under the mascot"
+            );
+            assert_eq!(
+                &part[..art::ROWS as usize],
+                art::banner_at(80, pose).expect("the drawing").as_slice(),
+                "{pose:?}: the banner is the drawing's own"
             );
         }
 
-        // The last step of the rise is the frame itself, and the step before it
-        // still owes the top one band: the ears have not reached it.
-        assert_eq!(frame(&at(art::ROWS), 80, 40, true), full);
-        let almost = frame(&at(art::ROWS - 1), 80, 40, true);
+        // The first frame shows only the paws' band: nothing is above them yet.
+        let tips = frame(&at(art::ENTRANCE[0].0), 80, 40, true);
         assert!(
-            ledger::plain(&almost[..1]).trim().is_empty(),
-            "one step from the top, the row the ears will reach is still blank"
+            ledger::plain(&tips[..art::ROWS as usize - 1])
+                .trim()
+                .is_empty(),
+            "the first frame has nothing above the paws"
         );
     }
 
     #[test]
-    fn the_rise_plays_only_where_the_mascot_can() {
-        assert!(rising(true, art::COLUMNS, art::ROWS + 1 + 6));
-        assert!(!rising(false, art::COLUMNS, 40), "no colour, no mascot");
-        assert!(!rising(true, art::COLUMNS - 1, 40), "too narrow");
-        assert!(!rising(true, art::COLUMNS, art::ROWS), "too short");
+    fn the_entrance_plays_only_where_the_mascot_can() {
+        assert!(entering(true, art::COLUMNS, art::ROWS + 1 + 6));
+        assert!(!entering(false, art::COLUMNS, 40), "no colour, no mascot");
+        assert!(!entering(true, art::COLUMNS - 1, 40), "too narrow");
+        assert!(!entering(true, art::COLUMNS, art::ROWS), "too short");
     }
 }
