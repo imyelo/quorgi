@@ -31,3 +31,18 @@ jobs:
 
       - name: Test
         run: cargo test
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Build the CLI for the npm wrapper
+        run: cargo build -p quorgi-cli
+
+      - name: Test the npm wrapper
+        run: |
+          npm --prefix packages/esm ci
+          npm --prefix packages/esm run typecheck
+          npm --prefix packages/esm test
+          npm --prefix packages/esm run build
+          node -e 'import("./packages/esm/dist/index.js").then((module) => { const ok = typeof module.getUsage === "function" && typeof module.listAccounts === "function"; if (!ok) { console.error("dist smoke check failed: getUsage and listAccounts must be exported functions"); process.exit(1); } }).catch((error) => { console.error(error); process.exit(1); })'

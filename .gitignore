@@ -1,2 +1,4 @@
 /.scratch
 /target
+node_modules/
+packages/esm/dist/

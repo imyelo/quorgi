@@ -1,0 +1,38 @@
+{
+  "name": "quorgi",
+  "version": "0.1.0",
+  "description": "Typed ESM wrapper around the quorgi CLI: AI subscription quotas and balances as JSON.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/imyelo/quorgi.git",
+    "directory": "packages/esm"
+  },
+  "bugs": {
+    "url": "https://github.com/imyelo/quorgi/issues"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "sideEffects": false,
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "node --test test/wrapper.test.ts test/contract.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3"
+  }
+}
