@@ -10,14 +10,15 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output as ProcessOutput};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Output as ProcessOutput};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use tempfile::TempDir;
 
@@ -251,6 +252,158 @@ fn request_path(request_line: &str) -> Option<String> {
     let _method = parts.next()?;
     let target = parts.next()?;
     Some(target.split('?').next().unwrap_or(target).to_string())
+}
+
+/// A JSON-RPC client over the real binary's three pipes.
+///
+/// The server is a process, so a request is written as one line and the answer read as
+/// one line. Both streams are drained on their own threads: a server that never answers
+/// fails the test through [`McpSession::request`]'s timeout instead of hanging it, and a
+/// server that writes more than one line cannot fill a pipe nobody reads.
+pub struct McpSession {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    answers: Receiver<String>,
+    stdout: Arc<Mutex<Vec<String>>>,
+    stderr: Arc<Mutex<String>>,
+    out_thread: Option<JoinHandle<()>>,
+    err_thread: Option<JoinHandle<()>>,
+    next_id: u64,
+}
+
+impl McpSession {
+    /// Starts `quorgi mcp` (plus `arguments`) against `home`, all three streams piped.
+    pub fn start(home: &Path, arguments: &[&str]) -> Self {
+        let mut child = spawn_piped(home, arguments);
+        let stdin = child.stdin.take().expect("stdin is piped");
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+
+        let (sender, answers) = mpsc::channel();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let thread_lines = Arc::clone(&lines);
+        let out_thread = thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                thread_lines
+                    .lock()
+                    .expect("stdout lines")
+                    .push(line.clone());
+                if sender.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let collected = Arc::new(Mutex::new(String::new()));
+        let thread_collected = Arc::clone(&collected);
+        let err_thread = thread::spawn(move || {
+            let mut text = String::new();
+            let _ = BufReader::new(stderr).read_to_string(&mut text);
+            *thread_collected.lock().expect("stderr text") = text;
+        });
+
+        Self {
+            child,
+            stdin: Some(stdin),
+            answers,
+            stdout: lines,
+            stderr: collected,
+            out_thread: Some(out_thread),
+            err_thread: Some(err_thread),
+            next_id: 0,
+        }
+    }
+
+    /// One request, its `result` returned; a JSON-RPC error fails the test with it.
+    pub fn request(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let answer = self.exchange(method, params);
+        assert!(
+            answer.get("error").is_none(),
+            "{method} answered an error: {answer}"
+        );
+        answer
+            .get("result")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null)
+    }
+
+    /// One request, the whole response returned — the error case included.
+    pub fn exchange(&mut self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        self.next_id += 1;
+        let id = self.next_id;
+        self.write(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        }));
+
+        let line = self
+            .answers
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("no answer to {method}: {error}"));
+        let answer: serde_json::Value =
+            serde_json::from_str(&line).unwrap_or_else(|error| panic!("{line}: {error}"));
+        assert_eq!(
+            answer["id"], id,
+            "the answer names the request it answers: {answer}"
+        );
+        answer
+    }
+
+    /// One notification: no `id`, so the server answers nothing.
+    pub fn notify(&mut self, method: &str, params: serde_json::Value) {
+        self.write(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        }));
+    }
+
+    fn write(&mut self, message: serde_json::Value) {
+        let stdin = self.stdin.as_mut().expect("stdin is still open");
+        writeln!(stdin, "{message}").expect("write one message");
+        stdin.flush().expect("flush one message");
+    }
+
+    /// Closes stdin, waits for the exit, and gives back everything the process wrote.
+    pub fn close(mut self) -> (ExitStatus, Vec<String>, String) {
+        drop(self.stdin.take());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().expect("waiting for quorgi mcp") {
+                break status;
+            }
+            if Instant::now() > deadline {
+                let _ = self.child.kill();
+                panic!("quorgi mcp did not exit after its stdin closed");
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+
+        if let Some(handle) = self.out_thread.take() {
+            handle.join().expect("stdout thread");
+        }
+        if let Some(handle) = self.err_thread.take() {
+            handle.join().expect("stderr thread");
+        }
+
+        let lines = self.stdout.lock().expect("stdout lines").clone();
+        let stderr = self.stderr.lock().expect("stderr text").clone();
+        (status, lines, stderr)
+    }
+}
+
+/// Starts the binary with all three streams piped: a JSON-RPC host's view of it.
+pub fn spawn_piped(home: &Path, arguments: &[&str]) -> Child {
+    configured(home, arguments)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("starting the quorgi binary with piped streams")
 }
 
 pub fn fixture(name: &str, file: &str) -> PathBuf {
