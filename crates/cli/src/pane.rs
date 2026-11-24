@@ -125,15 +125,15 @@ const LEDGER_BAR_AT: usize = CARD_NAME_CELLS + LEDGER_NAME_GAP;
 const LEDGER_PERCENT_AT: usize = LEDGER_BAR_AT + CARD_BAR_CELLS + CARD_BAR_GAP;
 const LEDGER_COUNTDOWN_AT: usize = LEDGER_PERCENT_AT + PERCENT_CELLS + LEFT_CELLS;
 const LEDGER_DATA_CELLS: usize = LEDGER_COUNTDOWN_AT + LEDGER_COUNTDOWN_CELLS;
-/// Where the rule's `+` junctions sit, measured from the ledger's left edge: under the
-/// left border, under the gutter's divider and under the right border. The hyphens
-/// between them are the frame's own widths, so the three agree with every row above.
+/// Where the rule's junctions sit, measured from the ledger's left edge: under the
+/// left border, under the gutter's divider and under the right border. The rule
+/// between them is the frame's own width, so the three agree with every row above.
 const LEDGER_RULE_JUNCTIONS: [usize; 3] = [
     LEDGER_INSET,
     LEDGER_INSET + 2 + LEDGER_ACCOUNT_CELLS + 1,
     LEDGER_CELLS - LEDGER_INSET - 1,
 ];
-/// `| ` and ` |`: what a card spends on its border.
+/// `│ ` and ` │`: what a card spends on its border.
 const CARD_BORDER_CELLS: usize = 4;
 /// The ledger's pinned rows: the top rule, the header, the underline and the bottom
 /// rule. They frame the accounts at every offset, so scrolling moves the blocks and
@@ -151,6 +151,7 @@ const MASCOT_ROWS: usize = art::ROWS as usize;
 const MASCOT_MIN_INNER: usize = MASCOT_ROWS + LEDGER_CHROME_ROWS + 2;
 /// Narrower than this and there is no card left to draw.
 const CARD_MIN_WIDTH: usize = 8;
+
 /// How often the loop wakes up with no input, to move countdowns along and to turn
 /// the spinner. The spinner follows this clock and not the keypresses, so a held key
 /// cannot spin it faster than a person can read.
@@ -173,6 +174,54 @@ fn ticked(since_tick: &mut Duration, waited: Duration) -> bool {
     } else {
         false
     }
+}
+
+// --- the line vocabulary ------------------------------------------------------
+
+/// The glyphs every line in the pane is drawn from.
+///
+/// One set for the whole pane: the ledger's rules, the divider between its gutter
+/// and its data, and the borders of the cards. They are the terminal's own light
+/// box-drawing characters, and they are what a terminal draws best — a continuous
+/// hairline where a row of hyphens leaves a gap between every stroke, and a
+/// junction that joins where a plus sign crosses. The pane's lines then look like
+/// the popup's own border, one cell further out.
+///
+/// The table's corners are square and the card's are round. A table and a panel
+/// are different things, and the corner says which one is on screen.
+struct Glyph;
+
+impl Glyph {
+    /// A rule's hairline.
+    const RULE: &'static str = "─";
+    /// A divider's upright, and the card's two sides.
+    const LINE: &'static str = "│";
+    /// The table's top-left corner.
+    const TOP_LEFT: &'static str = "┌";
+    /// The table's top-right corner.
+    const TOP_RIGHT: &'static str = "┐";
+    /// Where a rule inside the table meets its left edge.
+    const MIDDLE_LEFT: &'static str = "├";
+    /// Where a rule inside the table meets its right edge.
+    const MIDDLE_RIGHT: &'static str = "┤";
+    /// The table's bottom-left corner.
+    const BOTTOM_LEFT: &'static str = "└";
+    /// The table's bottom-right corner.
+    const BOTTOM_RIGHT: &'static str = "┘";
+    /// Where the divider crosses a rule.
+    const CROSS: &'static str = "┼";
+    /// Where the divider starts under a rule.
+    const TEE_DOWN: &'static str = "┬";
+    /// Where the divider ends above a rule.
+    const TEE_UP: &'static str = "┴";
+    /// The card's top-left corner: round, because a card is a panel.
+    const CARD_TOP_LEFT: &'static str = "╭";
+    /// The card's top-right corner.
+    const CARD_TOP_RIGHT: &'static str = "╮";
+    /// The card's bottom-left corner.
+    const CARD_BOTTOM_LEFT: &'static str = "╰";
+    /// The card's bottom-right corner.
+    const CARD_BOTTOM_RIGHT: &'static str = "╯";
 }
 
 /// One account as the renderer sees it: the caller has already chosen the accounts
@@ -1042,19 +1091,25 @@ fn title_spans(title: &str, plan: &str, room: usize) -> Vec<Span<'static>> {
     spans
 }
 
-/// `+- title ... plan -+`: a single-column card carries its title on the top border
+/// `╭─ title ... plan ─╮`: a single-column card carries its title on the top border
 /// and saves the row the title would have taken.
 fn titled_border(title: &str, plan: &str, style: &CardStyle) -> Line<'static> {
     let inner = style.width.saturating_sub(6);
-    let mut spans = vec![Span::styled("+- ", dim())];
+    let mut spans = vec![Span::styled(format!("{}─ ", Glyph::CARD_TOP_LEFT), dim())];
     spans.extend(title_spans(title, plan, inner));
-    spans.push(Span::styled(" -+", dim()));
+    spans.push(Span::styled(format!(" ─{}", Glyph::CARD_TOP_RIGHT), dim()));
     Line::from(spans)
 }
 
+/// `╰────────╯`: the card's bottom edge, closing it.
 fn border(style: &CardStyle) -> Line<'static> {
     Line::from(Span::styled(
-        format!("+{}+", "-".repeat(style.width.saturating_sub(2))),
+        format!(
+            "{}{}{}",
+            Glyph::CARD_BOTTOM_LEFT,
+            Glyph::RULE.repeat(style.width.saturating_sub(2)),
+            Glyph::CARD_BOTTOM_RIGHT
+        ),
         dim(),
     ))
 }
@@ -1067,12 +1122,12 @@ fn framed(style: &CardStyle, content: Vec<Span<'static>>) -> Line<'static> {
     }
 
     let used: usize = content.iter().map(|span| width_of(&span.content)).sum();
-    let mut spans = vec![Span::styled("| ", dim())];
+    let mut spans = vec![Span::styled(format!("{} ", Glyph::LINE), dim())];
     spans.extend(content);
     if used < style.content {
         spans.push(Span::raw(" ".repeat(style.content - used)));
     }
-    spans.push(Span::styled(" |", dim()));
+    spans.push(Span::styled(format!(" {}", Glyph::LINE), dim()));
     Line::from(spans)
 }
 
@@ -1595,12 +1650,21 @@ fn ledger(view: &View<'_>, cells: usize, lines: usize, plan: &ScrollPlan) -> Vec
 
     // The footer takes the last row; the rest is the table.
     let room = lines - 1;
-    let mut content = vec![rule_line(inset)];
+    let mut content = vec![rule_line(inset, Rule::Top)];
     if room >= 2 {
         content.push(ledger_header(inset));
     }
     if room >= 3 {
-        content.push(rule_line(inset));
+        // A frame too short for a whole account has no rule under the header but this
+        // one, and then it closes the table instead of dividing it.
+        content.push(rule_line(
+            inset,
+            if room < LEDGER_CHROME_ROWS {
+                Rule::Bottom
+            } else {
+                Rule::Middle
+            },
+        ));
     }
     if room < LEDGER_CHROME_ROWS {
         // Not even a header and a bottom border: the rules are all there is room for.
@@ -1615,7 +1679,7 @@ fn ledger(view: &View<'_>, cells: usize, lines: usize, plan: &ScrollPlan) -> Vec
         let block = &blocks[at];
 
         if offset > 0 {
-            content.push(rule_line(inset));
+            content.push(rule_line(inset, Rule::Middle));
             used += 1;
         }
 
@@ -1628,7 +1692,7 @@ fn ledger(view: &View<'_>, cells: usize, lines: usize, plan: &ScrollPlan) -> Vec
         }
     }
 
-    content.push(rule_line(inset));
+    content.push(rule_line(inset, Rule::Bottom));
 
     if plan.held {
         content.push(dim_line(
@@ -1648,22 +1712,72 @@ fn indented(line: Line<'static>, inset: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The one rule: `+` at x = 2, 26 and 77, 23 hyphens between the first two and 50
-/// between the last two. The top border, the header underline, every account boundary
-/// and the bottom border are this same line, dim.
-fn rule(inset: usize) -> String {
+/// Which rule is being drawn: the three places a rule can sit in the table.
+///
+/// The kind decides the junctions and nothing else. A rule that opens the table
+/// has the divider start under it, a rule that divides the table has the divider
+/// cross it, and a rule that closes the table has the divider end above it.
+#[derive(Clone, Copy)]
+enum Rule {
+    /// The table's top edge.
+    Top,
+    /// A rule inside the table: the header's underline, or the boundary between two
+    /// accounts.
+    Middle,
+    /// The table's bottom edge, which closes it.
+    Bottom,
+}
+
+impl Rule {
+    /// The glyph the table's left edge takes where this rule sits.
+    fn left(self) -> &'static str {
+        match self {
+            Rule::Top => Glyph::TOP_LEFT,
+            Rule::Middle => Glyph::MIDDLE_LEFT,
+            Rule::Bottom => Glyph::BOTTOM_LEFT,
+        }
+    }
+
+    /// The glyph where the divider meets this rule.
+    fn middle(self) -> &'static str {
+        match self {
+            Rule::Top => Glyph::TEE_DOWN,
+            Rule::Middle => Glyph::CROSS,
+            Rule::Bottom => Glyph::TEE_UP,
+        }
+    }
+
+    /// The glyph the table's right edge takes where this rule sits.
+    fn right(self) -> &'static str {
+        match self {
+            Rule::Top => Glyph::TOP_RIGHT,
+            Rule::Middle => Glyph::MIDDLE_RIGHT,
+            Rule::Bottom => Glyph::BOTTOM_RIGHT,
+        }
+    }
+}
+
+/// The one rule: a hairline from the table's left edge to its right, with the
+/// divider's junction in the middle — at x = 2, 26 and 77, 23 cells of rule
+/// between the first two and 50 between the last two. The top border, the header
+/// underline, every account boundary and the bottom border are this same line, dim;
+/// only the junctions change with the rule's place in the table.
+fn rule(inset: usize, kind: Rule) -> String {
     let [left, middle, right] = LEDGER_RULE_JUNCTIONS;
     format!(
-        "{inset}+{first}+{second}+{tail}",
+        "{inset}{corner}{first}{cross}{second}{end}{tail}",
         inset = " ".repeat(inset + left),
-        first = "-".repeat(middle - left - 1),
-        second = "-".repeat(right - middle - 1),
+        corner = kind.left(),
+        first = Glyph::RULE.repeat(middle - left - 1),
+        cross = kind.middle(),
+        second = Glyph::RULE.repeat(right - middle - 1),
+        end = kind.right(),
         tail = " ".repeat(LEDGER_CELLS - right - 1),
     )
 }
 
-fn rule_line(inset: usize) -> Line<'static> {
-    Line::from(Span::styled(rule(inset), dim()))
+fn rule_line(inset: usize, kind: Rule) -> Line<'static> {
+    Line::from(Span::styled(rule(inset, kind), dim()))
 }
 
 /// `account` over the gutter, then each column's name over its cells.
@@ -1672,8 +1786,9 @@ fn rule_line(inset: usize) -> Line<'static> {
 /// competes with the numbers under it makes the table harder to read, not easier.
 fn ledger_header(inset: usize) -> Line<'static> {
     let text = format!(
-        "{inset}| {account} | {data} |",
+        "{inset}{line} {account} {line} {data} {line}",
         inset = " ".repeat(inset + LEDGER_INSET),
+        line = Glyph::LINE,
         account = pad("account".to_string(), LEDGER_ACCOUNT_CELLS),
         data = ledger_header_data(),
     );
@@ -1714,18 +1829,18 @@ fn ledger_block(item: &Prepared<'_>, display: &DisplayConfig, inset: usize) -> V
         .map(|row| {
             let mut spans = vec![
                 Span::raw(" ".repeat(inset + LEDGER_INSET)),
-                Span::styled("| ", dim()),
+                Span::styled(format!("{} ", Glyph::LINE), dim()),
             ];
             match gutter.get(row) {
                 Some(cell) => spans.extend(cell.iter().cloned()),
                 None => spans.push(Span::raw(" ".repeat(LEDGER_ACCOUNT_CELLS))),
             }
-            spans.push(Span::styled(" | ", dim()));
+            spans.push(Span::styled(format!(" {} ", Glyph::LINE), dim()));
             match data.get(row) {
                 Some(cell) => spans.extend(cell.iter().cloned()),
                 None => spans.push(Span::raw(" ".repeat(LEDGER_DATA_CELLS))),
             }
-            spans.push(Span::styled(" |", dim()));
+            spans.push(Span::styled(format!(" {}", Glyph::LINE), dim()));
             Line::from(spans)
         })
         .collect()
@@ -1999,11 +2114,23 @@ fn cut_card(lines: &[Line<'static>], style: &CardStyle, rows: usize) -> Vec<Line
     cut
 }
 
-/// `+... 5 rows hidden ...........................+`.
+/// `╰─… 5 rows hidden ─────────────────────────╯`: the card's bottom edge, cut open
+/// to say what the frame could not hold.
 fn cap(width: usize, hidden: usize) -> Line<'static> {
-    let head = format!("+... {} hidden ", plural(hidden, "row"));
-    let dots = width.saturating_sub(width_of(&head) + 1);
-    Line::from(Span::styled(format!("{head}{}+", ".".repeat(dots)), dim()))
+    let head = format!(
+        "{}─… {} hidden ",
+        Glyph::CARD_BOTTOM_LEFT,
+        plural(hidden, "row")
+    );
+    let rule = width.saturating_sub(width_of(&head) + 1);
+    Line::from(Span::styled(
+        format!(
+            "{head}{}{}",
+            Glyph::RULE.repeat(rule),
+            Glyph::CARD_BOTTOM_RIGHT
+        ),
+        dim(),
+    ))
 }
 
 /// A ledger block cut to the rows that are left, closed by the row that counts what
@@ -2021,21 +2148,21 @@ fn cut_block(lines: &[Line<'static>], rows: usize, inset: usize) -> Vec<Line<'st
     cut
 }
 
-/// `|              | … 3 rows hidden                               |`: the count of the
+/// `│              │ … 3 rows hidden                               │`: the count of the
 /// rows a cut block lost, in the column where its own rows would have been.
 fn ledger_cut_row(hidden: usize, inset: usize) -> Line<'static> {
     let text = format!("\u{2026} {} hidden", plural(hidden, "row"));
     let mut spans = vec![
         Span::raw(" ".repeat(inset + LEDGER_INSET)),
-        Span::styled("| ", dim()),
+        Span::styled(format!("{} ", Glyph::LINE), dim()),
         Span::raw(" ".repeat(LEDGER_ACCOUNT_CELLS)),
-        Span::styled(" | ", dim()),
+        Span::styled(format!(" {} ", Glyph::LINE), dim()),
     ];
     spans.extend(filled(
         vec![Span::styled(fit_cells(&text, LEDGER_DATA_CELLS), dim())],
         LEDGER_DATA_CELLS,
     ));
-    spans.push(Span::styled(" |", dim()));
+    spans.push(Span::styled(format!(" {}", Glyph::LINE), dim()));
 
     Line::from(spans)
 }
@@ -3175,25 +3302,25 @@ mod tests {
     /// The C2 mockup at 110 × 40, copied from its own frame: every line here is a line
     /// the pane draws, trailing blanks aside.
     const LEDGER_AT_110: [&str; 40] = [
-        "                 +-----------------------+--------------------------------------------------+",
-        "                 | account               | window       remaining       % left    resets in |",
-        "                 +-----------------------+--------------------------------------------------+",
-        "                 | OpenCode Go           | rolling      ██████████    99% left        4h25m |",
-        "                 |                       | weekly       █████░░░░░    50% left        7h25m |",
-        "                 |                       | monthly      █████░░░░░    48% left       18h59m |",
-        "                 +-----------------------+--------------------------------------------------+",
-        "                 | GLM · Z.ai            | 5h           ██████░░░░    63% left         2h3m |",
-        "                 | lite                  | 7d           ██████░░░░    55% left        2d19h |",
-        "                 +-----------------------+--------------------------------------------------+",
-        "                 | MiniMax               | general · 5h ████░░░░░░    42% left        4h25m |",
-        "                 |                       | general · 7d █████████░    94% left        6d23h |",
-        "                 +-----------------------+--------------------------------------------------+",
-        "                 | RelaySample · NewAPI  | balance      $64.99                              |",
-        "                 |                       | no windows reported                              |",
-        "                 +-----------------------+--------------------------------------------------+",
-        "                 | magpie / zai · magpie | 5 hours      ██████░░░░    63% left         2h3m |",
-        "                 | lite                  | 7 days       ██████░░░░    55% left        2d19h |",
-        "                 +-----------------------+--------------------------------------------------+",
+        "                 ┌───────────────────────┬──────────────────────────────────────────────────┐",
+        "                 │ account               │ window       remaining       % left    resets in │",
+        "                 ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "                 │ OpenCode Go           │ rolling      ██████████    99% left        4h25m │",
+        "                 │                       │ weekly       █████░░░░░    50% left        7h25m │",
+        "                 │                       │ monthly      █████░░░░░    48% left       18h59m │",
+        "                 ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "                 │ GLM · Z.ai            │ 5h           ██████░░░░    63% left         2h3m │",
+        "                 │ lite                  │ 7d           ██████░░░░    55% left        2d19h │",
+        "                 ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "                 │ MiniMax               │ general · 5h ████░░░░░░    42% left        4h25m │",
+        "                 │                       │ general · 7d █████████░    94% left        6d23h │",
+        "                 ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "                 │ RelaySample · NewAPI  │ balance      $64.99                              │",
+        "                 │                       │ no windows reported                              │",
+        "                 ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "                 │ magpie / zai · magpie │ 5 hours      ██████░░░░    63% left         2h3m │",
+        "                 │ lite                  │ 7 days       ██████░░░░    55% left        2d19h │",
+        "                 └───────────────────────┴──────────────────────────────────────────────────┘",
         "",
         "",
         "",
@@ -3219,25 +3346,25 @@ mod tests {
 
     /// The same frame at 80 × 25, where the ledger fills the terminal.
     const LEDGER_AT_80: [&str; 25] = [
-        "  +-----------------------+--------------------------------------------------+",
-        "  | account               | window       remaining       % left    resets in |",
-        "  +-----------------------+--------------------------------------------------+",
-        "  | OpenCode Go           | rolling      ██████████    99% left        4h25m |",
-        "  |                       | weekly       █████░░░░░    50% left        7h25m |",
-        "  |                       | monthly      █████░░░░░    48% left       18h59m |",
-        "  +-----------------------+--------------------------------------------------+",
-        "  | GLM · Z.ai            | 5h           ██████░░░░    63% left         2h3m |",
-        "  | lite                  | 7d           ██████░░░░    55% left        2d19h |",
-        "  +-----------------------+--------------------------------------------------+",
-        "  | MiniMax               | general · 5h ████░░░░░░    42% left        4h25m |",
-        "  |                       | general · 7d █████████░    94% left        6d23h |",
-        "  +-----------------------+--------------------------------------------------+",
-        "  | RelaySample · NewAPI  | balance      $64.99                              |",
-        "  |                       | no windows reported                              |",
-        "  +-----------------------+--------------------------------------------------+",
-        "  | magpie / zai · magpie | 5 hours      ██████░░░░    63% left         2h3m |",
-        "  | lite                  | 7 days       ██████░░░░    55% left        2d19h |",
-        "  +-----------------------+--------------------------------------------------+",
+        "  ┌───────────────────────┬──────────────────────────────────────────────────┐",
+        "  │ account               │ window       remaining       % left    resets in │",
+        "  ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "  │ OpenCode Go           │ rolling      ██████████    99% left        4h25m │",
+        "  │                       │ weekly       █████░░░░░    50% left        7h25m │",
+        "  │                       │ monthly      █████░░░░░    48% left       18h59m │",
+        "  ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "  │ GLM · Z.ai            │ 5h           ██████░░░░    63% left         2h3m │",
+        "  │ lite                  │ 7d           ██████░░░░    55% left        2d19h │",
+        "  ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "  │ MiniMax               │ general · 5h ████░░░░░░    42% left        4h25m │",
+        "  │                       │ general · 7d █████████░    94% left        6d23h │",
+        "  ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "  │ RelaySample · NewAPI  │ balance      $64.99                              │",
+        "  │                       │ no windows reported                              │",
+        "  ├───────────────────────┼──────────────────────────────────────────────────┤",
+        "  │ magpie / zai · magpie │ 5 hours      ██████░░░░    63% left         2h3m │",
+        "  │ lite                  │ 7 days       ██████░░░░    55% left        2d19h │",
+        "  └───────────────────────┴──────────────────────────────────────────────────┘",
         "",
         "",
         "",
@@ -3387,12 +3514,26 @@ mod tests {
             .collect()
     }
 
-    /// The gutter divider is a space, the `|`, and one more: whatever the title cell
+    /// The gutter divider is a space, the `│`, and one more: whatever the title cell
     /// holds, the data region starts in the same cell.
     fn assert_divider(row: &str, inset: usize) {
         assert_eq!(at(row, inset + 25), ' ');
-        assert_eq!(at(row, inset + 26), '|', "the divider moved: {row}");
+        assert_eq!(at(row, inset + 26), '│', "the divider moved: {row}");
         assert_eq!(at(row, inset + 27), ' ');
+    }
+
+    /// The ledger's three rules, as the cells a person would see them: the top rule
+    /// opens the table, a middle rule divides it, and the bottom rule closes it.
+    /// The ledger is 80 cells wide, so only the margin moves with the frame.
+    fn rules(inset: usize) -> (String, String, String) {
+        let margin = " ".repeat(inset + 2);
+        let gutter = "─".repeat(23);
+        let data = "─".repeat(50);
+        (
+            format!("{margin}┌{gutter}┬{data}┐"),
+            format!("{margin}├{gutter}┼{data}┤"),
+            format!("{margin}└{gutter}┴{data}┘"),
+        )
     }
 
     #[test]
@@ -3411,6 +3552,56 @@ mod tests {
         let display = DisplayConfig::default();
 
         assert_eq!(trimmed(&pane(&entries, &display), 80, 25), LEDGER_AT_80);
+    }
+
+    /// The line vocabulary, in one place: the rules, the divider and the card's
+    /// borders are the terminal's own light box-drawing characters, and nothing
+    /// else. The ASCII that drew them rough is gone for good.
+    #[test]
+    fn the_lines_are_drawn_from_the_panes_own_glyphs() {
+        let fixtures = ledger_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+        let view = pane(&entries, &display);
+
+        // The table's rules: a hairline, the table's corners and the divider's
+        // junctions, and not one cell of anything else.
+        let ledger = grid(&view, 80, 25);
+        for row in [0usize, 2, 6, 18] {
+            assert!(
+                ledger[row]
+                    .chars()
+                    .all(|cell| cell == ' ' || "─┌┐└┘├┤┬┴┼".contains(cell)),
+                "a rule is a hairline and its junctions: {:?}",
+                ledger[row]
+            );
+        }
+
+        // The table's rows: the two sides and the divider, three uprights to a row.
+        for row in [1usize, 3, 4] {
+            assert!(
+                !ledger[row].contains('|'),
+                "the upright is the terminal's own: {:?}",
+                ledger[row]
+            );
+            assert_eq!(
+                ledger[row].matches('│').count(),
+                3,
+                "three uprights: {:?}",
+                ledger[row]
+            );
+        }
+
+        // The card: round corners around the same hairline, and the same upright.
+        let card = grid(&view, 60, 22);
+        assert!(card[0].starts_with('╭'), "{}", card[0]);
+        assert!(card[0].trim_end().ends_with('╮'), "{}", card[0]);
+        assert!(card[4].starts_with('╰'), "{}", card[4]);
+        assert!(card[4].trim_end().ends_with('╯'), "{}", card[4]);
+        assert!(
+            !card.join("\n").contains('|'),
+            "the card has no ASCII border: {card:#?}"
+        );
     }
 
     #[test]
@@ -3450,10 +3641,10 @@ mod tests {
         let display = DisplayConfig::default();
 
         let rows = grid(&pane(&entries, &display), 52, 8);
-        let border = format!("+{}+", "-".repeat(50));
+        let border = format!("╰{}╯", "─".repeat(50));
 
-        assert!(rows[0].starts_with("+- main · Codex"), "{}", rows[0]);
-        assert!(rows[0].ends_with("plus -+"), "{}", rows[0]);
+        assert!(rows[0].starts_with("╭─ main · Codex"), "{}", rows[0]);
+        assert!(rows[0].ends_with("plus ─╮"), "{}", rows[0]);
         assert!(
             rows[1].contains("5-hour") && rows[1].contains("43% left"),
             "{}",
@@ -3522,7 +3713,7 @@ mod tests {
 
         let rows = grid(&pane(&entries, &display), 64, 5);
 
-        assert!(rows[0].starts_with("+- main · Codex"), "{}", rows[0]);
+        assert!(rows[0].starts_with("╭─ main · Codex"), "{}", rows[0]);
         assert_eq!(width_of(rows[0].trim_end()), 64, "{}", rows[0]);
         assert_eq!(
             at(&rows[0], 60),
@@ -3543,8 +3734,8 @@ mod tests {
         let rows = grid(&view, 64, 5);
         let buffer = drawn(&view, 64, 5);
 
-        assert!(rows[0].starts_with("+- main · Codex"), "{}", rows[0]);
-        assert!(rows[0].trim_end().ends_with("plus -+"), "{}", rows[0]);
+        assert!(rows[0].starts_with("╭─ main · Codex"), "{}", rows[0]);
+        assert!(rows[0].trim_end().ends_with("plus ─╮"), "{}", rows[0]);
         assert!(
             modifier_at(&buffer, 0, cell_of(&rows[0], "main")).contains(Modifier::BOLD),
             "the title is the card's own weight: {}",
@@ -4501,7 +4692,7 @@ mod tests {
         assert!(four[1].contains("5-hour"), "{:?}", four);
         assert!(four[3].contains("r refresh"), "{:?}", four);
         assert!(
-            !four.join("\n").contains('|'),
+            !four.join("\n").contains('│'),
             "a half-drawn border is not a summary: {:?}",
             four
         );
@@ -4517,7 +4708,7 @@ mod tests {
         let rows = grid(&pane(&entries, &display), 64, 6);
 
         // Five rows of card, four of them available: three kept, two counted.
-        assert!(rows[3].starts_with("+... "), "{}", rows[3]);
+        assert!(rows[3].starts_with("╰─… "), "{}", rows[3]);
         assert!(rows[3].contains("2 rows hidden"), "{}", rows[3]);
         assert_eq!(
             width_of(rows[3].trim_end()),
@@ -4563,15 +4754,21 @@ mod tests {
         let display = DisplayConfig::default();
 
         let rows = grid(&pane(&entries, &display), 80, 10);
+        let (top, middle, bottom) = rules(0);
 
         // Nine rows for the table: the header, the one account that fits whole, the
         // bottom border and the count of the accounts the frame is showing. The count
         // is the last content line, so the footer keeps the last row.
-        assert_eq!(rows[2], rows[0], "the underline under the header");
+        assert_eq!(rows[0].trim_end(), top, "the table opens with its top rule");
+        assert_eq!(rows[2].trim_end(), middle, "the underline under the header");
         assert!(rows[3].contains("rolling"), "{}", rows[3]);
         assert!(rows[4].contains("weekly"), "{}", rows[4]);
         assert!(rows[5].contains("monthly"), "{}", rows[5]);
-        assert_eq!(rows[6], rows[0], "the bottom border closes the account");
+        assert_eq!(
+            rows[6].trim_end(),
+            bottom,
+            "the bottom border closes the account"
+        );
         assert!(
             rows[7].starts_with("  1 of 5 accounts"),
             "the count sits under the closed table: {}",
@@ -4605,13 +4802,13 @@ mod tests {
             // nothing inside grows.
             assert_eq!(at(&rows[0], inset), ' ');
             assert_eq!(at(&rows[0], inset + 1), ' ');
-            assert_eq!(at(&rows[0], inset + 2), '+', "{width} columns");
-            assert_eq!(at(&rows[0], inset + 26), '+');
-            assert_eq!(at(&rows[0], inset + 77), '+');
+            assert_eq!(at(&rows[0], inset + 2), '┌', "{width} columns");
+            assert_eq!(at(&rows[0], inset + 26), '┬');
+            assert_eq!(at(&rows[0], inset + 77), '┐');
             assert_eq!(at(&rows[0], inset + 78), ' ');
             assert_eq!(
                 at(&rows[3], inset + 26),
-                '|',
+                '│',
                 "the divider never moves: {}",
                 rows[3]
             );
@@ -4779,12 +4976,22 @@ mod tests {
         let display = DisplayConfig::default();
 
         let rows = grid(&pane(&entries, &display), 80, 25);
+        let (top, middle, bottom) = rules(0);
 
-        for row in [0usize, 2, 6, 9, 12, 15, 18] {
-            assert_eq!(rows[row], rows[0], "row {row} is the same dim rule");
+        // Every rule is the same dim hairline; only the junctions say which rule it
+        // is: the top rule opens the table, the ones inside divide it, and the bottom
+        // rule closes it.
+        assert_eq!(rows[0].trim_end(), top, "the table opens with its top rule");
+        for row in [2usize, 6, 9, 12, 15] {
+            assert_eq!(rows[row].trim_end(), middle, "row {row} divides the table");
         }
-        assert_eq!(at(&rows[1], 26), '|', "the divider under the header");
-        assert_eq!(at(&rows[0], 26), '+');
+        assert_eq!(
+            rows[18].trim_end(),
+            bottom,
+            "the table closes with its bottom rule"
+        );
+        assert_eq!(at(&rows[1], 26), '│', "the divider under the header");
+        assert_eq!(at(&rows[0], 26), '┬');
         assert_eq!(at(&rows[19], 2), ' ', "the ledger ends at its border");
     }
 
@@ -4877,6 +5084,7 @@ mod tests {
         let display = DisplayConfig::default();
         // The default popup's pane, 84 × 27: every account, the air row and the footer.
         let rows = grid(&pane(&entries, &display), 84, 27);
+        let (_, _, bottom_rule) = rules(2);
 
         assert!(!rows[26].contains("j k scroll"), "{}", rows[26]);
         assert!(rows[26].contains("r refresh   q close"), "{}", rows[26]);
@@ -4889,7 +5097,11 @@ mod tests {
             "the last account is drawn whole: {}",
             rows[19]
         );
-        assert_eq!(rows[21], rows[0], "the bottom rule closes the last account");
+        assert_eq!(
+            rows[21].trim_end(),
+            bottom_rule,
+            "the bottom rule closes the last account"
+        );
         assert!(
             rows[25].trim().is_empty(),
             "the frame keeps a blank row above the footer: {rows:#?}"
@@ -4981,7 +5193,7 @@ mod tests {
             "the corgi sits on the rule: {rows:#?}"
         );
         assert!(
-            rows[MASCOT_ROWS].contains('+'),
+            rows[MASCOT_ROWS].contains('┌'),
             "the ledger starts under the banner: {rows:#?}"
         );
         assert!(
@@ -5019,7 +5231,7 @@ mod tests {
                 "{pose:?}: the corgi's last line is drawn: {rows:#?}"
             );
             assert!(
-                rows[MASCOT_ROWS].contains('+'),
+                rows[MASCOT_ROWS].contains('┌'),
                 "{pose:?}: the ledger follows the drawing: {rows:#?}"
             );
         }
@@ -5159,11 +5371,11 @@ mod tests {
             let rule_cells: Vec<char> = rule.chars().collect();
             let first = rule_cells
                 .iter()
-                .position(|cell| *cell == '+')
+                .position(|cell| *cell == '┌')
                 .expect("left edge");
             let last = rule_cells
                 .iter()
-                .rposition(|cell| *cell == '+')
+                .rposition(|cell| *cell == '┐')
                 .expect("right edge");
             let table = (first + last).div_ceil(2);
 
@@ -5325,11 +5537,13 @@ mod tests {
         let entries = entries_of(&fixtures);
         let display = DisplayConfig::default();
         let rows = grid(&pane(&entries, &display), 84, 22);
+        let (top, middle, bottom) = rules(2);
 
         // The top rule, the header and its underline stay pinned; the first visible
         // block needs no rule above it, and the bottom rule closes the table even
         // though the last account in it is not the last account there is.
-        assert_eq!(rows[0], rows[2], "the header keeps its underline");
+        assert_eq!(rows[0].trim_end(), top, "the table opens with its top rule");
+        assert_eq!(rows[2].trim_end(), middle, "the header keeps its underline");
         assert!(rows[1].contains("account"), "{}", rows[1]);
         assert!(
             rows[3].contains("OpenCode Go"),
@@ -5337,7 +5551,8 @@ mod tests {
             rows[3]
         );
         assert_eq!(
-            rows[18], rows[0],
+            rows[18].trim_end(),
+            bottom,
             "the bottom rule closes the visible table"
         );
         assert!(rows[19].contains("1-5 of 6 accounts"), "{}", rows[19]);
@@ -5356,9 +5571,14 @@ mod tests {
 
         // Three rows for accounts: one two-row block, the air row and the count.
         let rows = grid(&scrolled(&entries, &display, 2), 84, 9);
+        let (_, _, bottom) = rules(2);
 
         assert!(rows[3].contains("MiniMax"), "{}", rows[3]);
-        assert_eq!(rows[5], rows[0], "the bottom rule still closes the table");
+        assert_eq!(
+            rows[5].trim_end(),
+            bottom,
+            "the bottom rule still closes the table"
+        );
         assert!(rows[6].contains("3 of 6 accounts"), "{}", rows[6]);
     }
 
@@ -5376,8 +5596,13 @@ mod tests {
         );
 
         let rows = grid(&far, 84, 18);
+        let (_, _, bottom) = rules(2);
         assert!(rows[12].contains("main · Codex"), "{}", rows[12]);
-        assert_eq!(rows[14], rows[0], "the bottom rule closes the last account");
+        assert_eq!(
+            rows[14].trim_end(),
+            bottom,
+            "the bottom rule closes the last account"
+        );
         assert!(rows[15].contains("3-6 of 6 accounts"), "{}", rows[15]);
     }
 
@@ -5448,7 +5673,12 @@ mod tests {
         // At 84 × 24 the fixture fills the frame, so the air row is the only row
         // between the bottom rule and the footer.
         let full = grid(&view, 84, 24);
-        assert_eq!(full[21], full[0], "the bottom rule closes the table");
+        let (_, _, bottom) = rules(2);
+        assert_eq!(
+            full[21].trim_end(),
+            bottom,
+            "the bottom rule closes the table"
+        );
         assert!(full[22].trim().is_empty(), "{full:#?}");
         assert!(full[23].contains("q close"), "{}", full[23]);
     }
@@ -5477,13 +5707,18 @@ mod tests {
         let display = DisplayConfig::default();
 
         let rows = grid(&pane(&entries, &display), 80, 10);
+        let (_, _, bottom) = rules(0);
 
         // Rows 3 and 4 are the block's, row 5 counts the four it lost, and the table
         // still closes: the block after it is never started.
         assert!(rows[3].contains("w0"), "{}", rows[3]);
         assert!(rows[4].contains("w1"), "{}", rows[4]);
         assert!(rows[5].contains("… 4 rows hidden"), "{}", rows[5]);
-        assert_eq!(rows[6], rows[0], "the bottom rule closes the cut block");
+        assert_eq!(
+            rows[6].trim_end(),
+            bottom,
+            "the bottom rule closes the cut block"
+        );
         assert!(rows[7].contains("1 of 2 accounts"), "{}", rows[7]);
         assert!(
             !rows.join("\n").contains("Z.ai"),
@@ -5499,13 +5734,13 @@ mod tests {
 
         // Five whole cards, then the count on the held-back row.
         let first = grid(&pane(&entries, &display), 76, 24);
-        assert!(first[0].starts_with("+- OpenCode Go"), "{}", first[0]);
+        assert!(first[0].starts_with("╭─ OpenCode Go"), "{}", first[0]);
         assert!(first[21].contains("1-5 of 6 accounts"), "{}", first[21]);
         assert!(first[23].contains("j k scroll"), "{}", first[23]);
 
         // One press moves the fold by a card, not by a row.
         let next = grid(&scrolled(&entries, &display, 1), 76, 24);
-        assert!(next[0].starts_with("+- GLM · Z.ai"), "{}", next[0]);
+        assert!(next[0].starts_with("╭─ GLM · Z.ai"), "{}", next[0]);
         assert!(next[20].contains("2-6 of 6 accounts"), "{}", next[20]);
         assert!(!next[23].contains("j k scroll"), "{}", next[23]);
         assert!(
@@ -5577,12 +5812,12 @@ mod tests {
         }
 
         let ledger = grid(&view, 80, 25);
-        assert_eq!(at(&ledger[0], 2), '+', "the one frame at 80");
-        assert_eq!(at(&ledger[0], 26), '+');
-        assert_eq!(at(&ledger[0], 77), '+');
+        assert_eq!(at(&ledger[0], 2), '┌', "the one frame at 80");
+        assert_eq!(at(&ledger[0], 26), '┬');
+        assert_eq!(at(&ledger[0], 77), '┐');
 
         let single = grid(&view, 64, 22);
-        assert!(single[0].starts_with("+- "), "{}", single[0]);
+        assert!(single[0].starts_with("╭─ "), "{}", single[0]);
 
         let narrow = grid(&view, 28, 7).join("\n");
         assert!(narrow.contains("43%"), "{narrow}");
@@ -5653,7 +5888,7 @@ mod tests {
 
         // The reason is the card's title, the details are its rows, and the command
         // is the one line a person acts on.
-        assert!(rows[0].starts_with("    +- invalid config"), "{}", rows[0]);
+        assert!(rows[0].starts_with("    ╭─ invalid config"), "{}", rows[0]);
         assert!(
             rows[1].contains("path: /home/u/.config/quorgi/config.toml"),
             "{}",
@@ -5670,9 +5905,9 @@ mod tests {
             "{}",
             rows[4]
         );
-        assert!(rows[5].trim_end().ends_with('|'), "{}", rows[5]);
+        assert!(rows[5].trim_end().ends_with('│'), "{}", rows[5]);
         assert!(rows[6].contains("quorgi doctor"), "{}", rows[6]);
-        assert!(rows[7].trim_end().ends_with('+'), "{}", rows[7]);
+        assert!(rows[7].trim_end().ends_with('╯'), "{}", rows[7]);
 
         // The frame keeps a row of air above the footer, and the footer offers the
         // retry.
@@ -5699,8 +5934,8 @@ mod tests {
 
         // Four cells of margin, like the ledger's own frame, and the card ends
         // where the ledger's table ends.
-        assert_eq!(at(&rows[0], 4), '+', "{}", rows[0]);
-        assert_eq!(at(&rows[0], 79), '+', "{}", rows[0]);
+        assert_eq!(at(&rows[0], 4), '╭', "{}", rows[0]);
+        assert_eq!(at(&rows[0], 79), '╮', "{}", rows[0]);
         assert_eq!(width_of(rows[0].trim_end()), 80, "{}", rows[0]);
         assert_eq!(cell_of(&rows[26], "q close"), 4, "{}", rows[26]);
     }
@@ -5709,7 +5944,7 @@ mod tests {
     fn a_missing_configuration_names_the_path_and_the_command_that_makes_one() {
         let rows = rows_blocked(&no_config(), 84, 27);
 
-        assert!(rows[0].contains("+- no config"), "{}", rows[0]);
+        assert!(rows[0].contains("╭─ no config"), "{}", rows[0]);
         assert!(
             rows[1].contains("no config file at /home/u/.config/quorgi/config.toml"),
             "{}",
@@ -5723,7 +5958,7 @@ mod tests {
     fn a_configuration_with_no_account_names_the_path_and_the_command_that_adds_one() {
         let rows = rows_blocked(&no_accounts(), 84, 27);
 
-        assert!(rows[0].contains("+- no accounts"), "{}", rows[0]);
+        assert!(rows[0].contains("╭─ no accounts"), "{}", rows[0]);
         assert!(
             rows[1].contains("no enabled account in /home/u/.config/quorgi/config.toml"),
             "{}",
@@ -5797,13 +6032,13 @@ mod tests {
         // row that is drawn says so.
         let rows = rows_blocked(&problem, 84, 9);
 
-        assert!(rows[0].contains("+- invalid config"), "{}", rows[0]);
+        assert!(rows[0].contains("╭─ invalid config"), "{}", rows[0]);
         assert!(rows[1].contains("path:"), "{}", rows[1]);
         assert!(rows[2].contains("line: 3"), "{}", rows[2]);
         assert!(rows[3].contains("field:"), "{}", rows[3]);
         assert!(rows[3].contains('…'), "{}", rows[3]);
         assert!(rows[5].contains("quorgi doctor"), "{}", rows[5]);
-        assert!(rows[6].trim_end().ends_with('+'), "{}", rows[6]);
+        assert!(rows[6].trim_end().ends_with('╯'), "{}", rows[6]);
         assert!(rows[8].contains("q close · r retry"), "{}", rows[8]);
     }
 
@@ -5814,7 +6049,7 @@ mod tests {
         // Four rows are too few for a border, the air and the command, so the frame
         // says the reason and the command and nothing else.
         assert!(rows[0].contains("invalid config"), "{rows:#?}");
-        assert!(!rows[0].contains('+'), "no half-drawn border: {rows:#?}");
+        assert!(!rows[0].contains('╭'), "no half-drawn border: {rows:#?}");
         assert!(rows[1].contains("quorgi doctor"), "{rows:#?}");
         assert!(rows[3].contains("q close · r retry"), "{rows:#?}");
     }
@@ -5836,8 +6071,11 @@ mod tests {
             let last = width as usize - 1;
 
             for row in &rows {
-                if row.starts_with('+') {
-                    assert_eq!(at(row, last), '+', "{width} columns: {row:?}");
+                if row.starts_with('╭') {
+                    assert_eq!(at(row, last), '╮', "{width} columns: {row:?}");
+                }
+                if row.starts_with('╰') {
+                    assert_eq!(at(row, last), '╯', "{width} columns: {row:?}");
                 }
                 assert!(
                     width_of(row.trim_end()) <= width as usize,
