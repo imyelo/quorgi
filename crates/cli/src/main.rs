@@ -1254,11 +1254,10 @@ fn frame(view: &pane::View<'_>, columns: u16, rows: u16, colour: bool) -> Vec<Li
     let mut lines = ledger::lines(view, columns);
 
     // The mascot is colour art: a terminal that says no to colour gets the
-    // ledger alone rather than half blocks with nothing to say.
+    // ledger alone rather than half blocks with nothing to say. The corgi sits
+    // on the table's rule: the air it pops up into is above it, not below.
     if colour && let Some(mascot) = art::lines_at(columns, rows, view.pose) {
-        let height = mascot.len();
         lines.splice(0..0, mascot);
-        lines.insert(height, Line::raw(""));
     }
 
     lines
@@ -1387,10 +1386,11 @@ fn stream(
 
     // The mascot's entrance plays over the first, cached frame: the paws hook
     // over the ledger's edge, the left a beat before the right, then the head
-    // rises between them — and one blink once it is up, because a dog that has
-    // just arrived looks around. Every frame replaces the one before it in
-    // place, so the scrollback keeps exactly one frame, and a terminal that
-    // shows no mascot skips the show and its wait.
+    // pops up between them with its ears still flat and the ears whip up as
+    // it lands — and one blink once it is up, because a dog that has just
+    // arrived looks around. Every frame replaces the one before it in place,
+    // so the scrollback keeps exactly one frame, and a terminal that shows no
+    // mascot skips the show and its wait.
     if entering(redraw.colour, width, rows) {
         // Each frame is due at its own instant on one clock, so the time a
         // frame takes to draw is not added to the hold after it.
@@ -1645,11 +1645,13 @@ mod tests {
         };
 
         let roomy = ledger::plain(&frame(&view, 80, 40, true));
+        let rows: Vec<&str> = roomy.lines().collect();
         assert!(
-            roomy
-                .lines()
-                .next()
-                .is_some_and(|first| first.contains('▀') || first.contains('▄')),
+            rows[0].trim().is_empty(),
+            "the air above the corgi is blank: {roomy:?}"
+        );
+        assert!(
+            rows[1].contains('▀') || rows[1].contains('▄'),
             "the corgi peeks over the ledger from above: {roomy:?}"
         );
         assert!(
@@ -1676,6 +1678,37 @@ mod tests {
         );
     }
 
+    /// The corgi sits on the table: the drawing's last line is the line right
+    /// before the ledger's header.
+    #[test]
+    fn the_drawing_sits_on_the_ledger() {
+        let view = pane::View {
+            entries: &[],
+            display: &DisplayConfig::default(),
+            now: Timestamp::now(),
+            refreshing: false,
+            refresh_ready: true,
+            spinner_frame: 0,
+            notice: None,
+            scroll: 0,
+            pose: art::Pose::Idle(art::Idle::Rest),
+        };
+
+        let rows: Vec<String> = ledger::plain(&frame(&view, 80, 40, true))
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let last = art::ROWS as usize - 1;
+        assert!(
+            rows[last].contains('▀') || rows[last].contains('▄'),
+            "the corgi's last line is drawn: {rows:?}"
+        );
+        assert!(
+            rows[last + 1].contains("PROVIDER"),
+            "the ledger follows the drawing: {rows:?}"
+        );
+    }
+
     #[test]
     fn the_entrance_moves_only_the_mascot() {
         let display = DisplayConfig::default();
@@ -1693,7 +1726,7 @@ mod tests {
 
         let rest = art::Pose::Idle(art::Idle::Rest);
         let full = frame(&at(rest), 80, 40, true);
-        let below = art::ROWS as usize + 1; // the banner and its blank line
+        let below = art::ROWS as usize; // the banner
 
         for pose in art::ENTRANCE
             .iter()
@@ -1730,7 +1763,7 @@ mod tests {
 
     #[test]
     fn the_entrance_plays_only_where_the_mascot_can() {
-        assert!(entering(true, art::COLUMNS, art::ROWS + 1 + 6));
+        assert!(entering(true, art::COLUMNS, art::ROWS + 6));
         assert!(!entering(false, art::COLUMNS, 40), "no colour, no mascot");
         assert!(!entering(true, art::COLUMNS - 1, 40), "too narrow");
         assert!(!entering(true, art::COLUMNS, art::ROWS), "too short");

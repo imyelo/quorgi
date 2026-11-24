@@ -6,8 +6,10 @@
 //! off where the ledger's header begins.
 //!
 //! Each character of [`ART`] is half a terminal cell: two rows pair into one
-//! line, drawn with `▀`, `▄` and `█`, so five lines hold ten rows of drawing.
-//! Every pixel wears the colour the logo gives it.
+//! line, drawn with `▀`, `▄` and `█`, so the drawing's ten rows take five
+//! lines. Above them is a line of air: the corgi pops up into it, its ears
+//! reach for it when it lands, and it is blank the moment it is still. Every
+//! pixel wears the colour the logo gives it.
 //!
 //! The drawing is colour art: without colour its half blocks are noise, not a
 //! face, so a terminal that says no to colour gets the ledger alone. The eyes
@@ -16,10 +18,12 @@
 //!
 //! The corgi can also arrive. It comes over the edge the way a dog comes over a
 //! table: the paws hook over first, the left a beat before the right, and stay
-//! there; then the head rises between them, ears first and chin last. The paws
-//! are in front, so where a paw overlaps the head the paw is what you see.
-//! [`ENTRANCE`] is that arrival frame by frame, every frame drawn at the
-//! banner's full height so the ledger below never moves.
+//! there; then the head comes up between them in one go, a whole line above
+//! the edge, with the ears still folded flat because they have not caught up
+//! with it; the head drops onto the edge and the ears whip up past their
+//! resting height. The paws are in front, so where a paw overlaps the head the
+//! paw is what you see. [`ENTRANCE`] is that arrival frame by frame, every
+//! frame drawn at the banner's full height so the ledger below never moves.
 //!
 //! Once it is up it sits still for minutes at a time: every half a minute to
 //! a minute and a half [`Life`] has it do one thing — a blink, an ear perked,
@@ -31,12 +35,19 @@ use ratatui::text::{Line, Span};
 use std::collections::VecDeque;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+/// The grid a pose draws: the drawing's ten rows, and the two rows of air
+/// above them.
+type Grid = [&'static str; 12];
+
 /// The resting drawing, two pixel rows per line.
 ///
 /// `r` is the rust of the outline, `o` the coat, `c` the cream of the ears and
 /// the muzzle, `d` the dark of the eyes and the nose. `.` is the terminal's own
-/// background and draws nothing.
-const ART: [&str; 10] = [
+/// background and draws nothing. The two rows of air above the corgi are the
+/// room it comes up into.
+const ART: [&str; 12] = [
+    "......................",
+    "......................",
     "....rr................",
     "...rccr.........rrr...",
     "...rcccr.......rcccr..",
@@ -51,7 +62,9 @@ const ART: [&str; 10] = [
 
 /// The blink: the eyes close to a flat lid, the dark pixels of the row below
 /// standing alone for the moment the row above them wears plain coat.
-const BLINK: [&str; 10] = [
+const BLINK: [&str; 12] = [
+    "......................",
+    "......................",
     "....rr................",
     "...rccr.........rrr...",
     "...rcccr.......rcccr..",
@@ -65,7 +78,9 @@ const BLINK: [&str; 10] = [
 ];
 
 /// The left ear: the ear leans out, tip and all, one column to the side.
-const LEFT_EAR: [&str; 10] = [
+const LEFT_EAR: [&str; 12] = [
+    "......................",
+    "......................",
     "...rr.................",
     "..rccr..........rrr...",
     "...rcccr.......rcccr..",
@@ -80,7 +95,9 @@ const LEFT_EAR: [&str; 10] = [
 
 /// The right ear: the same lean on the other side, one row lower because the
 /// right ear's tip sits one row lower in the drawing.
-const RIGHT_EAR: [&str; 10] = [
+const RIGHT_EAR: [&str; 12] = [
+    "......................",
+    "......................",
     "....rr................",
     "...rccr..........rrr..",
     "...rcccr........rcccr.",
@@ -94,7 +111,9 @@ const RIGHT_EAR: [&str; 10] = [
 ];
 
 /// The left paw: the whole paw lifts a row off the table, toes and all.
-const LEFT_PAW: [&str; 10] = [
+const LEFT_PAW: [&str; 12] = [
+    "......................",
+    "......................",
     "....rr................",
     "...rccr.........rrr...",
     "...rcccr.......rcccr..",
@@ -108,7 +127,9 @@ const LEFT_PAW: [&str; 10] = [
 ];
 
 /// The right paw: the left paw's move, mirrored.
-const RIGHT_PAW: [&str; 10] = [
+const RIGHT_PAW: [&str; 12] = [
+    "......................",
+    "......................",
     "....rr................",
     "...rccr.........rrr...",
     "...rcccr.......rcccr..",
@@ -122,7 +143,9 @@ const RIGHT_PAW: [&str; 10] = [
 ];
 
 /// The first entrance frame: the tips of both paws appear over the edge.
-const TIPS: [&str; 10] = [
+const TIPS: [&str; 12] = [
+    "......................",
+    "......................",
     "......................",
     "......................",
     "......................",
@@ -137,7 +160,9 @@ const TIPS: [&str; 10] = [
 
 /// The second entrance frame: the left paw lands on the table while the right
 /// is still coming over.
-const LEFT_LANDED: [&str; 10] = [
+const LEFT_LANDED: [&str; 12] = [
+    "......................",
+    "......................",
     "......................",
     "......................",
     "......................",
@@ -151,7 +176,9 @@ const LEFT_LANDED: [&str; 10] = [
 ];
 
 /// The third entrance frame: both paws are hooked over the edge.
-const BOTH_PAWS: [&str; 10] = [
+const BOTH_PAWS: [&str; 12] = [
+    "......................",
+    "......................",
     "......................",
     "......................",
     "......................",
@@ -164,60 +191,38 @@ const BOTH_PAWS: [&str; 10] = [
     ".c.cc............cc.c.",
 ];
 
-/// The fourth entrance frame: the head comes up between the paws, ears first.
-const EARS: [&str; 10] = [
+/// The fourth entrance frame: the head comes up in one go, a whole line above
+/// the edge, with the ears still folded flat.
+const POP: [&str; 12] = [
     "......................",
-    "......................",
-    "......................",
-    "......................",
-    "......................",
-    "......................",
-    "......................",
-    ".ccc.r............ccc.",
-    "rcccrcr.........rrcccr",
-    ".c.ccccr.......rccc.c.",
-];
-
-/// The fifth entrance frame: the forehead and the blaze rise.
-const DOME: [&str; 10] = [
-    "......................",
-    "......................",
-    "......................",
-    "......................",
-    "......................",
-    "....rr................",
-    "...rccr.........rrr...",
-    ".ccc.ccr.......rc.ccc.",
-    "rcccrccor.ooo.rccrcccr",
-    ".c.ccoooooccooooocc.c.",
-];
-
-/// The sixth entrance frame: the eyes and the muzzle arrive.
-const EYES: [&str; 10] = [
-    "......................",
-    "......................",
-    "......................",
-    "....rr................",
-    "...rccr.........rrr...",
-    "...rcccr.......rcccr..",
-    "...rcccor.ooo.rcccr...",
-    ".ccc.oooooccooooo.ccc.",
-    "rcccroocdoccocdoorcccr",
-    ".c.ccooddoccoddoocc.c.",
-];
-
-/// The seventh entrance frame: the chin comes over the edge.
-const CHIN: [&str; 10] = [
-    "......................",
-    "......................",
-    "....rr................",
-    "...rccr.........rrr...",
+    "...rccr...............",
     "...rcccr.......rcccr..",
     "...rcccor.ooo.rcccr...",
     "....roooooccooooor....",
-    ".ccc.oocdoccocdoo.ccc.",
-    "rcccrooddoccoddoorcccr",
-    ".c.ccroccccccccorcc.c.",
+    "....roocdoccocdoor....",
+    "...roooddoccoddooor...",
+    ".....roccccccccor.....",
+    "......ccccddcccc......",
+    ".ccc...cccccccc...ccc.",
+    "rcccr............rcccr",
+    ".c.cc............cc.c.",
+];
+
+/// The fifth entrance frame: the head drops onto the edge and the ears whip up
+/// a pixel row past their resting height.
+const SETTLE: [&str; 12] = [
+    "......................",
+    "....rr................",
+    "...rccr.........rrr...",
+    "...rcccr.......rcccr..",
+    "...rcccr.......rcccr..",
+    "...rcccor.ooo.rcccr...",
+    "....roooooccooooor....",
+    "....roocdoccocdoor....",
+    "...roooddoccoddooor...",
+    ".ccc.roccccccccor.ccc.",
+    "rcccr.ccccddcccc.rcccr",
+    ".c.cc..cccccccc..cc.c.",
 ];
 
 const RUST: Color = Color::Rgb(0xb6, 0x41, 0x19);
@@ -234,14 +239,11 @@ pub enum Step {
     LeftPaw,
     /// The right paw joins it and both are hooked over the edge.
     BothPaws,
-    /// The head comes up between the paws, ears first.
-    Ears,
-    /// The forehead and the blaze rise.
-    Dome,
-    /// The eyes and the muzzle arrive.
-    Eyes,
-    /// The chin comes over the edge; the whole corgi is up.
-    Chin,
+    /// The head comes up between the paws, in one go, its ears still folded
+    /// flat.
+    Pop,
+    /// The head drops onto the edge and the ears whip up past their rest.
+    Settle,
 }
 
 /// What the mascot is doing in this frame.
@@ -280,20 +282,23 @@ pub enum Side {
 /// The entrance frame by frame: what to draw and how long to hold it.
 ///
 /// The paws come over the edge first and stay put, the left a beat before the
-/// right; the head then rises from behind the edge between them, ears first,
-/// chin last. After [`Step::Chin`] the corgi is up and the idle takes over.
-pub const ENTRANCE: [(Pose, Duration); 7] = [
-    (Pose::Entering(Step::Tips), Duration::from_millis(60)),
-    (Pose::Entering(Step::LeftPaw), Duration::from_millis(70)),
-    (Pose::Entering(Step::BothPaws), Duration::from_millis(80)),
-    (Pose::Entering(Step::Ears), Duration::from_millis(80)),
-    (Pose::Entering(Step::Dome), Duration::from_millis(90)),
-    (Pose::Entering(Step::Eyes), Duration::from_millis(95)),
-    (Pose::Entering(Step::Chin), Duration::from_millis(100)),
+/// right; then the head comes up in one go, a whole line above the edge, with
+/// the ears still folded flat; the head drops onto the edge and the ears whip
+/// up past their resting height. After [`Step::Settle`] the corgi is up and
+/// the idle takes over.
+///
+/// The holds are uneven on purpose. The paws land in a hurry, the corgi hangs
+/// on the edge for a moment, and then it is suddenly there.
+pub const ENTRANCE: [(Pose, Duration); 5] = [
+    (Pose::Entering(Step::Tips), Duration::from_millis(40)),
+    (Pose::Entering(Step::LeftPaw), Duration::from_millis(50)),
+    (Pose::Entering(Step::BothPaws), Duration::from_millis(110)),
+    (Pose::Entering(Step::Pop), Duration::from_millis(40)),
+    (Pose::Entering(Step::Settle), Duration::from_millis(60)),
 ];
 
-/// How long the whole entrance takes: under six tenths of a second.
-const ENTRANCE_TOTAL: Duration = Duration::from_millis(575);
+/// How long the whole entrance takes: under a third of a second.
+const ENTRANCE_TOTAL: Duration = Duration::from_millis(300);
 
 /// The idle's timing, in milliseconds: every hold is drawn uniformly between
 /// its two ends. The corgi is still for most of its life and quick when it is
@@ -312,15 +317,13 @@ const EAR_HELD: (u64, u64) = (180, 300);
 const PAW_HELD: (u64, u64) = (240, 380);
 
 /// The grid a pose draws.
-fn grid_of(pose: Pose) -> &'static [&'static str; 10] {
+fn grid_of(pose: Pose) -> &'static Grid {
     match pose {
         Pose::Entering(Step::Tips) => &TIPS,
         Pose::Entering(Step::LeftPaw) => &LEFT_LANDED,
         Pose::Entering(Step::BothPaws) => &BOTH_PAWS,
-        Pose::Entering(Step::Ears) => &EARS,
-        Pose::Entering(Step::Dome) => &DOME,
-        Pose::Entering(Step::Eyes) => &EYES,
-        Pose::Entering(Step::Chin) => &CHIN,
+        Pose::Entering(Step::Pop) => &POP,
+        Pose::Entering(Step::Settle) => &SETTLE,
         Pose::Idle(Idle::Rest) => &ART,
         Pose::Idle(Idle::Blink) => &BLINK,
         Pose::Idle(Idle::Ear(Side::Left)) => &LEFT_EAR,
@@ -498,7 +501,7 @@ impl Life {
 /// The columns the drawing needs.
 pub const COLUMNS: u16 = 22;
 
-/// The lines the drawing takes.
+/// The lines the banner takes: the air above the drawing and the drawing.
 pub const ROWS: u16 = ART.len() as u16 / 2;
 
 /// The lines the ledger needs at its smallest: a header, a rule, one account, a
@@ -508,10 +511,10 @@ const LEDGER_ROWS: u16 = 6;
 /// The mascot as the lines a terminal draws, or nothing when the terminal has
 /// no room for it.
 ///
-/// The room is the drawing's own width, and the drawing plus a blank line plus
-/// the smallest ledger a person can read. A terminal that cannot show all three
-/// shows the ledger alone: the numbers are the answer, and the corgi is the
-/// signature above them.
+/// The room is the drawing's own width, and the drawing plus the smallest
+/// ledger a person can read. A terminal that cannot show all three shows the
+/// ledger alone: the numbers are the answer, and the corgi is the signature
+/// above them.
 pub fn lines(columns: u16, rows: u16) -> Option<Vec<Line<'static>>> {
     lines_at(columns, rows, Pose::Idle(Idle::Rest))
 }
@@ -523,7 +526,7 @@ pub fn lines(columns: u16, rows: u16) -> Option<Vec<Line<'static>>> {
 /// frames keep the room for the head even before it shows, so the ledger below
 /// never moves.
 pub fn lines_at(columns: u16, rows: u16, pose: Pose) -> Option<Vec<Line<'static>>> {
-    if rows < ROWS + 1 + LEDGER_ROWS {
+    if rows < ROWS + LEDGER_ROWS {
         return None;
     }
 
@@ -545,7 +548,7 @@ pub fn banner_at(columns: u16, pose: Pose) -> Option<Vec<Line<'static>>> {
 
 /// One line of the drawing: each cell carries the pixel above it and the pixel
 /// below it, which half blocks render as one glyph in two colours.
-fn painted(grid: &[&str; 10], band: usize) -> Line<'static> {
+fn painted(grid: &Grid, band: usize) -> Line<'static> {
     let above = grid[band * 2];
     let below = grid[band * 2 + 1];
 
@@ -625,6 +628,48 @@ mod tests {
         poses
     }
 
+    /// The paws' own rows and columns: the head is everything else.
+    fn is_paw(row: usize, column: usize) -> bool {
+        row >= 9 && (column <= 4 || column >= 17)
+    }
+
+    /// The head's own ink: every pixel that is not a paw.
+    fn head_ink(grid: &Grid) -> Vec<(usize, usize)> {
+        (0..12)
+            .flat_map(|row| (0..COLUMNS as usize).map(move |column| (row, column)))
+            .filter(|&(row, column)| !is_paw(row, column) && grid[row].as_bytes()[column] != b'.')
+            .collect()
+    }
+
+    /// The topmost row the head reaches, if it is there at all.
+    fn head_top(grid: &Grid) -> Option<usize> {
+        head_ink(grid).iter().map(|(row, _)| *row).min()
+    }
+
+    /// The ears' own ink: the head's four topmost rows, in the columns the
+    /// ears live in.
+    fn ears(grid: &Grid) -> Vec<String> {
+        (0..4)
+            .map(|row| {
+                let mut line = grid[row].to_string();
+                // The blaze and the face between the ears are not ears.
+                for column in 9..=16 {
+                    line.replace_range(column..=column, ".");
+                }
+                line
+            })
+            .collect()
+    }
+
+    /// Whether the banner's first line — the air above the drawing — is
+    /// painted at all.
+    fn air_is_painted(pose: Pose) -> bool {
+        banner_at(COLUMNS, pose).expect("room")[0]
+            .spans
+            .iter()
+            .any(|span| !span.content.trim().is_empty())
+    }
+
     #[test]
     fn every_row_of_every_pose_is_as_wide_as_the_mascot_claims() {
         for (name, pose) in every_pose() {
@@ -652,19 +697,19 @@ mod tests {
     #[test]
     fn every_idle_moves_one_part_of_the_resting_drawing() {
         let parts: [Part; 5] = [
-            (Idle::Blink, |row, _| row == 5),
-            (Idle::Ear(Side::Left), |row, _| row <= 1),
-            (Idle::Ear(Side::Right), |row, _| (1..=2).contains(&row)),
-            (Idle::Paw(Side::Left), |row, column| row >= 6 && column <= 4),
+            (Idle::Blink, |row, _| row == 7),
+            (Idle::Ear(Side::Left), |row, _| row <= 3),
+            (Idle::Ear(Side::Right), |row, _| (3..=4).contains(&row)),
+            (Idle::Paw(Side::Left), |row, column| row >= 8 && column <= 4),
             (Idle::Paw(Side::Right), |row, column| {
-                row >= 6 && column >= 17
+                row >= 8 && column >= 17
             }),
         ];
 
         for (idle, inside) in parts {
             let grid = grid_of(Pose::Idle(idle));
             let mut moved = false;
-            for row in 0..10 {
+            for row in 0..12 {
                 for column in 0..COLUMNS as usize {
                     let differs = grid[row].as_bytes()[column] != ART[row].as_bytes()[column];
                     if differs {
@@ -712,16 +757,16 @@ mod tests {
                 .count();
             assert!(dark >= 3, "{idle:?}: the face keeps its ink");
         }
-        assert_eq!(BLINK[5], ART[4], "the blink's face goes flat above the lid");
+        assert_eq!(BLINK[7], ART[6], "the blink's face goes flat above the lid");
     }
 
-    /// The entrance in order: paws first and still, the head then growing
-    /// behind them, the chin last of all.
+    /// The entrance in order: paws first and still, the head then coming up
+    /// between them in one go.
     #[test]
     fn the_entrance_puts_the_paws_down_before_the_head_shows() {
-        let frames: Vec<[&str; 10]> = ENTRANCE.iter().map(|(pose, _)| *grid_of(*pose)).collect();
-        let ink = |grid: &[&str; 10]| -> Vec<(usize, usize)> {
-            (0..10)
+        let frames: Vec<Grid> = ENTRANCE.iter().map(|(pose, _)| *grid_of(*pose)).collect();
+        let ink = |grid: &Grid| -> Vec<(usize, usize)> {
+            (0..12)
                 .flat_map(|row| (0..COLUMNS as usize).map(move |column| (row, column)))
                 .filter(|&(row, column)| grid[row].as_bytes()[column] != b'.')
                 .collect()
@@ -730,12 +775,12 @@ mod tests {
         // The first frame is only the paws' tops, over the edge.
         assert_eq!(
             ink(&frames[0]),
-            vec![(9, 1), (9, 2), (9, 3), (9, 18), (9, 19), (9, 20)],
+            vec![(11, 1), (11, 2), (11, 3), (11, 18), (11, 19), (11, 20)],
             "the tips of both paws, and nothing else"
         );
 
-        let paw = |grid: &[&str; 10], left: bool| -> Vec<String> {
-            (7..10)
+        let paw = |grid: &Grid, left: bool| -> Vec<String> {
+            (9..12)
                 .map(|row| {
                     let columns: Vec<usize> = if left {
                         (0..=4).collect()
@@ -766,26 +811,27 @@ mod tests {
 
         // The head is whatever is not a paw, and it shows only once both paws
         // are down.
-        let head = |grid: &[&str; 10]| -> usize {
-            (0..10)
-                .flat_map(|row| (0..COLUMNS as usize).map(move |column| (row, column)))
-                .filter(|&(row, column)| !(row >= 7 && (column <= 4 || column >= 17)))
-                .filter(|&(row, column)| grid[row].as_bytes()[column] != b'.')
-                .count()
-        };
         for frame in &frames[..3] {
-            assert_eq!(head(frame), 0, "the head shows before both paws are down");
+            assert_eq!(
+                head_ink(frame).len(),
+                0,
+                "the head shows before both paws are down"
+            );
         }
         for pair in frames[2..].windows(2) {
             assert!(
-                head(&pair[0]) < head(&pair[1]),
+                head_ink(&pair[0]).len() < head_ink(&pair[1]).len(),
                 "the head shrinks or stands still: {} then {}",
-                head(&pair[0]),
-                head(&pair[1])
+                head_ink(&pair[0]).len(),
+                head_ink(&pair[1]).len()
             );
         }
 
-        assert_ne!(frames[6], ART, "the chin is still to come");
+        assert_ne!(
+            frames[4],
+            *grid_of(Pose::Idle(Idle::Rest)),
+            "the ears are still to come down"
+        );
         for (pose, _) in ENTRANCE {
             assert_eq!(
                 banner_at(COLUMNS, pose).expect("room").len(),
@@ -796,18 +842,16 @@ mod tests {
     }
 
     #[test]
-    fn the_entrance_is_seven_frames_in_the_order_of_its_steps() {
-        assert_eq!(ENTRANCE.len(), 7);
+    fn the_entrance_is_five_frames_in_the_order_of_its_steps() {
+        assert_eq!(ENTRANCE.len(), 5);
 
-        let holds = [60, 70, 80, 80, 90, 95, 100];
+        let holds = [40, 50, 110, 40, 60];
         let steps = [
             Step::Tips,
             Step::LeftPaw,
             Step::BothPaws,
-            Step::Ears,
-            Step::Dome,
-            Step::Eyes,
-            Step::Chin,
+            Step::Pop,
+            Step::Settle,
         ];
         for ((pose, hold), (step, millis)) in ENTRANCE.iter().zip(steps.into_iter().zip(holds)) {
             assert_eq!(*pose, Pose::Entering(step));
@@ -829,11 +873,135 @@ mod tests {
         }
     }
 
+    /// The entrance is not a metronome: the holds are uneven, none of them is
+    /// too short to be seen, and the longest one is the stillness right before
+    /// the head shows.
+    #[test]
+    fn the_entrance_holds_are_not_even() {
+        let holds: Vec<u64> = ENTRANCE
+            .iter()
+            .map(|(_, hold)| hold.as_millis() as u64)
+            .collect();
+        let longest = *holds.iter().max().expect("a hold");
+        let shortest = *holds.iter().min().expect("a hold");
+
+        assert!(longest >= 2 * shortest, "the holds are even: {holds:?}");
+        assert!(shortest >= 40, "a frame is too short to be seen: {holds:?}");
+        assert!(
+            ENTRANCE_TOTAL <= Duration::from_millis(575),
+            "the entrance takes too long"
+        );
+
+        let index = holds
+            .iter()
+            .position(|hold| *hold == longest)
+            .expect("the longest hold");
+        assert!(
+            index + 1 < ENTRANCE.len(),
+            "the longest hold is the last one"
+        );
+        assert!(
+            head_ink(grid_of(ENTRANCE[index].0)).is_empty(),
+            "the head is already there when it waits"
+        );
+        assert!(
+            !head_ink(grid_of(ENTRANCE[index + 1].0)).is_empty(),
+            "the head does not show after the wait"
+        );
+    }
+
+    /// The head comes up in one go, and it comes up above the edge it rests
+    /// on.
+    #[test]
+    fn the_head_comes_up_in_one_go_and_above_its_rest() {
+        let rest = grid_of(Pose::Idle(Idle::Rest));
+        let showing: Vec<usize> = ENTRANCE
+            .iter()
+            .enumerate()
+            .filter(|(_, (pose, _))| !head_ink(grid_of(*pose)).is_empty())
+            .map(|(index, _)| index)
+            .collect();
+
+        assert_eq!(showing.first().copied(), Some(3), "the head shows too late");
+
+        let highest = showing
+            .iter()
+            .map(|&index| head_top(grid_of(ENTRANCE[index].0)).expect("a head"))
+            .min()
+            .expect("a head");
+        assert!(
+            highest < head_top(rest).expect("a head"),
+            "the head never rises above the edge it rests on"
+        );
+
+        // And it gets there in at most two steps.
+        let first = showing[0];
+        let peak = showing
+            .iter()
+            .find(|&&index| head_top(grid_of(ENTRANCE[index].0)) == Some(highest))
+            .expect("the highest frame");
+        assert!(peak - first <= 1, "the head takes too many steps to rise");
+    }
+
+    /// The ears take part: they are flat while the head comes up, a row above
+    /// their rest when it lands, and back at rest afterwards.
+    #[test]
+    fn the_ears_take_three_states_across_the_entrance() {
+        let flat = grid_of(Pose::Entering(Step::Pop));
+        let tall = grid_of(Pose::Entering(Step::Settle));
+        let rest = grid_of(Pose::Idle(Idle::Rest));
+
+        assert_ne!(
+            ears(flat),
+            ears(tall),
+            "the ears are the same in both frames"
+        );
+        assert_ne!(ears(tall), ears(rest), "the ears land as they rest");
+        assert_ne!(ears(flat), ears(rest), "the flat ears are the resting ears");
+
+        // The landing puts the ears a row above their resting height.
+        assert!(
+            head_top(tall).expect("a head") < head_top(rest).expect("a head"),
+            "the ears do not land above their rest"
+        );
+
+        // Flat means the point is gone: the top row of the ear shows the cream
+        // inside it, and the point is back when it lands.
+        assert!(
+            ears(flat)[1].contains('c'),
+            "the ears are not flat while the head comes up"
+        );
+        assert!(
+            !ears(tall)[1].contains('c'),
+            "the ear's point is not back when it lands"
+        );
+    }
+
+    /// The air above the drawing belongs to the entrance: it is blank while
+    /// the corgi is still, and only the entrance reaches into it.
+    #[test]
+    fn the_air_above_the_drawing_is_blank_while_the_corgi_is_still() {
+        for (name, pose) in every_pose() {
+            if matches!(pose, Pose::Entering(_)) {
+                continue;
+            }
+            assert!(
+                !air_is_painted(pose),
+                "{name}: the air above the drawing is not blank"
+            );
+        }
+
+        assert!(
+            ENTRANCE.iter().any(|(pose, _)| air_is_painted(*pose)),
+            "the corgi never reaches into the air"
+        );
+    }
+
     #[test]
     fn the_life_keeps_its_entrance_and_then_its_own_clock() {
         let mut life = Life::seeded(7);
-        let (pose, left) = life.pose_after(Duration::from_millis(574));
-        assert_eq!(pose, Pose::Entering(Step::Chin));
+        let (pose, left) = life.pose_after(Duration::from_millis(299));
+        assert_eq!(pose, Pose::Entering(Step::Settle));
         assert_eq!(left, Duration::from_millis(1));
 
         let mut life = Life::seeded(7);
@@ -988,20 +1156,20 @@ mod tests {
             "too narrow"
         );
         assert!(
-            lines_at(COLUMNS, ROWS + LEDGER_ROWS, Pose::Entering(Step::Tips)).is_none(),
+            lines_at(COLUMNS, ROWS + LEDGER_ROWS - 1, Pose::Entering(Step::Tips)).is_none(),
             "no room for the ledger below"
         );
-        assert!(lines_at(COLUMNS, ROWS + 1 + LEDGER_ROWS, Pose::Entering(Step::Tips)).is_some());
+        assert!(lines_at(COLUMNS, ROWS + LEDGER_ROWS, Pose::Entering(Step::Tips)).is_some());
     }
 
     #[test]
     fn a_terminal_without_room_gets_no_mascot() {
         assert!(lines(COLUMNS - 1, 40).is_none(), "too narrow");
         assert!(
-            lines(COLUMNS, ROWS + LEDGER_ROWS).is_none(),
+            lines(COLUMNS, ROWS + LEDGER_ROWS - 1).is_none(),
             "no room for the ledger below"
         );
-        assert!(lines(COLUMNS, ROWS + 1 + LEDGER_ROWS).is_some());
+        assert!(lines(COLUMNS, ROWS + LEDGER_ROWS).is_some());
     }
 
     #[test]
@@ -1019,7 +1187,7 @@ mod tests {
 
     #[test]
     fn the_face_keeps_its_eyes_and_nose_whatever_the_background() {
-        let drawn = lines(COLUMNS, ROWS + 1 + LEDGER_ROWS).expect("room");
+        let drawn = lines(COLUMNS, ROWS + LEDGER_ROWS).expect("room");
         let dark = drawn
             .iter()
             .flat_map(|line| line.spans.iter())
@@ -1085,8 +1253,10 @@ mod tests {
                     width <= COLUMNS as usize,
                     "{name}: band {band} is wider than the mascot: {width}"
                 );
+                // The air above the drawing draws nothing, and so does the
+                // entrance before the corgi is there.
                 assert!(
-                    width > 0 || matches!(pose, Pose::Entering(_)),
+                    width > 0 || band == 0 || matches!(pose, Pose::Entering(_)),
                     "{name}: band {band} drew nothing"
                 );
                 assert_eq!(top, grid[band * 2][..width], "{name}: the pixel row above");

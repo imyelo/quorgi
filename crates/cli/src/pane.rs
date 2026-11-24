@@ -141,9 +141,10 @@ const CARD_BORDER_CELLS: usize = 4;
 /// fold is doing.
 const LEDGER_CHROME_ROWS: usize = 4;
 
-/// The rows the mascot costs inside the frame: the drawing and the blank row that
-/// keeps it off the table's top rule.
-const MASCOT_ROWS: usize = art::ROWS as usize + 1;
+/// The rows the mascot costs inside the frame: the drawing, and the air above
+/// it that the corgi pops up into. Nothing below it: the corgi sits on the
+/// table's rule.
+const MASCOT_ROWS: usize = art::ROWS as usize;
 
 /// The smallest frame that earns the mascot: the banner, the ledger's chrome and
 /// the footer's row. A popup shorter than this keeps every row for the accounts.
@@ -683,9 +684,9 @@ fn mascot(width: usize, height: usize, colour: bool) -> usize {
 }
 
 /// The banner itself: the drawing in the ledger's own column, in the pose it is
-/// in, and the blank row under it. Empty when [`mascot`] said the frame has no
-/// room. Entrance and idle alike take the banner's full height, so the ledger
-/// under it never moves while the corgi arrives or fidgets.
+/// in. Empty when [`mascot`] said the frame has no room. Entrance and idle
+/// alike take the banner's full height, so the ledger under it never moves
+/// while the corgi arrives or fidgets.
 fn banner(width: usize, rows: usize, pose: art::Pose) -> Vec<Line<'static>> {
     if rows == 0 {
         return Vec::new();
@@ -698,12 +699,10 @@ fn banner(width: usize, rows: usize, pose: art::Pose) -> Vec<Line<'static>> {
         return Vec::new();
     };
 
-    let mut lines: Vec<Line<'static>> = drawn
+    drawn
         .into_iter()
         .map(|line| indented(line, inset))
-        .collect();
-    lines.push(Line::raw(""));
-    lines
+        .collect()
 }
 
 /// One account's rows with the variable text already resolved: the marks that belong
@@ -2804,7 +2803,7 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
 
         // The loop wakes when the mascot changes pose, or on the spinner's
         // quarter-second tick if that comes first, so every hold — even a
-        // 60 ms entrance frame — lands as its own drawing.
+        // 40 ms entrance frame — lands as its own drawing.
         let wait = TICK.min(left);
         if event::poll(wait)? {
             match event::read()? {
@@ -4970,12 +4969,16 @@ mod tests {
         let rows = bannered(&view, width, height);
 
         assert!(
-            rows[0].contains('▀') || rows[0].contains('▄'),
+            rows[0].trim().is_empty(),
+            "the air above the corgi is blank: {rows:#?}"
+        );
+        assert!(
+            rows[1].contains('▀') || rows[1].contains('▄'),
             "the corgi peeks over the ledger: {rows:#?}"
         );
         assert!(
-            rows[MASCOT_ROWS - 1].trim().is_empty(),
-            "one blank row keeps it off the rule: {rows:#?}"
+            rows[MASCOT_ROWS - 1].contains('▀') || rows[MASCOT_ROWS - 1].contains('▄'),
+            "the corgi sits on the rule: {rows:#?}"
         );
         assert!(
             rows[MASCOT_ROWS].contains('+'),
@@ -4994,6 +4997,32 @@ mod tests {
             bare.join("\n"),
             "the ledger under the banner is the frame without it"
         );
+    }
+
+    /// The corgi sits on the table: the drawing's last line is the line right
+    /// above the ledger's rule, with nothing between them.
+    #[test]
+    fn the_drawing_sits_on_the_ledger() {
+        let fixtures = six_accounts();
+        let entries = entries_of(&fixtures);
+        let display = DisplayConfig::default();
+
+        let poses = art::ENTRANCE
+            .iter()
+            .map(|(pose, _)| *pose)
+            .chain(std::iter::once(art::Pose::Idle(art::Idle::Rest)));
+        for pose in poses {
+            let rows = bannered(&posed_pane(&entries, &display, pose), 110, 40);
+
+            assert!(
+                rows[MASCOT_ROWS - 1].contains('▀') || rows[MASCOT_ROWS - 1].contains('▄'),
+                "{pose:?}: the corgi's last line is drawn: {rows:#?}"
+            );
+            assert!(
+                rows[MASCOT_ROWS].contains('+'),
+                "{pose:?}: the ledger follows the drawing: {rows:#?}"
+            );
+        }
     }
 
     #[test]
@@ -5042,13 +5071,8 @@ mod tests {
                 full[MASCOT_ROWS..].join("\n"),
                 "{pose:?}: the ledger never moves under the mascot"
             );
-            assert_eq!(
-                part[MASCOT_ROWS - 1].trim(),
-                "",
-                "{pose:?}: the blank row before the ledger never moves"
-            );
 
-            let banner: Vec<String> = part[..MASCOT_ROWS - 1]
+            let banner: Vec<String> = part[..MASCOT_ROWS]
                 .iter()
                 .map(|row| row.trim_end().to_string())
                 .collect();
@@ -5090,13 +5114,8 @@ mod tests {
                 rest[MASCOT_ROWS..].join("\n"),
                 "{action:?}: the ledger never moves under a fidgeting mascot"
             );
-            assert_eq!(
-                part[MASCOT_ROWS - 1].trim(),
-                "",
-                "{action:?}: the blank row before the ledger stays"
-            );
             assert!(
-                part[..MASCOT_ROWS - 1] != rest[..MASCOT_ROWS - 1],
+                part[..MASCOT_ROWS] != rest[..MASCOT_ROWS],
                 "{action:?} is visible in the banner"
             );
         }
@@ -5148,7 +5167,13 @@ mod tests {
                 .expect("right edge");
             let table = (first + last).div_ceil(2);
 
-            let drawn: Vec<char> = rows[0].chars().collect();
+            // The corgi's first drawn line: the air above it is blank.
+            let drawn: Vec<char> = rows
+                .iter()
+                .find(|row| row.contains('▀') || row.contains('▄') || row.contains('█'))
+                .expect("the corgi's first drawn line")
+                .chars()
+                .collect();
             let left = drawn
                 .iter()
                 .position(|cell| matches!(cell, '▀' | '▄' | '█'))
@@ -5170,7 +5195,13 @@ mod tests {
             // drawing itself rather than from a number written down here.
             let own: String = art::banner_at(width as u16, art::Pose::Idle(art::Idle::Rest))
                 .expect("room for the drawing")
-                .remove(0)
+                .into_iter()
+                .find(|line| {
+                    line.spans
+                        .iter()
+                        .any(|span| !span.content.trim().is_empty())
+                })
+                .expect("the drawing's first drawn line")
                 .spans
                 .iter()
                 .map(|span| span.content.as_ref())
