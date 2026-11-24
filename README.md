@@ -24,7 +24,8 @@ quorgi reads the credential each tool already has, asks the provider what is lef
 ## What it does
 
 - **Shows the number that matters, in one line.** `quorgi tabbar` prints `CX 57% · GLM 81%` and never waits for the network.
-- **Serves every surface from the same snapshot.** The tab bar, the popup, `quorgi get` and `quorgi get --json` cannot disagree about what an account holds.
+- **Serves every surface from the same snapshot.** The tab bar, the popup, `quorgi get`, `quorgi get --json` and an MCP tool cannot disagree about what an account holds.
+- **Speaks to an agent host.** `quorgi mcp` serves the same use cases to a model context protocol host over stdio: three tools, the same documents, the same request coordination.
 - **Keeps no scheduler outside a surface.** A refresh is an action taken by something visible: a person opens the popup, a tab bar notices stale data, a script runs `refresh`. Nothing else decides when to refresh.
 - **Arbitrates requests across surfaces.** One lock per account, a provider-specific minimum interval and a failure backoff live in shared state, so two terminals do not spend two requests on one account.
 - **Treats failure as data.** An expired login shows `auth!` beside the last known numbers and how old they are. A rate-limited provider keeps its previous snapshot.
@@ -80,6 +81,8 @@ When `get` or `refresh` streams its frames in such a terminal, and when the popu
 
 One row per window. The lines under an account carry its plan and reset cards, the rightmost column marks an account with a state to report (`*`), and the footer says how old the oldest snapshot is. On a pipe the same data prints one window per line as `label  window  percent  countdown`, with no frame and no colour.
 
+An agent host can ask the same questions: see [MCP](#mcp).
+
 ## Put it in a tab bar
 
 quorgi ships a Herdr surface: a tab bar entry, a popup panel and a keybinding to open it.
@@ -114,8 +117,9 @@ The popup draws the same corgi above the same ledger, and asks Herdr for the row
 | `quorgi auth login <account> [--timeout <secs>]` | Run a provider's device flow and store a managed credential. | Yes |
 | `quorgi setup [--apply]` | Print or write the Herdr setup. | No |
 | `quorgi doctor [--json]` | Diagnose files, config, credentials and state without opening a socket. | No |
+| `quorgi mcp [--verbose]` | Serve the same use cases to an MCP host over stdio: three tools, one process. | When a tool call refreshes |
 
-Exit codes: `get` exits 0 even when accounts fail — the failure is in the snapshot. `refresh` exits 1 when any account failed, so it works as a health check. A hard error — invalid config, unknown account id, unwritable data directory — exits 2, and so does a wrong invocation.
+Exit codes: `get` exits 0 even when accounts fail — the failure is in the snapshot. `refresh` exits 1 when any account failed, so it works as a health check. A hard error — invalid config, unknown account id, unwritable data directory — exits 2, and so does a wrong invocation. `mcp` exits 0 when its stdin closes, and 2 when it can no longer write to stdout.
 
 ## Configuration
 
@@ -372,7 +376,75 @@ One refresh is one coordinated attempt at one account. It may issue several prov
 
 One account and one window are shown; a real envelope holds every enabled account and every window the provider reported.
 
-`status` is one of `ok`, `unauthenticated`, `rate_limited`, `unavailable`, `misconfigured`. `age_secs` and `stale` are derived at print time from `observed_at` and the provider's freshness target; a snapshot stores what the provider said plus the outcome of the attempt. Timestamps are ISO-8601 UTC.
+`status` is one of `ok`, `unauthenticated`, `rate_limited`, `unavailable`, `misconfigured`, `held`. `age_secs` and `stale` are derived at print time from `observed_at` and the provider's freshness target; a snapshot stores what the provider said plus the outcome of the attempt. Timestamps are ISO-8601 UTC.
+
+## MCP
+
+`quorgi mcp` is an MCP server over stdio for any host that launches one: an agent, an editor, a CLI. It speaks the protocol revisions up to `2025-11-25`, which open with `initialize`, and `2026-07-28`, which carries the version in every request, so a host from either era connects.
+
+### Try it
+
+```bash
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | quorgi mcp
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_usage"}}' | quorgi mcp
+```
+
+Each command prints one line, the answer to its request. The second one is a real `get`: it refreshes what is due and answers with the envelope in `structuredContent` and, as text, in the first `content` block. The server asks for no handshake first, and it exits when its stdin closes.
+
+### Add it to a host
+
+Name the binary by its absolute path — `$(command -v quorgi)` prints it — because a host does not always share your shell's `PATH`.
+
+| Host | Command |
+| --- | --- |
+| Claude Code | `claude mcp add quorgi -- "$(command -v quorgi)" mcp` |
+| Codex | `codex mcp add quorgi -- "$(command -v quorgi)" mcp` |
+| OpenCode | `opencode mcp add quorgi -- "$(command -v quorgi)" mcp` |
+
+OpenCode writes the project's configuration unless you add `--global`.
+
+A host that reads an `mcpServers` file instead, such as Claude Code's `.mcp.json` or Cursor's `~/.cursor/mcp.json`, takes the same entry:
+
+```json
+{
+  "mcpServers": {
+    "quorgi": { "type": "stdio", "command": "/absolute/path/to/quorgi", "args": ["mcp"] }
+  }
+}
+```
+
+Each host decides what environment the server gets, and several pass little of their own, so a `QUORGI_HOME` exported in a shell is not guaranteed to reach it. When the accounts live outside the default location, pass it along:
+
+```bash
+claude mcp add quorgi -e QUORGI_HOME=/path/to/home -- "$(command -v quorgi)" mcp
+codex mcp add --env QUORGI_HOME=/path/to/home quorgi -- "$(command -v quorgi)" mcp
+opencode mcp add quorgi --env QUORGI_HOME=/path/to/home -- "$(command -v quorgi)" mcp
+```
+
+In a file it is `"env": {"QUORGI_HOME": "/path/to/home"}` inside the entry.
+
+Everything else comes from the files the CLI reads, and the server shares their snapshots and their request coordination: a refresh either of them made, the other reuses. The configuration is read on every call, so an edited `config.toml` applies without restarting the server.
+
+### The tools
+
+| Tool | Argument | Answers with |
+| --- | --- | --- |
+| `list_accounts` | none | What `accounts list --json` prints |
+| `get_usage` | `account`, optional | What `get [<account>] --json` prints |
+| `refresh_usage` | `account`, optional | What `refresh [<account>] --json` prints |
+
+`account` is an id as `list_accounts` reports it; left out, every enabled account is asked.
+
+### When a call goes wrong
+
+| The result says | It means | What to do |
+| --- | --- | --- |
+| `isError: true`, an account is `unauthenticated` | That account's login expired. The snapshot is still in the result. | Sign in again with the tool that owns the credential, or run `quorgi auth login <account>` for a managed one. |
+| `isError: true`, an account is `held` | A configured precondition did not match, so the refresh was not sent. | Ask from a network the precondition trusts, or change `expect`. |
+| `Unknown tool`, or `unknown argument` | The call named something the server does not have. | `tools/list` gives the names and each tool's one argument. |
+| The host could not start the server | `command` does not name the binary. | Give the absolute path. |
+
+Only `refresh_usage` reports a failed account this way: `get_usage` answers with the envelope and leaves the status in it, as `quorgi get` does. `--verbose` puts the CLI's diagnostics on stderr; stdout carries protocol messages only.
 
 ## Files
 
@@ -401,12 +473,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The workspace has four crates:
+The workspace has five crates:
 
 ```
 crates/core/       domain model, config, credentials, coordination, snapshots, formatting
 crates/providers/  one module per provider behind the registry; no scheduling or formatting
 crates/api/        the `quorgi` library: the use cases every surface runs, the crate an embedder adds
+crates/mcp/        the `quorgi-mcp` library: the MCP surface that `quorgi mcp` serves, three tools over stdio
 crates/cli/        the `quorgi-cli` package: the `quorgi` binary and the ledgers it draws
 ```
 
