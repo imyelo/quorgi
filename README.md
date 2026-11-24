@@ -26,6 +26,7 @@ quorgi reads the credential each tool already has, asks the provider what is lef
 - **Shows the number that matters, in one line.** `quorgi tabbar` prints `CX 57% · GLM 81%` and never waits for the network.
 - **Serves every surface from the same snapshot.** The tab bar, the popup, `quorgi get`, `quorgi get --json` and an MCP tool cannot disagree about what an account holds.
 - **Speaks to an agent host.** `quorgi mcp` serves the same use cases to a model context protocol host over stdio: three tools, the same documents, the same request coordination.
+- **Speaks to a JavaScript host.** The `quorgi` npm package runs the CLI and returns its JSON typed, so an extension or a plugin reads the same snapshot as every other surface.
 - **Keeps no scheduler outside a surface.** A refresh is an action taken by something visible: a person opens the popup, a tab bar notices stale data, a script runs `refresh`. Nothing else decides when to refresh.
 - **Arbitrates requests across surfaces.** One lock per account, a provider-specific minimum interval and a failure backoff live in shared state, so two terminals do not spend two requests on one account.
 - **Treats failure as data.** An expired login shows `auth!` beside the last known numbers and how old they are. A rate-limited provider keeps its previous snapshot.
@@ -446,6 +447,21 @@ Everything else comes from the files the CLI reads, and the server shares their 
 
 Only `refresh_usage` reports a failed account this way: `get_usage` answers with the envelope and leaves the status in it, as `quorgi get` does. `--verbose` puts the CLI's diagnostics on stderr; stdout carries protocol messages only.
 
+## ESM
+
+`quorgi` on npm is a thin typed wrapper for a JavaScript host: an editor extension, a plugin, a bundle. It runs the CLI, reads the JSON it prints, and adds nothing else — no cache, no retry, no timeout of its own — so a host cannot disagree with the CLI about what an account holds.
+
+The package is not published yet. [packages/esm/README.md](packages/esm/README.md) has the install steps, the options and the errors.
+
+```ts
+import { getUsage } from "quorgi";
+
+const { accounts } = await getUsage(); // what `quorgi get --json` prints
+const stored = await getUsage({ cachedOnly: true }); // stored snapshots only: no request
+```
+
+A failed account is not a rejected promise: it is in the envelope with its `status` and `error`, as the CLI prints it. Only the wrapper's own failures reject, each a `QuorgiError` with a `code`.
+
 ## Files
 
 | Path | Holds |
@@ -471,9 +487,11 @@ Only `refresh_usage` reports a failed account this way: `get_usage` answers with
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo build -p quorgi-cli # the package's tests run the binary
+npm --prefix packages/esm ci && npm --prefix packages/esm test
 ```
 
-The workspace has five crates:
+The workspace has five crates and one npm package:
 
 ```
 crates/core/       domain model, config, credentials, coordination, snapshots, formatting
@@ -481,9 +499,10 @@ crates/providers/  one module per provider behind the registry; no scheduling or
 crates/api/        the `quorgi` library: the use cases every surface runs, the crate an embedder adds
 crates/mcp/        the `quorgi-mcp` library: the MCP surface that `quorgi mcp` serves, three tools over stdio
 crates/cli/        the `quorgi-cli` package: the `quorgi` binary and the ledgers it draws
+packages/esm/      the `quorgi` npm package: a typed wrapper that runs the CLI and reads its JSON
 ```
 
-CI runs format, clippy and tests on macOS and Linux. Provider responses are kept as fixtures under `crates/providers/tests/fixtures/`, including live captures, so a changed response shows up as a failing parse rather than a wrong number.
+CI runs format, clippy and tests on macOS and Linux, then the npm package's typecheck, tests and build. Provider responses are kept as fixtures under `crates/providers/tests/fixtures/`, including live captures, so a changed response shows up as a failing parse rather than a wrong number.
 
 Design decisions live in `docs/adr/`, one page each. Product vocabulary — provider, account, window, snapshot, surface — is defined in `GLOSSARY.md`; the code and this README use those words in that sense.
 
