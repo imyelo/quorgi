@@ -24,19 +24,23 @@ use jiff::Timestamp;
 
 use quorgi_core::clock::{Clock, SystemClock};
 use quorgi_core::config::{self, Config};
-use quorgi_core::coordinator::{Coordinator, Outcome, REFRESH_TIMEOUT, RefreshPolicy, Trigger};
+pub use quorgi_core::coordinator::Trigger;
+use quorgi_core::coordinator::{Coordinator, Outcome, REFRESH_TIMEOUT, RefreshPolicy};
 use quorgi_core::credential;
-use quorgi_core::domain::{Account, ErrorInfo, Failure, Observation, Snapshot, Status};
+pub use quorgi_core::domain::{Account, Status};
+use quorgi_core::domain::{ErrorInfo, Failure, Observation, Snapshot};
+use quorgi_core::envelope;
 use quorgi_core::lock::AccountLock;
-use quorgi_core::paths::Paths;
+pub use quorgi_core::paths::Paths;
 use quorgi_core::precondition::{self, Facts, PublicIpConfig, Verdict};
-use quorgi_core::redact::redact;
+pub use quorgi_core::redact::redact;
 use quorgi_core::state::StateStore;
 use quorgi_core::store::SnapshotStore;
 use quorgi_core::trigger;
-use quorgi_providers::http::HttpClient;
+pub use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch, pubip};
 
+pub use quorgi_core::accounts::{AccountView, render_list_json};
 pub use startup::StartupProblem;
 
 /// Everything a command reads, or the reason it cannot start.
@@ -132,6 +136,23 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The envelope for these reports with each account judged against its own TTL at
+/// `now`: the JSON `get --json` prints, from the one mapping every surface shares.
+pub fn envelope_json_at(reports: &[Report], now: Timestamp) -> String {
+    let snapshots: Vec<&Snapshot> = reports.iter().map(|report| &report.snapshot).collect();
+    envelope::render_json_at_with(&snapshots, now, |snapshot| {
+        reports
+            .iter()
+            .find(|report| report.snapshot.account == snapshot.account)
+            .map(|report| report.ttl_secs)
+    })
+}
+
+/// [`envelope_json_at`] at this instant.
+pub fn envelope_json(reports: &[Report]) -> String {
+    envelope_json_at(reports, Timestamp::now())
+}
+
 impl App {
     /// The use cases for this machine: the paths the process's environment names.
     pub fn open() -> Result<Self, StartupProblem> {
@@ -209,6 +230,16 @@ impl App {
                 .filter(|account| account.enabled)
                 .collect()),
         }
+    }
+
+    /// Every configured account as `accounts list` shows it, enabled or not, in the
+    /// configuration's order. Nothing here is asked of a provider.
+    pub fn account_views(&self) -> Vec<AccountView> {
+        self.config
+            .accounts
+            .iter()
+            .map(AccountView::from_account)
+            .collect()
     }
 
     /// The TTL and interval in force for one account.

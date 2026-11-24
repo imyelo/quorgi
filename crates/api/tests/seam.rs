@@ -8,7 +8,7 @@
 
 use std::fs;
 
-use quorgi::{App, Error};
+use quorgi::{App, Error, render_list_json};
 use quorgi_core::coordinator::Trigger;
 use quorgi_core::domain::Status;
 use quorgi_core::envelope;
@@ -194,5 +194,86 @@ fn a_missing_configuration_is_an_empty_account_list_not_a_failure() {
         app.accounts(None)
             .expect("no accounts to refuse")
             .is_empty()
+    );
+}
+
+#[test]
+fn the_account_list_names_every_configured_account_enabled_or_not() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let home = directory.path();
+    fs::write(
+        home.join("config.toml"),
+        "[[accounts]]\nid = \"deepseek-main\"\nprovider = \"deepseek\"\n\
+         credential = { kind = \"secret\", name = \"deepseek-main\" }\n\
+         [[accounts]]\nid = \"codex-work\"\nprovider = \"codex\"\nenabled = false\n\
+         credential = { kind = \"file\", name = \"/Users/me/.codex/auth.json\" }\n",
+    )
+    .expect("write config");
+    let root = home.to_path_buf();
+    let paths = Paths::from_lookup(|name| (name == "QUORGI_HOME").then(|| root.clone().into()));
+
+    let app = App::from_paths(&paths).expect("a valid config");
+
+    let views = app.account_views();
+    assert_eq!(views.len(), 2, "a disabled account is still configured");
+    assert_eq!(views[0].id, "deepseek-main");
+    assert!(views[0].enabled);
+    assert_eq!(views[1].id, "codex-work");
+    assert!(!views[1].enabled);
+    assert_eq!(
+        app.accounts(None).expect("the enabled accounts").len(),
+        1,
+        "asking still skips a disabled account"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&render_list_json(&views)).expect("valid JSON");
+    assert_eq!(json["schema_version"], 1);
+    assert_eq!(json["accounts"][0]["id"], "deepseek-main");
+    assert_eq!(json["accounts"][0]["credential"]["kind"], "secret");
+    assert_eq!(json["accounts"][1]["enabled"], false);
+}
+
+#[test]
+fn the_envelope_json_judges_each_account_against_its_own_ttl() {
+    let home = Home::with_deepseek_account();
+    let app = home.app();
+    let accounts = app.accounts(None).expect("the one account is configured");
+    let (reports, _) = app
+        .query(
+            &accounts,
+            Some(&Stub),
+            Trigger::Implicit,
+            false,
+            &mut |_, _| {},
+        )
+        .expect("one refresh runs");
+
+    // Two hours on: past DeepSeek's 1800 s TTL, so a mapping that lost the TTL would
+    // still say the data is fresh.
+    let now = jiff::Timestamp::now();
+    let later = now
+        .checked_add(jiff::SignedDuration::from_secs(7_200))
+        .expect("two hours is a fine instant");
+    let snapshots: Vec<_> = reports
+        .iter()
+        .map(|report| report.snapshot.clone())
+        .collect();
+    let by_hand = envelope::render_json_at_with(&snapshots, later, |snapshot| {
+        reports
+            .iter()
+            .find(|report| report.snapshot.account == snapshot.account)
+            .map(|report| report.ttl_secs)
+    });
+
+    let json = quorgi::envelope_json_at(&reports, later);
+    assert_eq!(json, by_hand, "one mapping, written once");
+    let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
+    assert_eq!(parsed["accounts"][0]["stale"], true);
+    assert_eq!(parsed["accounts"][0]["age_secs"], 7_200);
+    assert_eq!(
+        quorgi::envelope_json_at(&[], now),
+        "{\"schema_version\":4,\"accounts\":[]}",
+        "no reports is an empty envelope, not an error"
     );
 }
