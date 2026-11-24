@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/providers", "crates/api", "crates/cli"]
+members = ["crates/core", "crates/providers", "crates/api", "crates/mcp", "crates/cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,7 @@ license = "Apache-2.0"
 [workspace.dependencies]
 quorgi-core = { path = "crates/core" }
 quorgi = { path = "crates/api" }
+quorgi-mcp = { path = "crates/mcp" }
 quorgi-providers = { path = "crates/providers" }
 jiff = { version = "0.2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
