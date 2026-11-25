@@ -27,7 +27,7 @@ quorgi reads the credential each tool already has, asks the provider what is lef
 - **Serves every surface from the same snapshot.** The tab bar, the popup, `quorgi get`, `quorgi get --json` and an MCP tool cannot disagree about what an account holds.
 - **Speaks to an agent host.** `quorgi mcp` serves the same use cases to a model context protocol host over stdio: three tools, the same documents, the same request coordination.
 - **Speaks to a JavaScript host.** The `quorgi` npm package runs the CLI and returns its JSON typed, so an extension or a plugin reads the same snapshot as every other surface.
-- **Keeps no scheduler outside a surface.** A refresh is an action taken by something visible: a person opens the popup, a tab bar notices stale data, a script runs `refresh`. Nothing else decides when to refresh.
+- **Keeps no scheduler outside a surface.** A refresh is an action taken by something visible: a person opens the popup, a tab bar or an open pane notices stale data, a script runs `refresh`. Nothing else decides when to refresh.
 - **Arbitrates requests across surfaces.** One lock per account, a provider-specific minimum interval and a failure backoff live in shared state, so two terminals do not spend two requests on one account.
 - **Treats failure as data.** An expired login shows `auth!` beside the last known numbers and how old they are. A rate-limited provider keeps its previous snapshot.
 - **Never writes another tool's credential.** Files and keychain entries are read-only. The one exception is a credential quorgi obtained itself, and even that is never refreshed.
@@ -110,7 +110,7 @@ The popup draws the same corgi above the same ledger, and asks Herdr for the row
 | `quorgi get [<account>] [--cached-only] [--json] [--verbose]` | Refresh stale accounts, then print snapshots. `--cached-only` reads files only. | Refreshes unless `--cached-only` |
 | `quorgi refresh [<account>] [--json]` | Refresh explicitly and write snapshots. | Unless a successful attempt is still inside the minimum interval |
 | `quorgi tabbar` | Print the one-line summary. Starts a detached refresh when data is stale; never waits for it. | Only that detached refresh |
-| `quorgi pane` | Draw the popup body in a terminal. | One refresh behind the first frame |
+| `quorgi pane` | Draw the popup body in a terminal, refreshing rows that age while it stays open. | One behind the first frame, then stale rows as they age |
 | `quorgi open` | Open the Herdr popup, measured to fit the accounts on disk. | No |
 | `quorgi accounts list [--json]` | List declared accounts in declaration order. | No |
 | `quorgi accounts add …` | Write one account to `config.toml`. | No |

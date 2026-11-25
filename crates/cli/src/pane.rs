@@ -19,10 +19,12 @@
 //! The first frame comes from the cache on purpose — opening the pane is not a reason
 //! to wait for a socket. The refresh it then asks for is implicit, like `get` and the
 //! tab bar: fresh data costs no request, and stale data still waits for the interval
-//! and any backoff. Opening the pane is not a person overriding freshness; pressing
-//! `r` is, and that one is explicit. While the interval holds the footer drops the
-//! `r refresh` hint: the pane offers a key only while it would work, and a press it
-//! would refuse is ignored without a word.
+//! and any backoff. A pane left open keeps asking on the tab bar's own cadence: an
+//! account the tab bar is configured not to show is polled by no other surface, and a
+//! popup must not be the one place it can rot. Opening the pane is not a person
+//! overriding freshness; pressing `r` is, and that one is explicit. While the interval
+//! holds the footer drops the `r refresh` hint: the pane offers a key only while it
+//! would work, and a press it would refuse is ignored without a word.
 //!
 //! The popup cannot grow at runtime, but its launch size is ours to choose: `quorgi
 //! open`, the action Herdr's keybinding invokes, measures the stored accounts and asks
@@ -156,6 +158,14 @@ const CARD_MIN_WIDTH: usize = 8;
 /// the spinner. The spinner follows this clock and not the keypresses, so a held key
 /// cannot spin it faster than a person can read.
 const TICK: Duration = Duration::from_millis(250);
+/// How often a pane left open re-asks the coordinator about what it draws.
+///
+/// The tab bar runs on this cadence too, and for the same reason: an account the tab
+/// bar is configured not to show is polled by no other surface. Waiting bounds how
+/// late a row that went stale is noticed; it does not bound requests, because the
+/// coordinator compares each account's TTL, interval and backoff before it opens a
+/// socket. A pane showing current numbers asks nothing at all.
+const RECHECK: Duration = Duration::from_secs(30);
 /// The frames of the running spinner, in order.
 ///
 /// Every glyph is one cell wide, so the key group cannot shift the rest of the footer
@@ -2848,6 +2858,34 @@ fn refresh_ready(
     })
 }
 
+/// Whether the pane should ask the coordinator again.
+///
+/// The opening sweep is unconditional: the pane has not asked yet, and the coordinator
+/// turns a fresh cache into a no-op. After that the loop waits out [`RECHECK`] and asks
+/// only when something it draws has stopped being fresh. A never-observed account is
+/// not *stale* — it has no age to compare — but it is not fresh either, and this sweep
+/// is what gives it its first snapshot.
+fn sweep_due(entries: &[Entry<'_>], now: Timestamp, since_last: Option<Duration>) -> bool {
+    match since_last {
+        None => true,
+        Some(elapsed) => {
+            elapsed >= RECHECK && entries.iter().any(|entry| !fresh_account(entry, now))
+        }
+    }
+}
+
+/// Whether one drawn account may still answer without a request.
+///
+/// An account without a policy is skipped: the worker skips it too, so it can neither
+/// make the pane ask nor be refreshed by the answer.
+fn fresh_account(entry: &Entry<'_>, now: Timestamp) -> bool {
+    let Some(ttl_secs) = entry.ttl_secs else {
+        return true;
+    };
+    let observed_at = entry.snapshot.and_then(|snapshot| snapshot.observed_at);
+    Freshness::measure(observed_at, now, Some(ttl_secs)).is_fresh()
+}
+
 /// The interactive half: cache first, one refresh behind it, then keep drawing.
 fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
     let accounts: Vec<Account> = environment
@@ -2863,7 +2901,9 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
 
     let mut refreshing = false;
     let mut spinner_frame = 0u8;
-    let mut opened = false;
+    // When the loop last asked the coordinator to refresh anything stale. `None` until
+    // the opening sweep, which is why that first ask is unconditional.
+    let mut last_check: Option<Instant> = None;
     let mut notice: Option<String> = None;
     // The first account drawn. The loop owns it and nothing else moves it: a refresh,
     // its completion and a resize all leave it where the person put it, and the
@@ -2911,14 +2951,15 @@ fn interactive(environment: &App, mut screen: Screen) -> io::Result<()> {
 
         // Opening the pane asks only for what the cache cannot answer: one implicit
         // refresh starts behind the first frame, so fresh data costs no request and
-        // stale data opens the socket after the cache is on screen. The worker takes
-        // the account lock and the coordinator's gates decide the rest.
-        if !opened {
-            opened = true;
-            if !refreshing {
-                refreshing = true;
-                worker.start(sender.clone(), Trigger::Implicit);
-            }
+        // stale data opens the socket after the cache is on screen. A pane left open
+        // asks again on [`RECHECK`], so a row that ages while a person watches it is
+        // refreshed without a keypress. The worker takes the account lock and the
+        // coordinator's gates decide the rest.
+        let since_last = last_check.map(|at| at.elapsed());
+        if !refreshing && sweep_due(&entries, now, since_last) {
+            last_check = Some(Instant::now());
+            refreshing = true;
+            worker.start(sender.clone(), Trigger::Implicit);
         }
 
         // A refresh that finished while we were drawing is picked up here, before the
@@ -4670,6 +4711,70 @@ mod tests {
         assert!(
             refresh_ready(&state, accounts, &app, now()),
             "a person retrying after a failure is asking whether the fix worked"
+        );
+    }
+
+    #[test]
+    fn the_opening_sweep_asks_before_it_has_waited() {
+        let snapshot = snapshot("codex-main", "codex", Status::Ok);
+        let entries = [entry("main", "codex", &snapshot)];
+
+        assert!(
+            sweep_due(&entries, now(), None),
+            "the first ask is unconditional; the coordinator turns a fresh cache into a no-op"
+        );
+    }
+
+    #[test]
+    fn current_numbers_do_not_make_a_waiting_pane_ask() {
+        let snapshot = snapshot("codex-main", "codex", Status::Ok);
+        let entries = [entry("main", "codex", &snapshot)];
+
+        assert!(
+            !sweep_due(&entries, now(), Some(RECHECK)),
+            "a frame inside every TTL has nothing for a sweep to find"
+        );
+    }
+
+    #[test]
+    fn a_row_becomes_due_once_the_wait_has_passed_and_its_ttl_has_lapsed() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.observed_at = Some(now() - jiff::SignedDuration::from_secs(301));
+        let entries = [entry("main", "codex", &snapshot)];
+
+        assert!(
+            !sweep_due(&entries, now(), Some(RECHECK - Duration::from_secs(1))),
+            "a stale row still waits out the pane's own cadence"
+        );
+        assert!(
+            sweep_due(&entries, now(), Some(RECHECK)),
+            "one wait later, the account its TTL gave up on is asked about"
+        );
+    }
+
+    #[test]
+    fn an_account_never_observed_is_what_the_sweep_looks_for() {
+        let mut snapshot = snapshot("codex-main", "codex", Status::Ok);
+        snapshot.observed_at = None;
+        let entries = [entry("main", "codex", &snapshot)];
+
+        assert!(
+            sweep_due(&entries, now(), Some(RECHECK)),
+            "not stale, but not fresh either: this sweep gives it its first snapshot"
+        );
+    }
+
+    #[test]
+    fn an_account_without_a_policy_cannot_make_the_pane_ask() {
+        let snapshot = snapshot("codex-main", "codex", Status::Ok);
+        let entries = [Entry {
+            ttl_secs: None,
+            ..entry("main", "codex", &snapshot)
+        }];
+
+        assert!(
+            !sweep_due(&entries, now(), Some(RECHECK)),
+            "the worker skips it, so asking for it would reach no provider"
         );
     }
 

@@ -9,8 +9,9 @@
 //! `tabbar` prints one line from the snapshots and starts a detached refresh for
 //! accounts whose data is stale — that is the only query it ever makes, and
 //! `[tabbar] trigger_refresh = false` removes it.
-//! `pane` draws the same snapshots in a terminal, asks for one refresh behind the
-//! first frame, and falls back to `get`'s text when its stdout is not a terminal.
+//! `pane` draws the same snapshots in a terminal, asks for a refresh behind the first
+//! frame and again as rows go stale while it stays open, and falls back to `get`'s
+//! text when its stdout is not a terminal.
 //! `open` asks Herdr for the popup height the stored data needs.
 //!
 //! The first two commands go through the coordinator, which owns the per-account
