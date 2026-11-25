@@ -304,6 +304,7 @@ endpoint can be reached, the check fails closed — the query is held with
 | `qianwen` | Qianwen Token Plan windows and pay-as-you-go balance, through the official CLI's console session. | `keychain` or `managed` | `~/.qianwen` |
 | `deepseek` | DeepSeek prepaid balance, per currency. No windows. | API key | — |
 | `pen` | pen.dev plan allowances for the personal organization: image generations, agent days, the hosted-model credit, and the plan name. | `file` pointing at a pen.dev session file | `~/.pencil` |
+| `antigravity` | Antigravity plan windows for the Gemini and third-party model families: the 5-hour and weekly limits, and the plan name. | `keychain` (`gemini/antigravity`) | `~/.gemini/antigravity-cli` |
 
 Every provider accepts `options.base_url` for a mirror or a relay; `newapi` requires it, because it has no default host. `newapi` also takes `mode = "account" | "token"` and an optional `user_id`; `magpie` takes `upstream = "<provider>/<kind>"`.
 

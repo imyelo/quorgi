@@ -106,6 +106,61 @@ fn an_unregistered_account_is_refused_by_the_registry_without_a_request() {
     assert!(replay.requests().is_empty());
 }
 
+#[test]
+fn antigravity_discovery_offers_the_cli_keychain_without_reading_it() {
+    let home = tempfile::TempDir::new().expect("temp home");
+    std::fs::create_dir_all(home.path().join(".gemini").join("antigravity-cli"))
+        .expect("the agy config directory");
+    let replay = Replay::new(Vec::new());
+    let context = quorgi_providers::discover::Context {
+        http: &replay,
+        home: Some(home.path()),
+        codex_home: None,
+        magpie_base_url: "http://127.0.0.1:1",
+    };
+
+    let report = quorgi_providers::discover::discover(quorgi_providers::antigravity::ID, &context);
+
+    assert_eq!(
+        report.availability,
+        quorgi_providers::discover::Availability::Supported
+    );
+    assert_eq!(report.candidates.len(), 1);
+    let candidate = &report.candidates[0];
+    assert_eq!(candidate.provider, "antigravity");
+    assert_eq!(candidate.suggested_id, "antigravity");
+    assert_eq!(
+        candidate.credential_kind,
+        quorgi_core::domain::CredentialKind::Keychain
+    );
+    assert_eq!(
+        candidate.credential_name.as_deref(),
+        Some("gemini/antigravity"),
+        "the entry the agy CLI writes"
+    );
+    assert!(replay.requests().is_empty(), "discovery reads no secret");
+}
+
+#[test]
+fn antigravity_discovery_is_empty_without_the_cli_directory() {
+    let home = tempfile::TempDir::new().expect("temp home");
+    let replay = Replay::new(Vec::new());
+    let context = quorgi_providers::discover::Context {
+        http: &replay,
+        home: Some(home.path()),
+        codex_home: None,
+        magpie_base_url: "http://127.0.0.1:1",
+    };
+
+    let report = quorgi_providers::discover::discover(quorgi_providers::antigravity::ID, &context);
+
+    assert_eq!(
+        report.availability,
+        quorgi_providers::discover::Availability::Supported
+    );
+    assert!(report.candidates.is_empty());
+}
+
 fn registry_fetch(account: &Account, http: &dyn HttpClient) -> Result<Observation, Failure> {
     let credential = credential::resolve(&account.credential, Path::new(NO_SECRETS), now())?;
     let context = FetchContext {

@@ -172,9 +172,11 @@ fn read_file(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
 
 /// One keychain entry's value: JSON with an access token, or the token itself.
 ///
-/// The official `qianwen` CLI writes `{access_token, expires_at, user}`; a raw token
-/// is accepted so a keychain entry written by another tool still works. The value is
-/// never quoted in a diagnostic.
+/// The official `qianwen` CLI writes `{access_token, expires_at, user}`; `agy` writes
+/// its OAuth object through the Go keyring library, which wraps the JSON as
+/// `go-keyring-base64:<base64>` under `{token:{access_token, expiry}}`. Both envelopes
+/// are unwrapped here, and a raw token is accepted so a keychain entry written by
+/// another tool still works. The value is never quoted in a diagnostic.
 fn read_keychain(credential: &CredentialRef) -> Result<StoredCredential, Failure> {
     let (service, account) = keychain_parts(credential)?;
     let output = keychain_output(service, account)?;
@@ -279,6 +281,30 @@ fn keychain_output(_service: &str, _account: &str) -> Result<Vec<u8>, Failure> {
     ))
 }
 
+/// The prefix the Go keyring library puts in front of a base64-encoded value.
+const GO_KEYRING_PREFIX: &str = "go-keyring-base64:";
+
+/// The JSON inside a Go keyring wrapper, when the value carries one.
+///
+/// A malformed wrapper is reported by the entry's name, never by any part of its value.
+fn unwrap_go_keyring(text: &str, credential: &CredentialRef) -> Result<Option<String>, Failure> {
+    let Some(encoded) = text.strip_prefix(GO_KEYRING_PREFIX) else {
+        return Ok(None);
+    };
+
+    let unreadable = || {
+        Failure::misconfigured(format!(
+            "the keychain entry {} is not a readable go-keyring value",
+            credential.name.as_deref().unwrap_or("<unnamed>")
+        ))
+    };
+
+    let bytes = base64_decode(encoded.trim()).ok_or_else(unreadable)?;
+    let decoded = String::from_utf8(bytes).map_err(|_| unreadable())?;
+
+    Ok(Some(decoded))
+}
+
 /// A keychain value as a credential: JSON with `access_token`, or the raw token.
 fn parse_keychain_value(
     text: &str,
@@ -290,6 +316,9 @@ fn parse_keychain_value(
             "the keychain entry is empty; is the owning tool logged in?",
         ));
     }
+
+    let decoded = unwrap_go_keyring(text, credential)?;
+    let text = decoded.as_deref().unwrap_or(text);
 
     let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
         return Ok(StoredCredential {
@@ -305,6 +334,11 @@ fn parse_keychain_value(
             value
                 .get("tokens")
                 .and_then(|tokens| tokens.get("access_token"))
+        })
+        .or_else(|| {
+            value
+                .get("token")
+                .and_then(|token| token.get("access_token"))
         })
         .and_then(scalar_text)
         .filter(|token| !token.trim().is_empty())
@@ -322,6 +356,7 @@ fn parse_keychain_value(
                 .get("tokens")
                 .and_then(|tokens| tokens.get("expires_at"))
         })
+        .or_else(|| value.get("token").and_then(|token| token.get("expiry")))
         .and_then(scalar_text);
     let account_id = value
         .get("account_id")
@@ -626,12 +661,12 @@ fn jwt_expiry(token: &str) -> Option<i64> {
         return None;
     }
 
-    let decoded = base64url_decode(payload)?;
+    let decoded = base64_decode(payload)?;
     let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
     value.get("exp")?.as_i64()
 }
 
-fn base64url_decode(input: &str) -> Option<Vec<u8>> {
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let mut accumulator = 0u32;
     let mut bits = 0u32;
     let mut out = Vec::with_capacity(input.len() * 3 / 4);
@@ -641,9 +676,11 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
             b'A'..=b'Z' => byte - b'A',
             b'a'..=b'z' => byte - b'a' + 26,
             b'0'..=b'9' => byte - b'0' + 52,
-            b'-' => 62,
-            b'_' => 63,
-            b'=' => continue,
+            // Both alphabets: a JWT payload is base64url, and the Go keyring wraps its
+            // value as standard base64.
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' | b'\n' | b'\r' => continue,
             _ => return None,
         } as u32;
 
@@ -660,7 +697,7 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64url_decode, expiry, jwt_expired, parse_keychain_value, read};
+    use super::{base64_decode, expiry, jwt_expired, parse_keychain_value, read};
     use crate::domain::{CredentialKind, CredentialRef};
     use jiff::Timestamp;
 
@@ -741,7 +778,7 @@ mod tests {
     #[test]
     fn base64url_round_trips() {
         assert_eq!(
-            base64url_decode(&base64url_encode(b"{\"exp\":123}")),
+            base64_decode(&base64url_encode(b"{\"exp\":123}")),
             Some(b"{\"exp\":123}".to_vec())
         );
     }
@@ -760,6 +797,42 @@ mod tests {
         assert_eq!(
             stored.expires_at,
             Some("2026-12-01T00:00:00Z".parse().expect("timestamp"))
+        );
+    }
+
+    #[test]
+    fn a_go_keyring_value_carries_the_token_inside_its_envelope() {
+        let credential = CredentialRef {
+            kind: CredentialKind::Keychain,
+            name: Some("gemini/antigravity".to_string()),
+        };
+        let json = r#"{"token":{"access_token":"oauth-token","refresh_token":"refresh","expiry":"2026-11-25T21:20:41Z"},"auth_method":"consumer"}"#;
+        let value = format!("go-keyring-base64:{}", base64url_encode(json.as_bytes()));
+
+        let stored = parse_keychain_value(&value, &credential).expect("the envelope reads");
+
+        assert_eq!(stored.access_token.as_deref(), Some("oauth-token"));
+        assert_eq!(
+            stored.expires_at,
+            Some("2026-11-25T21:20:41Z".parse().expect("timestamp"))
+        );
+    }
+
+    #[test]
+    fn a_broken_go_keyring_envelope_is_misconfigured() {
+        let credential = CredentialRef {
+            kind: CredentialKind::Keychain,
+            name: Some("gemini/antigravity".to_string()),
+        };
+
+        let failure = parse_keychain_value("go-keyring-base64:not base64!", &credential)
+            .expect_err("an unreadable envelope");
+
+        assert_eq!(failure.status, crate::domain::Status::Misconfigured);
+        assert!(
+            failure.message.contains("gemini/antigravity"),
+            "the entry is named: {}",
+            failure.message
         );
     }
 

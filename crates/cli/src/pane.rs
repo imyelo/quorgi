@@ -2335,6 +2335,7 @@ pub(crate) fn provider_name(id: &str) -> &str {
         "minimax" => "MiniMax",
         "newapi" => "NewAPI",
         "magpie" => "magpie",
+        "antigravity" => "Antigravity",
         other => other,
     }
 }

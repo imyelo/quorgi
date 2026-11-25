@@ -94,7 +94,8 @@ registry!(
     magpie,
     qianwen,
     deepseek => "DS",
-    pen => "PEN"
+    pen => "PEN",
+    antigravity => "AGY"
 );
 
 /// The registry entry for one id, if this build registers it.
@@ -178,6 +179,7 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
 
 mod common;
 
+pub mod antigravity;
 pub mod codex;
 pub mod deepseek;
 pub mod discover;
@@ -207,6 +209,7 @@ mod tests {
         "qianwen",
         "deepseek",
         "pen",
+        "antigravity",
     ];
 
     #[test]
@@ -220,6 +223,7 @@ mod tests {
         // `deepseek` derives from whatever casing the account was given: both state theirs.
         assert_eq!(short("codex"), Some("CX"));
         assert_eq!(short("deepseek"), Some("DS"));
+        assert_eq!(short("antigravity"), Some("AGY"));
 
         // A provider whose label already reads right states nothing and derives it.
         assert_eq!(short("zai"), None);

@@ -22,6 +22,9 @@
 //!   environment variable is a third source the documentation names, but only the two
 //!   files are offered: a developer key is unproven against the endpoint this adapter
 //!   reads, and a candidate that cannot answer is worse than none.
+//! - **antigravity** reports one keychain candidate when the `agy` CLI's
+//!   `~/.gemini/antigravity-cli` directory exists. Like qianwen, it does not read the
+//!   keychain entry: the candidate names `gemini/antigravity` for the user to confirm.
 //!
 //! Every other registered provider answers [`Availability::Unsupported`], so the
 //! command says "not in this build" instead of staying silent.
@@ -42,7 +45,7 @@ use quorgi_core::redact::Redactor;
 
 use crate::common::{endpoint_url, lenient_text};
 use crate::http::{HttpClient, HttpError, HttpRequest, USER_AGENT};
-use crate::{codex, magpie, pen, qianwen};
+use crate::{antigravity, codex, magpie, pen, qianwen};
 
 /// Everything discovery can look at. Nothing here is used to write.
 pub struct Context<'a> {
@@ -96,6 +99,7 @@ pub fn discover(provider: &'static str, ctx: &Context<'_>) -> Report {
         magpie::ID => magpie_upstreams(ctx),
         qianwen::ID => qianwen_cli(ctx),
         pen::ID => pen_sessions(ctx),
+        antigravity::ID => antigravity_cli(ctx),
         _ => Report {
             provider,
             availability: Availability::Unsupported,
@@ -256,6 +260,44 @@ fn qianwen_cli(ctx: &Context<'_>) -> Report {
             suggested_id: "qianwen-personal".to_string(),
             credential_kind: CredentialKind::Keychain,
             credential_name: Some("qianwen-cli/cli_credentials".to_string()),
+            options: Vec::new(),
+        }],
+    )
+}
+
+// --- antigravity --------------------------------------------------------------
+
+/// One keychain candidate when the `agy` CLI has a config directory.
+///
+/// The CLI writes its OAuth token to `gemini/antigravity`; its config directory is the
+/// evidence that it has run and logged in. Discovery names the item and does not read
+/// it, so an account is never created by looking.
+fn antigravity_cli(ctx: &Context<'_>) -> Report {
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = ctx;
+        return unavailable(
+            antigravity::ID,
+            "keychain credentials are not supported on this platform".to_string(),
+        );
+    }
+
+    let Some(home) = ctx.home else {
+        return report(antigravity::ID, Vec::new());
+    };
+    let directory = home.join(".gemini").join("antigravity-cli");
+    if !directory.is_dir() {
+        return report(antigravity::ID, Vec::new());
+    }
+
+    report(
+        antigravity::ID,
+        vec![Candidate {
+            provider: antigravity::ID,
+            source: format!("{} (keychain gemini/antigravity)", directory.display()),
+            suggested_id: antigravity::ID.to_string(),
+            credential_kind: CredentialKind::Keychain,
+            credential_name: Some("gemini/antigravity".to_string()),
             options: Vec::new(),
         }],
     )
