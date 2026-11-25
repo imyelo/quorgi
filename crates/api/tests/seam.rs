@@ -249,16 +249,20 @@ fn the_envelope_json_judges_each_account_against_its_own_ttl() {
         )
         .expect("one refresh runs");
 
-    // Two hours on: past DeepSeek's 1800 s TTL, so a mapping that lost the TTL would
-    // still say the data is fresh.
-    let now = jiff::Timestamp::now();
-    let later = now
-        .checked_add(jiff::SignedDuration::from_secs(7_200))
-        .expect("two hours is a fine instant");
+    // Two hours after the observation: past DeepSeek's 1800 s TTL, so a mapping that
+    // lost the TTL would still say the data is fresh. The two hours are counted from
+    // the snapshot's own `observed_at`: counted from a second reading of the clock, a
+    // refresh that straddled a second boundary read 7201.
     let snapshots: Vec<_> = reports
         .iter()
         .map(|report| report.snapshot.clone())
         .collect();
+    let observed = snapshots[0]
+        .observed_at
+        .expect("the refresh observed the account");
+    let later = observed
+        .checked_add(jiff::SignedDuration::from_secs(7_200))
+        .expect("two hours is a fine instant");
     let by_hand = envelope::render_json_at_with(&snapshots, later, |snapshot| {
         reports
             .iter()
@@ -272,7 +276,7 @@ fn the_envelope_json_judges_each_account_against_its_own_ttl() {
     assert_eq!(parsed["accounts"][0]["stale"], true);
     assert_eq!(parsed["accounts"][0]["age_secs"], 7_200);
     assert_eq!(
-        quorgi::envelope_json_at(&[], now),
+        quorgi::envelope_json_at(&[], later),
         "{\"schema_version\":4,\"accounts\":[]}",
         "no reports is an empty envelope, not an error"
     );
