@@ -825,6 +825,22 @@ fn the_balance_token_says_unlimited_when_the_provider_caps_nothing() {
 }
 
 #[test]
+fn a_zero_balance_in_another_currency_leaves_one_amount() {
+    // DeepSeek reports USD 0.00 beside the yuan an account holds. Two joined
+    // amounts read as two components of one figure; only the money is a balance.
+    let mut deepseek = wallet("deepseek", 16.78, "CNY");
+    deepseek.balances.insert(0, money(0.0, "USD"));
+
+    for template in ["{balance}", "{meter}"] {
+        assert_eq!(
+            line(&[entry("DS", &deepseek, Some(300))], &format(template)),
+            "¥16.78",
+            "{template}"
+        );
+    }
+}
+
+#[test]
 fn a_snapshot_without_the_token_value_renders_nothing_not_a_placeholder() {
     let bare = snapshot("codex-bare", Status::Ok, Vec::new());
 

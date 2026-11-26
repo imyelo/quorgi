@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use jiff::Timestamp;
 
-use crate::domain::{Status, Unit, Window, WindowKind};
+use crate::domain::{Balance, Status, Unit, Window, WindowKind};
 
 /// A window id derived from its duration: `604800` to `7d`, `5400` to `5400s`.
 ///
@@ -304,6 +304,30 @@ pub fn format_amount(value: f64, unit: &Unit) -> String {
         Unit::Requests => format!("{} requests", plain_number(value)),
         Unit::Searches => format!("{} searches", plain_number(value)),
         Unit::Unknown => plain_number(value),
+    }
+}
+
+/// The balances a surface prints: the finite ones, minus a zero in a currency when
+/// another currency holds money.
+///
+/// A zero is a real answer when it is all an account has — a wallet spent down still
+/// says `¥0.00`, and hiding it would read as unreported. Beside money in another
+/// currency it says nothing: `$0.00 · ¥16.78` reads as two components of one figure
+/// rather than two wallets, and the only money the person can spend is the positive
+/// one. The stored snapshot keeps every balance; this is only what a glance shows.
+pub fn visible_balances(balances: &[Balance]) -> Vec<&Balance> {
+    let finite: Vec<&Balance> = balances
+        .iter()
+        .filter(|balance| balance.value.is_finite())
+        .collect();
+
+    if finite.iter().any(|balance| balance.value != 0.0) {
+        finite
+            .into_iter()
+            .filter(|balance| balance.value != 0.0)
+            .collect()
+    } else {
+        finite
     }
 }
 

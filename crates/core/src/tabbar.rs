@@ -41,7 +41,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use crate::config::TabbarConfig;
 use crate::domain::{self, Snapshot, Window};
 use crate::freshness::Freshness;
-use crate::normalise::{self, format_countdown, format_percent, status_marker};
+use crate::normalise::{self, format_countdown, format_percent, status_marker, visible_balances};
 use crate::redact::redact;
 
 /// The hard ceiling, whatever `budget_cells` says: Herdr drops a longer line whole.
@@ -683,12 +683,7 @@ impl<'a> Tokens<'a> {
     /// balances joined, or nothing. A balance in credits or tokens stays text too: it
     /// names its unit in words, and no filter compares words.
     fn balance(&self) -> Value {
-        let finite: Vec<&domain::Balance> = self
-            .snapshot
-            .balances
-            .iter()
-            .filter(|balance| balance.value.is_finite())
-            .collect();
+        let finite = normalise::visible_balances(&self.snapshot.balances);
 
         match finite.as_slice() {
             [only] => match &only.unit {
@@ -977,10 +972,8 @@ fn nearest_reset(snapshot: &Snapshot) -> Option<&Window> {
 /// finite balance prints that fact instead of an empty token: "no upper bound" is the
 /// answer, and a blank would read as missing data.
 fn balances(snapshot: &Snapshot) -> String {
-    let balances: Vec<String> = snapshot
-        .balances
-        .iter()
-        .filter(|balance| balance.value.is_finite())
+    let balances: Vec<String> = visible_balances(&snapshot.balances)
+        .into_iter()
         .map(|balance| normalise::format_amount(balance.value, &balance.unit))
         .collect();
 

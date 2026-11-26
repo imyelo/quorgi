@@ -18,9 +18,9 @@ use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
 use quorgi_core::config::DisplayConfig;
-use quorgi_core::domain::{Balance, ResetCards, Snapshot, Window, WindowKind};
+use quorgi_core::domain::{ResetCards, Snapshot, Window, WindowKind};
 use quorgi_core::freshness::Freshness;
-use quorgi_core::normalise::{format_age, format_countdown, format_percent, status_marker};
+use quorgi_core::normalise::{self, format_age, format_countdown, format_percent, status_marker};
 use quorgi_core::redact::redact;
 
 use crate::pane::{
@@ -433,11 +433,7 @@ fn bodies(entry: &Entry<'_>, now: Timestamp, display: &DisplayConfig) -> Vec<Bod
 /// The money an account holds, one string per currency; `unlimited` stands where an
 /// amount would be, because an uncapped account has no number but is still a fact.
 fn amounts(snapshot: &Snapshot, display: &DisplayConfig) -> Vec<String> {
-    let balances: Vec<&Balance> = snapshot
-        .balances
-        .iter()
-        .filter(|balance| balance.value.is_finite())
-        .collect();
+    let balances = normalise::visible_balances(&snapshot.balances);
 
     if balances.is_empty() {
         return if snapshot.unlimited {
@@ -791,7 +787,9 @@ fn sgr(style: &Style) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quorgi_core::domain::{AccountId, ProviderId, ResetCard, ResetCards, Status, Unit};
+    use quorgi_core::domain::{
+        AccountId, Balance, ProviderId, ResetCard, ResetCards, Status, Unit,
+    };
 
     const NOW: i64 = 1_794_528_000;
 
@@ -1196,7 +1194,7 @@ mod tests {
                 },
             },
             Balance {
-                value: 0.0,
+                value: 3.5,
                 unit: Unit::Usd {
                     currency: "CNY".to_string(),
                 },
@@ -1209,7 +1207,7 @@ mod tests {
 
         assert_eq!(start(&rows[2], "balance"), WINDOW_AT);
         assert_eq!(start(&rows[2], "$12.40"), LEFT_AT);
-        assert_eq!(start(&rows[3], "¥0.00"), LEFT_AT, "one row per currency");
+        assert_eq!(start(&rows[3], "¥3.50"), LEFT_AT, "one row per currency");
         assert_eq!(start(&rows[4], "no windows reported"), ACCOUNT_AT);
 
         let amount = style_at(&lines[2], LEFT_AT);

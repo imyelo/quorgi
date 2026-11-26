@@ -24,7 +24,7 @@ use crate::domain::{
 };
 use crate::freshness::Freshness;
 use crate::normalise::{
-    format_age, format_amount, format_countdown, format_percent, status_marker,
+    format_age, format_amount, format_countdown, format_percent, status_marker, visible_balances,
 };
 use crate::redact::redact;
 
@@ -170,10 +170,8 @@ fn percent(value: Option<f64>) -> String {
 /// units the provider stated, or the provider's statement that it caps nothing. `None`
 /// when it says neither, so the line stays a bare name.
 fn money(snapshot: &Snapshot) -> Option<String> {
-    let balances: Vec<String> = snapshot
-        .balances
-        .iter()
-        .filter(|balance| balance.value.is_finite())
+    let balances: Vec<String> = visible_balances(&snapshot.balances)
+        .into_iter()
         .map(|balance| format_amount(balance.value, &balance.unit))
         .collect();
 

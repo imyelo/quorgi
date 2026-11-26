@@ -400,6 +400,49 @@ fn a_windowless_account_shows_its_balance_where_the_window_columns_would_be() {
 }
 
 #[test]
+fn a_zero_in_a_currency_beside_money_is_not_a_second_amount() {
+    // DeepSeek answers one row per currency, and an account that never bought
+    // dollars still gets `USD 0.00` back. Two amounts with no words would read as
+    // two components of one figure; the money the account holds is the yuan.
+    let now = at("2026-11-13T00:00:00Z");
+    let mut account = snapshot(Some(now));
+    account.status = Status::Ok;
+    account.balances = vec![
+        Balance {
+            value: 0.0,
+            unit: Unit::Usd {
+                currency: "USD".to_string(),
+            },
+        },
+        Balance {
+            value: 16.78,
+            unit: Unit::Usd {
+                currency: "CNY".to_string(),
+            },
+        },
+    ];
+
+    assert_eq!(render(&account, now, None), "codex-work  ¥16.78\n");
+}
+
+#[test]
+fn a_wallet_spent_down_still_says_zero() {
+    // With nothing left in any currency, the zero is the answer: hiding it would
+    // read as a refresh that reported no money at all.
+    let now = at("2026-11-13T00:00:00Z");
+    let mut account = snapshot(Some(now));
+    account.status = Status::Ok;
+    account.balances = vec![Balance {
+        value: 0.0,
+        unit: Unit::Usd {
+            currency: "CNY".to_string(),
+        },
+    }];
+
+    assert_eq!(render(&account, now, None), "codex-work  ¥0.00\n");
+}
+
+#[test]
 fn a_stale_account_that_has_never_shown_a_number_still_gets_a_line() {
     let now = at("2026-11-13T00:12:00Z");
     let observed = at("2026-11-13T00:00:00Z");

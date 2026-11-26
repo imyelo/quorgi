@@ -1404,11 +1404,7 @@ fn balance_lines(
     display: &DisplayConfig,
     style: &CardStyle,
 ) -> Vec<Line<'static>> {
-    let balances: Vec<&Balance> = snapshot
-        .balances
-        .iter()
-        .filter(|balance| balance.value.is_finite())
-        .collect();
+    let balances = normalise::visible_balances(&snapshot.balances);
     if balances.is_empty() {
         return if snapshot.unlimited {
             vec![framed(style, labelled("balance", "unlimited", style))]
@@ -2006,11 +2002,7 @@ fn ledger_continuation(value: &str) -> Vec<Span<'static>> {
 /// balance that can be totalled with a spend gets the window bar, and balances of
 /// different currencies never share a row.
 fn ledger_balance_rows(snapshot: &Snapshot, display: &DisplayConfig) -> Vec<Vec<Span<'static>>> {
-    let balances: Vec<&Balance> = snapshot
-        .balances
-        .iter()
-        .filter(|balance| balance.value.is_finite())
-        .collect();
+    let balances = normalise::visible_balances(&snapshot.balances);
     if balances.is_empty() {
         return if snapshot.unlimited {
             vec![ledger_labelled_row("balance", "unlimited")]
@@ -4183,7 +4175,7 @@ mod tests {
                 },
             },
             Balance {
-                value: 0.0,
+                value: 3.5,
                 unit: Unit::Usd {
                     currency: "CNY".to_string(),
                 },
@@ -4201,11 +4193,45 @@ mod tests {
             "{text}"
         );
         assert_eq!(
-            cell_of(&rows[2], "¥0.00"),
+            cell_of(&rows[2], "¥3.50"),
             14,
             "the second currency gets its own row: {text}"
         );
         assert!(!text.contains("CNY)"), "nothing was converted: {text}");
+    }
+
+    #[test]
+    fn a_zero_balance_beside_money_is_not_a_second_row() {
+        // DeepSeek answers one row per currency, and an account that never bought
+        // dollars still gets `USD 0.00` back. Beside the yuan it holds, that zero is
+        // not a second wallet: it draws no row, so the account reads as one balance.
+        let mut snapshot = snapshot("deepseek", "deepseek", Status::Ok);
+        snapshot.windows.clear();
+        snapshot.balances = vec![
+            Balance {
+                value: 0.0,
+                unit: Unit::Usd {
+                    currency: "USD".to_string(),
+                },
+            },
+            Balance {
+                value: 16.78,
+                unit: Unit::Usd {
+                    currency: "CNY".to_string(),
+                },
+            },
+        ];
+        let entries = [entry("deepseek", "deepseek", &snapshot)];
+        let display = DisplayConfig::default();
+
+        let view = pane(&entries, &display);
+        let text = text(&view, 64, 8);
+
+        assert!(text.contains("¥16.78"), "{text}");
+        assert!(
+            !text.contains("$0.00"),
+            "the empty currency stays out: {text}"
+        );
     }
 
     #[test]
