@@ -71,6 +71,20 @@ const SAME_KEY_TWICE: &str = r#"{
 /// Synthetic: a summary with no groups, which is an account that reports nothing.
 const EMPTY_SUMMARY: &str = r#"{"quotaSummary":{"groups":[]}}"#;
 
+/// Synthetic: an exhausted third-party five-hour bucket. The body is proto3 JSON, so a
+/// `remainingFraction` of zero is absent rather than `0.0` — the shape the service sent
+/// on 2026-11-26 while the CLI's `/usage` drew that bucket as `0%`.
+const EXHAUSTED: &str = r#"{
+    "quotaSummary": {
+        "groups": [
+            {"displayName":"Claude and GPT models","buckets":[
+                {"bucketId":"3p-weekly","displayName":"Weekly Limit Remaining","refreshWindowLabel":"weekly","remainingFraction":0.5,"resetTime":"2026-12-03T06:24:34Z"},
+                {"bucketId":"3p-5h","displayName":"Five Hour Limit Remaining","refreshWindowLabel":"5h","resetTime":"2026-11-26T11:24:34Z"}
+            ]}
+        ]
+    }
+}"#;
+
 fn now() -> Timestamp {
     "2026-11-25T21:00:00Z".parse().expect("timestamp")
 }
@@ -415,5 +429,35 @@ fn a_configured_host_replaces_the_default_one() {
     assert_eq!(
         replay.requests()[0].url,
         "https://example.test/v1alpha:fetchQuotaStatus"
+    );
+}
+
+// ANT-14
+#[test]
+fn an_absent_fraction_is_an_exhausted_window_not_a_missing_one() {
+    let (snapshot, _) = refresh(
+        Ok(HttpResponse::new(200, EXHAUSTED)),
+        Ok(HttpResponse::new(404, "no")),
+    );
+
+    assert_eq!(snapshot.status, Status::Ok);
+    let ids: Vec<&str> = snapshot
+        .windows
+        .iter()
+        .map(|window| window.id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        ["3p-weekly", "3p-5h"],
+        "the exhausted bucket keeps its window"
+    );
+
+    let exhausted = &snapshot.windows[1];
+    assert_eq!(exhausted.remaining_percent, Some(0.0));
+    assert_eq!(exhausted.used_percent, Some(100.0));
+    assert_eq!(exhausted.duration_secs, Some(18_000));
+    assert_eq!(
+        exhausted.resets_at,
+        Some("2026-11-26T11:24:34Z".parse().expect("timestamp"))
     );
 }

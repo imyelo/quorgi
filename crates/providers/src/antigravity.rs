@@ -63,6 +63,11 @@
 //! only quantity the provider states, so a window carries percentages and nothing else:
 //! percentages are derived, and no used/limit pair is invented from a fraction.
 //!
+//! The body is proto3 JSON, so a zero `remainingFraction` is absent rather than `0.0`.
+//! An absent fraction is read as zero: that is the exhausted limit the CLI's `/usage`
+//! draws as `0%`, and it must keep its window. Only a bucket with no `bucketId` is
+//! dropped, because naming it would mean deriving an id from a display sentence.
+//!
 //! The ledger names a window for a person, and the two groups share the bucket names
 //! `Weekly Limit Remaining` and `Five Hour Limit Remaining`. The provider's own
 //! `bucketId` already separates the families as `gemini-*` and `3p-*`, so the name is
@@ -227,10 +232,15 @@ fn windows_of(summary: &QuotaSummary) -> Vec<Window> {
     windows
 }
 
-/// One bucket as one window, or `None` when it states no identifier or no fraction.
+/// One bucket as one window, or `None` when it states no identifier.
 ///
-/// A bucket without a `bucketId` would need an id derived from a display sentence, and
-/// one without a fraction has no number to report; neither becomes a guess.
+/// A bucket without a `bucketId` would need an id derived from a display sentence, so
+/// it does not become a guess.
+///
+/// An absent `remainingFraction` is **zero**, not unknown: the body is proto3 JSON, which
+/// omits a field at its default value, and the CLI's own `/usage` draws such a bucket as
+/// `0%` (observed on an exhausted `3p-5h` on 2026-11-26). Dropping the window would hide
+/// the one number a person most needs — the limit they have run out of.
 fn window_of(bucket: &Bucket, used_ids: &mut HashSet<String>) -> Option<Window> {
     let key = bucket
         .bucket_id
@@ -238,9 +248,10 @@ fn window_of(bucket: &Bucket, used_ids: &mut HashSet<String>) -> Option<Window> 
         .map(str::trim)
         .filter(|key| !key.is_empty())?;
 
-    let fraction = bucket
-        .remaining_fraction
-        .filter(|fraction| fraction.is_finite())?;
+    let fraction = bucket.remaining_fraction.unwrap_or(0.0);
+    if !fraction.is_finite() {
+        return None;
+    }
     let remaining_percent = (fraction * 100.0).clamp(0.0, 100.0);
     let used_percent = (100.0 - remaining_percent).clamp(0.0, 100.0);
 
