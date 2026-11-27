@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="./assets/quorgi-logo.svg" width="120" alt="Quorgi logo" />
+<img src="https://raw.githubusercontent.com/imyelo/quorgi/main/assets/quorgi-logo.svg" width="120" alt="Quorgi logo" />
 
 # quorgi
 
@@ -35,13 +35,13 @@ quorgi reads the credential each tool already has, asks the provider what is lef
 
 ## Install
 
-Requires Rust 1.99 or newer. There is no published binary yet, so install from a checkout:
+Requires Rust 1.99 or newer.
 
 ```bash
-git clone https://github.com/imyelo/quorgi.git
-cd quorgi
-cargo install --path crates/cli
+cargo install quorgi-cli
 ```
+
+That puts `quorgi` on `PATH`; `cargo install --path crates/cli` does the same from a checkout.
 
 ## Quick start
 
@@ -452,7 +452,7 @@ Only `refresh_usage` reports a failed account this way: `get_usage` answers with
 
 `quorgi` on npm is a thin typed wrapper for a JavaScript host: an editor extension, a plugin, a bundle. It runs the CLI, reads the JSON it prints, and adds nothing else — no cache, no retry, no timeout of its own — so a host cannot disagree with the CLI about what an account holds.
 
-The package is not published yet. [packages/esm/README.md](packages/esm/README.md) has the install steps, the options and the errors.
+`npm install quorgi` gives a JavaScript host the same snapshot. [packages/esm/README.md](packages/esm/README.md) has the install steps, the options and the errors.
 
 ```ts
 import { getUsage } from "quorgi";
@@ -505,7 +505,7 @@ packages/esm/      the `quorgi` npm package: a typed wrapper that runs the CLI a
 
 CI runs format, clippy and tests on macOS and Linux, then the npm package's typecheck, tests and build. Provider responses are kept as fixtures under `crates/providers/tests/fixtures/`, including live captures, so a changed response shows up as a failing parse rather than a wrong number.
 
-Design decisions live in `docs/adr/`, one page each. Product vocabulary — provider, account, window, snapshot, surface — is defined in `GLOSSARY.md`; the code and this README use those words in that sense.
+Design decisions live in `docs/adr/`, one page each. Product vocabulary — provider, account, window, snapshot, surface — is defined in `GLOSSARY.md`; the code and this README use those words in that sense. `docs/release.md` has the order the crates and the npm package are published in.
 
 ## License
 

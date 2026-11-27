@@ -4,6 +4,8 @@
   "description": "Typed ESM wrapper around the quorgi CLI: AI subscription quotas and balances as JSON.",
   "type": "module",
   "license": "Apache-2.0",
+  "homepage": "https://github.com/imyelo/quorgi#readme",
+  "keywords": ["quota", "usage", "ai", "subscription", "cli"],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/imyelo/quorgi.git",

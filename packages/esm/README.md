@@ -7,18 +7,13 @@ The package runs the `quorgi` CLI, reads the JSON it prints, and adds nothing el
 ## Requirements
 
 - Node.js 22.18 or newer.
-- The `quorgi` binary, on `PATH`, or named by `QUORGI_BIN`, or named by the `bin` option. There is no published binary yet; install it from a checkout with `cargo install --path crates/cli`.
+- The `quorgi` binary, on `PATH`, or named by `QUORGI_BIN`, or named by the `bin` option. Install it with `cargo install quorgi-cli`; the wrapper ships no binary of its own.
 
 ## Install
 
-The package is not published to npm yet. From a checkout, build it and install the tarball:
-
 ```bash
-cd quorgi/packages/esm
-npm ci && npm run build
-npm pack                               # writes quorgi-0.1.0.tgz
-cd /your/project
-npm install /path/to/quorgi/packages/esm/quorgi-0.1.0.tgz
+cargo install quorgi-cli   # the binary this package runs
+npm install quorgi
 ```
 
 ## Use

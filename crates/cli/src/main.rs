@@ -66,7 +66,7 @@ use quorgi_core::tabbar;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::short as provider_short;
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi open\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi mcp [--verbose]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi open\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi mcp [--verbose]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]\n       quorgi --version";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -92,6 +92,10 @@ fn main() -> ExitCode {
         "doctor" => doctor::run(arguments),
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        "version" | "--version" | "-V" => {
+            println!("quorgi {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
         other => usage_error(&format!("unknown command \"{other}\"")),

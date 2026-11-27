@@ -7,12 +7,16 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
+repository = "https://github.com/imyelo/quorgi"
+readme = "README.md"
 
+# Every path dependency carries a version: crates.io drops the path and
+# resolves from the registry, so a bare path cannot be published.
 [workspace.dependencies]
-quorgi-core = { path = "crates/core" }
-quorgi = { path = "crates/api" }
-quorgi-mcp = { path = "crates/mcp" }
-quorgi-providers = { path = "crates/providers" }
+quorgi-core = { version = "0.1.0", path = "crates/core" }
+quorgi = { version = "0.1.0", path = "crates/api" }
+quorgi-mcp = { version = "0.1.0", path = "crates/mcp" }
+quorgi-providers = { version = "0.1.0", path = "crates/providers" }
 jiff = { version = "0.2", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
