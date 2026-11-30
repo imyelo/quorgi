@@ -1,5 +1,5 @@
-# The toolchain a release is built with. CI pins the same two numbers, so a
-# release from a laptop resolves what the pipeline resolves.
+# The toolchain CI builds with, in one place: workflows read mise.toml instead of
+# pinning their own versions.
 [tools]
 rust = "1.99"
 node = "24"
