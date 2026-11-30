@@ -1,0 +1,11 @@
+# A real capture, not a design example. Recorded with the OAuth token the client already holds.
+synthetic = false
+recorded = true
+recorded_on = "2026-11-25"
+source = "two live GETs from this machine on 2026-11-25 against the AI Code client API: /v1alpha:fetchLicenses answered with the licence body (tier g1-pro-tier, display name Google AI Pro, and the Ultra upgrade pitch), /v1alpha:fetchQuotaStatus with the per-model buckets and the quota summary the /usage panel draws"
+request_header = "Authorization: Bearer <the client's OAuth token>"
+http_status = 200
+models_at_capture = 6
+summary_groups_at_capture = 2
+redaction = "none required: the bodies carry tier names, model ids, bucket ids, percentages and reset instants, and no email, account id, UUID or token"
+note = "The licence body names the Pro tier and offers the Ultra upgrade: one account's answer at capture time, not a claim about anyone's current plan. Each per-model bucket arrives at remainingFraction 1; the summary groups the Gemini and third-party models separately, each with a weekly and a five-hour window, and its fractions are as sent."
