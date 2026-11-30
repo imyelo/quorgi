@@ -1,10 +1,10 @@
-<img src="https://raw.githubusercontent.com/imyelo/quorgi/main/assets/quorgi-logo.svg" width="120" alt="Quorgi logo" />
+<img src="assets/quorgi-logo.svg" width="120" alt="Quorgi logo" />
 
 # quorgi
 
-> **🐶 Layered local-first observer for AI subscription quotas, reset times, and prepaid balances across 10 providers, built to serve any client form from one shared application core.**
+> **🐶 Layered local-first observer for AI subscription quotas, reset times, and prepaid balances, built to power multiple clients from one shared application core.**
 
-Provider adapters, request coordination, and the Rust application layer (`quorgi`) sit below every client surface, so a terminal ledger, Herdr tab bar, popup TUI, JSON CLI, MCP server, npm wrapper, or custom embedder all share the same snapshots and refresh rules.
+Provider adapters, request coordination, and the Rust application layer (`quorgi`) sit below every client, so the CLI, TUI popup, Herdr plugin, MCP server, ESM wrapper, and custom Rust embedders all share the same snapshots and refresh rules.
 
 ```text
 CX ▅▃ · OG ██▇ · PEN █▄ · GLM ▇▆ · DS ¥16.78 · Relay $64.99
@@ -12,8 +12,8 @@ CX ▅▃ · OG ██▇ · PEN █▄ · GLM ▇▆ · DS ¥16.78 · Relay $64
 
 ## Features
 
-- 🧱 **Layered, client-extensible architecture.** Separates `quorgi-core`, `quorgi-providers`, and the `quorgi` application crate (`crates/api`) from thin client surfaces, so new CLI, editor, agent, or library clients reuse one refresh, locking, and normalization pipeline.
-- 📊 **Ten providers, one snapshot format.** Reads remaining quotas, reset times, reset cards, and prepaid balances into one normalized JSON snapshot per account.
+- 🧱 **Layered, client-extensible architecture.** Separates `quorgi-core`, `quorgi-providers`, and the `quorgi` application crate (`crates/api`) from thin clients, so new CLI, editor, agent, or library clients reuse one refresh, locking, and normalization pipeline.
+- 📊 **Normalized local snapshots.** Reads remaining quotas, reset times, reset cards, and prepaid balances across AI providers, relays, and aggregators into one JSON snapshot per account.
 - 🖥️ **Terminal ledger and interactive popup.** Prints a 64-cell summary via `quorgi get`, plain lines on pipes, and an 80-cell scrollable TUI via `quorgi pane`.
 - 📌 **Herdr tab bar integration.** Renders a single-line status summary with `quorgi tabbar` and opens the popup on `prefix+u` after `quorgi setup --apply`.
 - 🤖 **MCP server and typed JS wrapper.** Exposes `list_accounts`, `get_usage`, and `refresh_usage` over stdio via `quorgi mcp`, and provides `getUsage` and `listAccounts` in the `quorgi` npm package.
