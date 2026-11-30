@@ -9,6 +9,9 @@ rust-version = "1.99"
 license = "Apache-2.0"
 repository = "https://github.com/imyelo/quorgi"
 readme = "README.md"
+# Tests, and the fixtures they read, stay in the repository. A published crate
+# carries the code only, nothing recorded from a real account.
+exclude = ["/tests/"]
 
 # Every path dependency carries a version: crates.io drops the path and
 # resolves from the registry, so a bare path cannot be published.
