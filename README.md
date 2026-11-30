@@ -84,7 +84,13 @@ In a color terminal at least 22 columns wide and 12 rows tall, `quorgi get`, `qu
 
 ## Desktop app
 
-Quorgi's native MyGo window shows the remaining quota, reset times and balances for every enabled account. It opens with saved readings and rechecks them every 30 seconds while open. Use **Refresh** or **⌘R / Ctrl+R** to request an update. Each account shows when its numbers were observed, including when a refresh fails.
+The MyGo desktop app opens on **All accounts**. Compare remaining quota, balances, reset times and banked resets in the table. Recurring resets appear in amber when less than 40% of the period remains and turn red below 15%. Banked resets expiring within three days appear in amber in both the table and account details. Details show each expiry in local time (YYYY-DD-MM HH:mm).
+
+Select a row to expand the account. When a provider reports a quota percentage and a quantity, the progress bar shows the percentage and the quantity appears beneath it. The window adjusts its height to fit the readings, up to the space available on the display. Click a neighboring account or use the up and down arrow keys to switch accounts. Scrolling keeps the current account selected. Press Escape or click the back arrow to return to the table. Open **Settings** from the Quorgi menu on macOS, or press **⌘, / Ctrl+,** in the main window to access your account configuration and setup guide.
+
+On macOS, click the menu bar corgi to open the widget or double-click it to open the main window. The widget starts below the corgi and fits all accounts when the display has room. Drag the empty part of its header to move it and drag any edge or corner to resize it. The app remembers both choices between launches. Narrowing the widget first hides window labels, then quota bars, keeping the figures visible. Pin it to keep it above other apps. Click the **Quorgi** name or icon in its header to open the main window, or select an account to open its details. On Linux desktops with a system tray, choose **Show quota widget** from the tray menu.
+
+The desktop window and widgets share saved readings and check for updates every 30 seconds while visible. Use the refresh button or **⌘R / Ctrl+R** to request an update immediately. If a refresh fails, the last readings remain available.
 
 Build the application on your Mac or Linux machine from this checkout with Rust 1.99 and Go 1.27.3 or newer:
 

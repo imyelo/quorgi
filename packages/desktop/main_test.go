@@ -23,7 +23,7 @@ func TestRefreshFailureKeepsTheLastLedger(t *testing.T) {
 	if err := view.Click("Refresh"); err != nil {
 		t.Fatal(err)
 	}
-	if !view.HasText("Refreshing…") || !view.HasText("$12.50") {
+	if !view.HasText("Checking…") || !view.HasText("$12.50") {
 		t.Fatalf("refresh hid the saved reading: %q", view.Texts())
 	}
 	view.Key(ui.Cmd, ui.KeyR)
@@ -33,9 +33,42 @@ func TestRefreshFailureKeepsTheLastLedger(t *testing.T) {
 	}
 	(<-updates)()
 	view.Frame()
-	for _, expected := range []string{"Couldn’t update the ledger", "$12.50", "Refresh"} {
+	for _, expected := range []string{"Couldn’t update the ledger", "$12.50", "Update failed"} {
 		if !view.HasText(expected) {
 			t.Errorf("missing %q after refresh failure: %q", expected, view.Texts())
+		}
+	}
+}
+
+func TestDesktopTitleAlignsWithTheNativeTitleBar(t *testing.T) {
+	d := &desktop{}
+	main := ui.NewTester(d.view, 1090, 620)
+	for _, height := range []float32{38, 46, 52} {
+		main.SetTitleBar(ui.TitleBar{Height: height, Left: 75})
+		title, ok := main.Find("Quorgi")
+		center := title.Y + title.H/2
+		if !ok || center < height/2-1 || center > height/2+1 {
+			t.Errorf("title height %v: text center %v, bounds %+v", height, center, title)
+		}
+	}
+}
+
+func TestMainWindowUsesTheWidgetBackdrop(t *testing.T) {
+	d := widgetTestDesktop()
+	m := &menuBar{desktop: d}
+	for _, reduce := range []bool{false, true} {
+		options := ui.TesterOptions{Preferences: ui.Preferences{ReduceTransparency: reduce}}
+		main := ui.NewTesterWith(d.view, 1090, 620, options)
+		widget := ui.NewTesterWith(m.view, 400, 340, options)
+		main.SetVibrancy(true)
+		widget.SetVibrancy(true)
+		widgetPixel := widget.Image().RGBAAt(200, 320)
+		for _, width := range []int{1090, 800, 660, 1090} {
+			main.SetSize(width, 620)
+			mainPixel := main.Image().RGBAAt(10, 300)
+			if mainPixel != widgetPixel || (mainPixel.A == 255) != reduce || mainPixel.A == 0 {
+				t.Errorf("width=%d reduceTransparency=%v: main=%v widget=%v", width, reduce, mainPixel, widgetPixel)
+			}
 		}
 	}
 }

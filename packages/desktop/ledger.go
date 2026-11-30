@@ -10,102 +10,182 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-func drawAccounts(c *ui.Context, accounts []accountSnapshot, labels map[string]string) {
-	t := c.Theme()
-	ui.Column(c).FillWidth().Gap(24).FontFeatures("tnum").Children(func() {
-		for _, account := range accounts {
-			ui.Column(c).Key(account.Account).FillWidth().Gap(12).Children(func() {
-				label := labels[account.Account]
-				if label == "" {
-					label = account.Account
+// drawExpandedAccount is the readings column inside the selected account row.
+// The ledger owns its fixed account identity and neighboring previews.
+func drawExpandedAccount(c *ui.Context, account accountSnapshot, measured ...func(float32)) {
+	windowWidth, resetWidth := float32(125), float32(254)
+	ui.Scroll(c.Key("expanded-readings-" + account.Account)).Grow(1).MinWidth(0).FillHeight().MinHeight(0).KeepScrollbars(true).
+		Transition(accountContentTransition(c)).Children(func() {
+		ui.Column(c).FillWidth().Shrink(0).FontFeatures("tnum").Draw(func(_ *ui.Painter, bounds ui.Rect) {
+			if len(measured) > 0 {
+				measured[0](bounds.H)
+			}
+		}).Children(func() {
+			if message := accountDiagnostic(account); message != "" {
+				color := nightMuted
+				if account.Status != "held" {
+					color = ui.Hex("#FF9E64")
 				}
-				ui.Row(c).Gap(16).AlignItems(ui.Start).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-						ui.Text(c, label).FontSize(18).Bold().Selectable()
-						metadata := account.Provider
-						if account.Plan != "" {
-							metadata += " · " + account.Plan
-						}
-						ui.Text(c, metadata).TextColor(t.TextMuted)
-					})
-					ui.Column(c).Width(164).Shrink(0).Gap(4).AlignItems(ui.End).Children(func() {
-						color := t.TextMuted
-						if account.Status != "ok" && account.Status != "held" {
-							color = t.Danger
-						}
-						ui.Text(c, accountState(account)).TextColor(color)
-						ui.Text(c, observedAge(account.ObservedAt, c.Now())).FontSize(12).TextColor(t.TextMuted)
-					})
-				})
-				if account.Error != nil && account.Error.Message != "" {
-					color := t.Danger
-					if account.Status == "held" {
-						color = t.TextMuted
-					}
-					ui.Text(c, account.Error.Message).TextColor(color).Selectable()
-				}
-				if len(account.Windows) > 0 {
-					ui.Column(c).Gap(10).Children(func() {
-						ui.Row(c).Gap(20).TextColor(t.TextMuted).Children(func() {
-							ui.Text(c, "Window").Grow(1).MinWidth(0)
-							ui.Text(c, "Remaining").Width(244).Shrink(0).TextAlign(ui.End)
-							ui.Text(c, "Resets / expires").Width(112).Shrink(0).TextAlign(ui.End)
-						})
-						ui.Divider(c)
-						for _, window := range account.Windows {
-							drawWindow(c, window)
-						}
-					})
-				}
-				for _, balance := range visibleBalances(account.Balances) {
-					ui.Row(c).Gap(16).Children(func() {
-						ui.Text(c, "Balance").Grow(1).TextColor(t.TextMuted)
-						ui.Text(c, formatAmount(balance)).Bold().Selectable()
-					})
-				}
-				if account.Unlimited {
-					ui.Text(c, "Unlimited usage").TextColor(t.TextMuted)
-				}
-				if account.ResetCards != nil {
-					ui.Textf(c, "Reset cards · %d", account.ResetCards.Count).TextColor(t.TextMuted)
-					for _, card := range account.ResetCards.Cards {
-						detail := card.Status
-						if card.ExpiresAt != nil {
-							detail += " · expires " + card.ExpiresAt.Local().Format("Jan 2, 2006 15:04")
-						}
-						ui.Text(c, detail).FontSize(12).TextColor(t.TextMuted)
-					}
-				}
-				if len(account.Windows) == 0 && len(account.Balances) == 0 && !account.Unlimited {
-					ui.Text(c, "No usage reported yet").TextColor(t.TextMuted)
-				}
-				ui.Divider(c)
+				ui.Text(c, message).FontSize(12).TextColor(color).Padding(0, 0, 12, 0).Selectable()
+			}
+			ui.Row(c).FillWidth().Height(36).FontSize(12).FontWeight(600).TextColor(nightMuted).Children(func() {
+				ui.Text(c, "Window").Width(windowWidth).Shrink(0)
+				ui.Text(c, "Remaining").Grow(1).MinWidth(0)
+				ui.Text(c, "Resets in").Width(resetWidth).Shrink(0)
 			})
-		}
+			ui.Box(c).FillWidth().Height(1).Background(ui.Hex("#343950"))
+			hasReadings := false
+			row := func(part, name, deadline string, reading func()) {
+				if hasReadings {
+					ui.Box(c).FillWidth().Height(1).Background(ui.Hex("#343950"))
+				}
+				ui.Row(c).FillWidth().MinHeight(103).Padding(18, 0).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, name).Width(windowWidth).Shrink(0).FontSize(17).FontWeight(600).TextColor(nightText).
+						Transition(accountPartTransition(account.Account, part+"-name"))
+					ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(reading)
+					ui.Text(c, deadline).Width(resetWidth).Shrink(0).FontSize(20).FontWeight(500).TextColor(nightText).
+						Transition(accountPartTransition(account.Account, part+"-reset"))
+				})
+				hasReadings = true
+			}
+			for index, window := range account.Windows {
+				deadline := windowCountdown(window, c.Now())
+				if window.Kind == "allowance" && window.ExpiresAt != nil && window.ExpiresAt.After(c.Now()) {
+					deadline = "Expires in " + deadline
+				}
+				part := fmt.Sprintf("window-%d", index)
+				row(part, windowName(window), deadline, func() {
+					if percent, known := remainingPercent(window); known {
+						color := quotaColor(percent)
+						ui.Row(c).FillWidth().Gap(18).Children(func() {
+							ui.Box(c).Grow(1).MinWidth(0).MaxWidth(244).Transition(accountPartTransition(account.Account, part+"-meter")).
+								Children(func() { drawQuotaScale(c, percent, color) })
+							ui.Text(c, windowPercent(window)).FontSize(32).FontWeight(600).LetterSpacing(-1.3).TextColor(color).
+								Transition(accountPartTransition(account.Account, part+"-value"))
+						})
+						if window.Remaining != nil || window.Used != nil || window.Limit != nil {
+							ui.Text(c, windowRemaining(window)).FontSize(12).TextColor(nightMuted).Selectable()
+						}
+					} else if remaining, known := remainingAmount(window); known {
+						ui.Text(c, formatAmount(remaining)).FontSize(28).FontWeight(600).TextColor(nightText).Selectable().
+							Transition(accountPartTransition(account.Account, part+"-value"))
+					} else {
+						ui.Text(c, windowRemaining(window)).FontSize(24).FontWeight(500).TextColor(nightMuted).Selectable().
+							Transition(accountPartTransition(account.Account, part+"-value"))
+					}
+				})
+			}
+			balances := visibleBalances(account.Balances)
+			for index, balance := range balances {
+				part := fmt.Sprintf("balance-%d", index)
+				row(part, "Balance", "—", func() {
+					ui.Text(c, formatAmount(balance)).FontSize(28).FontWeight(600).TextColor(nightText).Selectable().
+						Transition(accountPartTransition(account.Account, part+"-value"))
+				})
+			}
+			if account.Unlimited {
+				row("unlimited", "Allowance", "—", func() {
+					ui.Text(c, "Unlimited").FontSize(28).FontWeight(600).TextColor(nightText).Transition(accountPartTransition(account.Account, "unlimited-value"))
+				})
+			}
+			if len(account.Windows) == 0 && len(balances) == 0 && !account.Unlimited {
+				row("unknown", "—", "—", func() { ui.Text(c, "No usage reported yet").FontSize(14).TextColor(nightMuted) })
+			}
+			if account.ResetCards != nil {
+				ui.Box(c).FillWidth().Height(1).Background(ui.Hex("#343950"))
+				ui.Column(c).FillWidth().Padding(22, 0, 0, 0).Gap(12).Children(func() {
+					ui.Text(c, "Reset cards").FontSize(14).FontWeight(600).TextColor(nightText)
+					unknown := int(account.ResetCards.Count) - len(account.ResetCards.Cards)
+					if unknown > 0 {
+						ui.Textf(c, "%d cards · %d expiry unknown", account.ResetCards.Count, unknown).FontSize(12).TextColor(nightMuted)
+					} else if len(account.ResetCards.Cards) == 0 {
+						ui.Textf(c, "%d cards", account.ResetCards.Count).FontSize(12).TextColor(nightMuted)
+					}
+					for index, card := range account.ResetCards.Cards {
+						status := card.Status
+						if status == "" {
+							status = "Status unreported"
+						} else {
+							status = strings.ToUpper(status[:1]) + status[1:]
+						}
+						expiry := "No expiry"
+						tint := nightMuted
+						if card.ExpiresAt != nil {
+							expiry = formatResetCardExpiry(*card.ExpiresAt)
+							if card.expiresSoon(c.Now()) {
+								tint = nightAmber
+							}
+						}
+						ui.Row(c).FillWidth().Gap(12).Children(func() {
+							ui.Text(c, status).FontSize(12).TextColor(nightMuted)
+							ui.Text(c, expiry).FontSize(13).TextColor(tint).
+								Transition(accountPartTransition(account.Account, fmt.Sprintf("reset-card-%d-expiry", index)))
+						})
+					}
+				})
+			}
+		})
 	})
 }
 
-func drawWindow(c *ui.Context, window usageWindow) {
-	name := window.Name
-	if name == "" {
-		name = window.ID
+// The card detail uses year-day-month order and the system's local clock.
+func formatResetCardExpiry(expiry time.Time) string {
+	local := expiry.Local()
+	return fmt.Sprintf("%04d-%02d-%02d %02d:%02d", local.Year(), local.Day(), local.Month(), local.Hour(), local.Minute())
+}
+
+func (card resetCard) expiresSoon(now time.Time) bool {
+	if card.ExpiresAt == nil {
+		return false
 	}
-	ui.Row(c).Gap(20).AlignItems(ui.Start).Children(func() {
-		ui.Text(c, name).Grow(1).MinWidth(0)
-		ui.Column(c).Width(244).Shrink(0).Gap(6).Children(func() {
-			value, known := remainingPercent(window)
-			if known {
-				ui.Row(c).Gap(12).Children(func() {
-					ui.Progress(c, value/100).Grow(1).Height(4).Label(name + " remaining quota")
-					ui.Text(c, windowPercent(window)).Width(62).Shrink(0).TextAlign(ui.End)
-				})
+	left := card.ExpiresAt.Sub(now)
+	return left >= 0 && left <= 72*time.Hour
+}
+
+func quotaColor(percent float64) ui.Color {
+	switch {
+	case percent < 15:
+		return nightRed
+	case percent < 40:
+		return nightAmber
+	default:
+		return nightBlue
+	}
+}
+
+func compactQuotaColor(percent float64) ui.Color {
+	if percent >= 40 {
+		return ui.Hex("#A7BFFF")
+	}
+	return quotaColor(percent)
+}
+
+func accountDiagnostic(account accountSnapshot) string {
+	if account.Error == nil {
+		return ""
+	}
+	account.Stale = false
+	message := strings.TrimSpace(account.Error.Message)
+	if strings.EqualFold(message, accountState(account)) {
+		return ""
+	}
+	return message
+}
+
+func drawQuotaScale(c *ui.Context, percent float64, color ui.Color) {
+	filled := int(math.Round(math.Max(0, math.Min(100, percent)) / 2))
+	ui.Row(c).FillWidth().Height(16).Gap(2).AlignItems(ui.Center).Label("Remaining quota").Children(func() {
+		for index := 0; index < 50; index++ {
+			height := float32(11)
+			if index%5 == 0 {
+				height = 16
 			}
-			measurement := windowRemaining(window)
-			if measurement != "—" || !known {
-				ui.Text(c, measurement).TextAlign(ui.End).Selectable()
+			fill := nightLine
+			if index < filled {
+				fill = color
 			}
-		})
-		ui.Text(c, windowCountdown(window, c.Now())).Width(112).Shrink(0).TextAlign(ui.End)
+			ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(height).Radius(1).Background(fill)
+		}
 	})
 }
 
@@ -134,23 +214,26 @@ func accountState(account accountSnapshot) string {
 	return state
 }
 
-func observedAge(observed *time.Time, now time.Time) string {
-	if observed == nil {
-		return "Never observed"
+func remainingAmount(window usageWindow) (amount, bool) {
+	if window.Remaining != nil {
+		return *window.Remaining, true
 	}
-	age := now.Sub(*observed)
-	if age < time.Minute {
-		return "Observed just now"
+	if window.Limit != nil && window.Used != nil && window.Limit.Unit == window.Used.Unit {
+		return amount{Value: math.Max(0, window.Limit.Value-window.Used.Value), Unit: window.Limit.Unit}, true
 	}
-	return "Observed " + compactDuration(age) + " ago"
+	return amount{}, false
+}
+
+func windowName(window usageWindow) string {
+	if window.Name != "" {
+		return window.Name
+	}
+	return window.ID
 }
 
 func windowRemaining(window usageWindow) string {
-	if window.Remaining != nil {
-		return formatAmount(*window.Remaining)
-	}
-	if window.Limit != nil && window.Used != nil && window.Limit.Unit == window.Used.Unit {
-		return formatAmount(amount{Value: math.Max(0, window.Limit.Value-window.Used.Value), Unit: window.Limit.Unit})
+	if remaining, ok := remainingAmount(window); ok {
+		return formatAmount(remaining)
 	}
 	var measured []string
 	if window.Used != nil {
