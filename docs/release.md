@@ -42,7 +42,7 @@ cargo publish -p quorgi
 cargo publish -p quorgi-mcp
 cargo publish -p quorgi-cli
 
-npm --prefix packages/esm publish
+npm publish              # run inside packages/esm; npm publish ignores --prefix
 ```
 
 Only `quorgi-core` passes `--dry-run` before the first release because the other crates resolve their workspace siblings from crates.io. If the next `cargo publish` reports a missing crate, wait a minute for the crates.io index to update and retry.
