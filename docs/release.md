@@ -15,6 +15,22 @@ quorgi publishes one synchronized version across two registries: five crates on 
 
 `quorgi` names the Rust library crate so it matches the npm wrapper package name. Install the CLI binary as `quorgi-cli`.
 
+## The script
+
+`scripts/release.sh` runs the whole sequence: preflight, publish in dependency order, then the tag and the bookmark.
+
+```bash
+scripts/release.sh --check        # what would happen, nothing uploaded
+scripts/release.sh --bump minor   # bump, commit, then publish
+scripts/release.sh --yes          # no confirmation prompt
+scripts/release.sh --skip-npm     # crates.io only
+scripts/release.sh --push         # push the bookmark and the tag when done
+```
+
+It is re-runnable. A version already on a registry is skipped, so a release that stopped halfway — npm asking for a one-time code, a dropped connection — continues from where it stopped. A version that was ever yanked is refused instead: the registry never hands a number out twice.
+
+The sections below are the same sequence by hand, and the description of what the script does.
+
 ## Authenticate once per machine
 
 ```bash
@@ -69,4 +85,10 @@ crates.io never deletes a published version or frees a crate name. Yank the brok
 cargo yank --version 0.1.0 quorgi-core
 ```
 
+A yanked number is burnt, not recycled: the replacement has to be a number the registry has never seen. Always `cargo yank` rather than deleting, and check that the next release number is unused before the bump.
+
 Leave broken npm versions in place and supersede them with a new patch version.
+
+## Not `np`
+
+`np` is an npm release helper: bump `package.json`, run tests, publish, tag git, push. Here that is one of six uploads and none of the ordering — it cannot publish `quorgi-core` before `quorgi-providers`, cannot read `Cargo.toml`, and does not know a jj bookmark from a git branch. The script keeps the same one-command ergonomics without adding a root `package.json` to a Rust repository just to hold a script alias.
