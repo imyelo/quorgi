@@ -119,21 +119,18 @@ quorgi setup --apply  # write Herdr config, plugin manifest, and keybinding
 | `1` | Account failure in `quorgi refresh`, timeout in `quorgi auth login`, or failed check in `quorgi doctor`. |
 | `2` | Fatal configuration, filesystem, Herdr, or usage error. |
 
-## Supported apps and providers
+## Supported clients and providers
 
-### Apps
+### Clients
 
-| App | Integration | Capabilities | Reference |
+| Client | Entry point | Capabilities | Reference |
 | --- | --- | --- | --- |
-| Terminal CLI and TUI | `quorgi get`, `quorgi refresh`, `quorgi pane` | 64-cell ledger, piped plain text, 80-cell interactive TUI | [Commands](#commands) |
-| Herdr (`0.9.5+`) | `quorgi setup --apply`, `quorgi tabbar`, `quorgi open` | Tab bar status slot and `prefix+u` popup | [Herdr tab bar and popup](#herdr-tab-bar-and-popup) |
-| Claude Code | `quorgi mcp` | `list_accounts`, `get_usage`, and `refresh_usage` over stdio | [MCP guide](docs/mcp.md) |
-| Codex | `quorgi mcp` | `list_accounts`, `get_usage`, and `refresh_usage` over stdio | [MCP guide](docs/mcp.md) |
-| OpenCode | `quorgi mcp` | `list_accounts`, `get_usage`, and `refresh_usage` over stdio | [MCP guide](docs/mcp.md) |
-| Cursor | `quorgi mcp` via `~/.cursor/mcp.json` | `list_accounts`, `get_usage`, and `refresh_usage` over stdio | [MCP guide](docs/mcp.md) |
-| MCP stdio clients | `quorgi mcp` | Protocol revisions up to `2025-11-25` and `2026-07-28` | [MCP guide](docs/mcp.md) |
-| Node.js and TypeScript (`22.18+`) | `npm install quorgi` | Typed ESM wrapper (`getUsage`, `listAccounts`) over CLI JSON | [ESM README](packages/esm/README.md) |
-| Rust | `quorgi` crate (`crates/api`) | Embeddable application layer over core and providers | [Development](#development) |
+| CLI | `quorgi get`, `quorgi refresh`, `quorgi doctor` | 64-cell terminal ledger, piped plain text, `--json` output | [Commands](#commands) |
+| TUI popup | `quorgi pane` | 80-cell interactive scrollable ledger with narrow card fallback | [Commands](#commands) |
+| Herdr plugin (`0.9.5+`) | `quorgi setup --apply`, `quorgi tabbar`, `quorgi open` | Tab bar status line and `prefix+u` popup | [Herdr tab bar and popup](#herdr-tab-bar-and-popup) |
+| MCP server | `quorgi mcp` | Stdio MCP server (`list_accounts`, `get_usage`, `refresh_usage`) for hosts such as Claude Code, Codex, OpenCode, and Cursor | [MCP guide](docs/mcp.md) |
+| ESM wrapper (`Node.js 22.18+`) | `npm install quorgi` | Typed JavaScript and TypeScript wrapper (`getUsage`, `listAccounts`) over CLI JSON | [ESM README](packages/esm/README.md) |
+| Rust library | `quorgi` crate (`crates/api`) | Embeddable application layer over `quorgi-core` and `quorgi-providers` | [Development](#development) |
 
 ### Providers
 
