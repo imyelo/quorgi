@@ -1,29 +1,26 @@
-<div align="center">
-
 <img src="https://raw.githubusercontent.com/imyelo/quorgi/main/assets/quorgi-logo.svg" width="120" alt="Quorgi logo" />
 
 # quorgi
 
-**Check remaining AI subscription quotas, reset times, and prepaid balances across 10 providers from one local snapshot.**
+> **🐶 Layered local-first observer for AI subscription quotas, reset times, and prepaid balances across 10 providers, built to serve any client form from one shared application core.**
 
-quorgi reads credentials your local tools already store, caches one snapshot per account on disk, and outputs the same numbers across a terminal ledger, a Herdr tab bar and popup, JSON stdout, an MCP server, and a typed npm wrapper.
+Provider adapters, request coordination, and the Rust application layer (`quorgi`) sit below every client surface, so a terminal ledger, Herdr tab bar, popup TUI, JSON CLI, MCP server, npm wrapper, or custom embedder all share the same snapshots and refresh rules.
 
 ```text
-CX 57% · GLM 81%
+CX ▅▃ · OG ██▇ · PEN █▄ · GLM ▇▆ · DS ¥16.78 · Relay $64.99
 ```
 
-</div>
+## Features
 
-## Overview
-
-Every subscription provider exposes usage in a different console, CLI, or API. quorgi normalizes those readings into one per-account snapshot on disk without running a background daemon or creating an external service account.
-
-- **Ten providers.** Supports `codex`, `zai`, `opencode-go`, `minimax`, `newapi`, `magpie`, `qianwen`, `deepseek`, `pen`, and `antigravity`.
-- **Shared snapshots.** The CLI ledger, `quorgi tabbar`, `quorgi pane`, `--json`, `quorgi mcp`, and the `quorgi` npm package read the same stored files.
-- **Coordinated requests.** Per-account file locks, provider minimum intervals, and failure backoff keep concurrent callers from duplicating API requests.
-- **Preserved history on failure.** Expired logins show `auth!` and rate-limited accounts keep their previous numbers and observation age.
-- **Read-only external credentials.** Files and OS keychain entries owned by other tools are never modified or rotated.
-- **Secret redaction.** Tokens, JWTs, cookies, API keys, and email addresses are masked before errors, logs, `--json`, or MCP responses leave the process.
+- 🧱 **Layered, client-extensible architecture.** Separates `quorgi-core`, `quorgi-providers`, and the `quorgi` application crate (`crates/api`) from thin client surfaces, so new CLI, editor, agent, or library clients reuse one refresh, locking, and normalization pipeline.
+- 📊 **Ten providers, one snapshot format.** Reads remaining quotas, reset times, reset cards, and prepaid balances into one normalized JSON snapshot per account.
+- 🖥️ **Terminal ledger and interactive popup.** Prints a 64-cell summary via `quorgi get`, plain lines on pipes, and an 80-cell scrollable TUI via `quorgi pane`.
+- 📌 **Herdr tab bar integration.** Renders a single-line status summary with `quorgi tabbar` and opens the popup on `prefix+u` after `quorgi setup --apply`.
+- 🤖 **MCP server and typed JS wrapper.** Exposes `list_accounts`, `get_usage`, and `refresh_usage` over stdio via `quorgi mcp`, and provides `getUsage` and `listAccounts` in the `quorgi` npm package.
+- 🔒 **Daemon-free request coordination.** Uses per-account file locks, provider minimum intervals, and failure backoff so concurrent callers never duplicate API requests.
+- 💾 **Preserved history on failure.** Shows `auth!` on expired credentials and retains previous numbers with observation age during rate limits or held preconditions.
+- 🔑 **Read-only external credentials.** Reads files and OS keychain items owned by other tools without modifying or rotating tokens.
+- 🛡️ **Secret redaction and IP guard.** Masks tokens, JWTs, cookies, API keys, and emails in outputs, and optionally holds refreshes outside expected public IPs via `[precondition.public_ip]`.
 
 ## Install
 
@@ -122,7 +119,23 @@ quorgi setup --apply  # write Herdr config, plugin manifest, and keybinding
 | `1` | Account failure in `quorgi refresh`, timeout in `quorgi auth login`, or failed check in `quorgi doctor`. |
 | `2` | Fatal configuration, filesystem, Herdr, or usage error. |
 
-## Providers
+## Supported apps and providers
+
+### Apps
+
+| App | Integration | Capabilities | Reference |
+| --- | --- | --- | --- |
+| Terminal CLI and TUI | `quorgi get`, `quorgi refresh`, `quorgi pane` | 64-cell ledger, piped plain text, 80-cell interactive TUI | [Commands](#commands) |
+| Herdr (`0.9.5+`) | `quorgi setup --apply`, `quorgi tabbar`, `quorgi open` | Tab bar status slot and `prefix+u` popup | [Herdr tab bar and popup](#herdr-tab-bar-and-popup) |
+| Claude Code | `quorgi mcp` | `list_accounts`, `get_usage`, and `refresh_usage` over stdio | [MCP guide](docs/mcp.md) |
+| Codex | `quorgi mcp` | `list_accounts`, `get_usage`, and `refresh_usage` over stdio | [MCP guide](docs/mcp.md) |
+| OpenCode | `quorgi mcp` | `list_accounts`, `get_usage`, and `refresh_usage` over stdio | [MCP guide](docs/mcp.md) |
+| Cursor | `quorgi mcp` via `~/.cursor/mcp.json` | `list_accounts`, `get_usage`, and `refresh_usage` over stdio | [MCP guide](docs/mcp.md) |
+| MCP stdio clients | `quorgi mcp` | Protocol revisions up to `2025-11-25` and `2026-07-28` | [MCP guide](docs/mcp.md) |
+| Node.js and TypeScript (`22.18+`) | `npm install quorgi` | Typed ESM wrapper (`getUsage`, `listAccounts`) over CLI JSON | [ESM README](packages/esm/README.md) |
+| Rust | `quorgi` crate (`crates/api`) | Embeddable application layer over core and providers | [Development](#development) |
+
+### Providers
 
 | Id | Data read | Credential | Discovery |
 | --- | --- | --- | --- |
