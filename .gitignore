@@ -2,3 +2,5 @@
 /target
 node_modules/
 packages/esm/dist/
+packages/desktop/resources/*/bin/
+packages/desktop/.mygo/

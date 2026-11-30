@@ -7,6 +7,7 @@ Thank you for contributing to quorgi.
 - [mise](https://mise.jdx.dev), trusted once with `mise trust`. It installs the Rust and Node versions in `mise.toml`, which are the ones CI builds with.
 - Rust 1.99 or newer with `rustfmt` and `clippy`.
 - Node.js 22.18 or newer and npm (tested in CI on Node 24) for `packages/esm`.
+- Go 1.27.3 or newer for the MyGo desktop app.
 
 ## Workspace structure
 
@@ -17,6 +18,7 @@ crates/api/        application crate (`quorgi`) called by CLI, pane, and MCP
 crates/mcp/        stdio MCP server crate (`quorgi-mcp`)
 crates/cli/        CLI binary crate (`quorgi-cli`)
 packages/esm/      typed npm wrapper (`quorgi`) around the CLI binary
+packages/desktop/  native MyGo desktop client around the same CLI
 ```
 
 ## Run checks locally
@@ -28,13 +30,14 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build -p quorgi-cli
+QUORGI_TEST_BIN="$PWD/target/debug/quorgi" go -C packages/desktop test ./...
 npm --prefix packages/esm ci
 npm --prefix packages/esm run typecheck
 npm --prefix packages/esm test
 npm --prefix packages/esm run build
 ```
 
-Build `quorgi-cli` before running `packages/esm` tests because the contract tests execute the compiled binary.
+Build `quorgi-cli` before running either client's contract tests. The tests run the compiled CLI with a temporary configuration and local fixture servers.
 
 ## Conventions
 

@@ -38,8 +38,22 @@ jobs:
       - name: Test
         run: cargo test
 
-      - name: Build the CLI for the npm wrapper
+      - name: Build the CLI for clients
         run: cargo build -p quorgi-cli
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: packages/desktop/go.mod
+          cache-dependency-path: packages/desktop/go.sum
+
+      - name: Test the desktop client
+        working-directory: packages/desktop
+        env:
+          QUORGI_TEST_BIN: ${{ github.workspace }}/target/debug/quorgi
+          CGO_ENABLED: "0"
+        run: |
+          go test ./...
+          go build -o ../../target/quorgi-desktop .
 
       - name: Test the npm wrapper
         run: |

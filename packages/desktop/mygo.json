@@ -1,0 +1,8 @@
+{
+  "name": "Quorgi",
+  "identifier": "io.github.imyelo.quorgi",
+  "version": "0.1.0",
+  "out": "../../target/desktop",
+  "buildCommand": "sh bundle-cli.sh",
+  "linux": { "webview": false }
+}

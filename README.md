@@ -4,7 +4,7 @@
 
 > **🐶 Layered local-first observer for AI subscription quotas, reset times, and prepaid balances, built to power multiple clients from one shared application core.**
 
-Provider adapters, request coordination, and the Rust application layer (`quorgi`) sit below every client, so the CLI, TUI popup, Herdr plugin, MCP server, ESM wrapper, and custom Rust embedders all share the same snapshots and refresh rules.
+Provider adapters, request coordination, and the Rust application layer (`quorgi`) sit below every client, so the CLI, desktop app, TUI popup, Herdr plugin, MCP server, ESM wrapper, and custom Rust embedders all share the same snapshots and refresh rules.
 
 ```text
 CX ▅▃ · OG ██▇ · PEN █▄ · GLM ▇▆ · DS ¥16.78 · Relay $64.99
@@ -82,6 +82,21 @@ updated 53s ago
 
 In a color terminal at least 22 columns wide and 12 rows tall, `quorgi get`, `quorgi refresh`, and `quorgi pane` draw the corgi mascot above the ledger. Narrow terminals and terminals without color print the ledger alone. Piped output prints one plain line per window.
 
+## Desktop app
+
+Quorgi's native MyGo window shows the remaining quota, reset times and balances for every enabled account. It opens with saved readings and rechecks them every 30 seconds while open. Use **Refresh** or **⌘R / Ctrl+R** to request an update. Each account shows when its numbers were observed, including when a refresh fails.
+
+Build the application on your Mac or Linux machine from this checkout with Rust 1.99 and Go 1.27.3 or newer:
+
+```bash
+cd packages/desktop
+go tool mygo build -skip-dmg
+```
+
+The build writes the app and its matching CLI to `target/desktop/<os>-<arch>/`. On macOS, open `Quorgi.app` there. The Linux app uses GTK 3. The app reads the same accounts and snapshots as the terminal. If you use `QUORGI_HOME` or environment-based credentials, launch the executable from a shell that exports those variables.
+
+For development, run `go run .` from `packages/desktop` with `quorgi` on your PATH, or set `QUORGI_BIN` to the CLI executable you want to use.
+
 ## Herdr tab bar and popup
 
 quorgi integrates with Herdr 0.9.5 or newer to show a one-line tab bar slot and an interactive popup panel.
@@ -130,6 +145,7 @@ quorgi setup --apply  # write Herdr config, plugin manifest, and keybinding
 | Herdr plugin (`0.9.5+`) | `quorgi setup --apply`, `quorgi tabbar`, `quorgi open` | Tab bar status line and `prefix+u` popup | [Herdr tab bar and popup](#herdr-tab-bar-and-popup) |
 | MCP server | `quorgi mcp` | Stdio MCP server (`list_accounts`, `get_usage`, `refresh_usage`) for hosts such as Claude Code, Codex, OpenCode, and Cursor | [MCP guide](docs/mcp.md) |
 | ESM wrapper (`Node.js 22.18+`) | `npm install quorgi` | Typed JavaScript and TypeScript wrapper (`getUsage`, `listAccounts`) over CLI JSON | [ESM README](packages/esm/README.md) |
+| MyGo desktop app | Open the local build | Native quota and balance ledger with automatic and manual refresh | [Desktop app](#desktop-app) |
 | Rust library | `quorgi` crate (`crates/api`) | Embeddable application layer over `quorgi-core` and `quorgi-providers` | [Development](#development) |
 
 ### Providers
@@ -233,6 +249,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build -p quorgi-cli
+QUORGI_TEST_BIN="$PWD/target/debug/quorgi" go -C packages/desktop test ./...
 npm --prefix packages/esm ci && npm --prefix packages/esm test
 ```
 
@@ -247,9 +264,10 @@ crates/api/        `quorgi` library crate shared by CLI, pane, and MCP
 crates/mcp/        `quorgi-mcp` stdio MCP server crate
 crates/cli/        `quorgi-cli` binary crate (`quorgi`)
 packages/esm/      `quorgi` npm package wrapping the CLI binary
+packages/desktop/  native MyGo desktop client and app packaging
 ```
 
-To regenerate this directory overview, list `Cargo.toml` workspace members and `packages/esm/`.
+To regenerate this directory overview, list `Cargo.toml` workspace members and the clients under `packages/`.
 
 ## License
 
