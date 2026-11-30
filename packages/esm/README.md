@@ -1,94 +1,104 @@
 # quorgi
 
-Typed access to [quorgi](https://github.com/imyelo/quorgi) from JavaScript: how much of each AI subscription is left, when it resets, and what prepaid balance remains.
+Typed JavaScript and TypeScript wrapper around the `quorgi` CLI.
 
-The package runs the `quorgi` CLI, reads the JSON it prints, and adds nothing else. It has no dependencies, no cache, no retry and no timeout of its own. Freshness, backoff, locks and the precondition stay in the CLI, where one implementation serves every surface.
+The package spawns the `quorgi` binary, parses its JSON stdout, and returns typed objects. It adds no cache, retry loop, or default timeout. Freshness, backoff, locking, and preconditions stay in the CLI.
 
 ## Requirements
 
 - Node.js 22.18 or newer.
-- The `quorgi` binary, on `PATH`, or named by `QUORGI_BIN`, or named by the `bin` option. Install it with `cargo install quorgi-cli`; the wrapper ships no binary of its own.
+- The `quorgi` binary installed on `PATH`, or configured through `QUORGI_BIN` or the `bin` option. This package ships no binary.
 
 ## Install
 
 ```bash
-cargo install quorgi-cli   # the binary this package runs
+cargo install quorgi-cli
 npm install quorgi
 ```
 
-## Use
+## Usage
 
 ```ts
 import { getUsage, listAccounts } from "quorgi";
 
-const usage = await getUsage(); // what `quorgi get --json` prints
+const usage = await getUsage();
 for (const account of usage.accounts) {
-  const left = account.windows.map((w) => `${w.id} ${w.remaining_percent}%`).join(" ");
-  console.log(account.account, account.status, left);
+	const left = account.windows
+		.map((w) => `${w.id} ${w.remaining_percent}%`)
+		.join(" ");
+	console.log(account.account, account.status, left);
 }
 
-const stored = await getUsage({ cachedOnly: true }); // stored snapshots only: no request
-const one = await getUsage({ account: "glm" }); // one account
-const accounts = await listAccounts(); // what `quorgi accounts list --json` prints
+const stored = await getUsage({ cachedOnly: true });
+const one = await getUsage({ account: "glm" });
+const accounts = await listAccounts();
 ```
 
-`getUsage` resolves with the envelope of [`get --json`](https://github.com/imyelo/quorgi#json). `listAccounts` resolves with the accounts in the order the configuration declares them.
+`getUsage` returns the [`quorgi get --json`](https://github.com/imyelo/quorgi#json) envelope. `listAccounts` returns declared accounts in configuration order.
 
-A failed account is not a rejected promise. It is in the envelope with its `status` and `error`, exactly as the CLI prints it:
+An account error does not reject the promise. Inspect `account.status` and `account.error` on each item in `accounts`:
 
 ```ts
 const { accounts } = await getUsage();
 for (const account of accounts) {
-  if (account.status !== "ok") console.log(account.account, account.status, account.error?.message);
+	if (account.status !== "ok") {
+		console.log(account.account, account.status, account.error?.message);
+	}
 }
 ```
 
 ## Options
 
-| Option | Applies to | Meaning |
+| Option | Applies to | Description |
 | --- | --- | --- |
-| `account` | `getUsage` | One account id, as `quorgi get <account>`. Left out, every enabled account. |
-| `cachedOnly` | `getUsage` | Pass `--cached-only`: read what is stored and make no request. |
-| `bin` | both | Path to the `quorgi` binary. The default is `QUORGI_BIN`, then `quorgi` on `PATH`. |
-| `env` | both | Environment for the child, merged over the parent's. Use it for `QUORGI_HOME` when a host passes little of its own. |
-| `signal` | both | An `AbortSignal`. Aborting it rejects with `QuorgiAbortedError`. |
-| `timeoutMs` | both | Kill the child after this long and reject with `QuorgiTimeoutError`. There is no default: the CLI bounds its own waits. |
+| `account` | `getUsage` | Single account id, equivalent to `quorgi get <account>`. Omit to query all enabled accounts. |
+| `cachedOnly` | `getUsage` | Pass `--cached-only` to read stored snapshots without network requests. |
+| `bin` | Both | Path to the `quorgi` binary. Defaults to `QUORGI_BIN`, then `quorgi` on `PATH`. |
+| `env` | Both | Environment variables merged over `process.env`, useful for passing `QUORGI_HOME`. |
+| `signal` | Both | `AbortSignal` to cancel execution. Rejects with `QuorgiAbortedError`. |
+| `timeoutMs` | Both | Kill the child process after this duration in milliseconds and reject with `QuorgiTimeoutError`. |
 
 ## Errors
 
-Every rejection is a `QuorgiError` with a `code`:
+Every rejected promise throws a `QuorgiError` subclass with a `code` property.
 
-| Class | `code` | When |
+| Class | `code` | Cause |
 | --- | --- | --- |
-| `QuorgiSpawnError` | `spawn` | The binary could not be started: not found, or not executable. |
-| `QuorgiFailedError` | `failed` | The CLI exited non-zero: invalid configuration, an unknown account, a wrong invocation. `stderr` carries what it said. |
-| `QuorgiMalformedError` | `malformed` | Exit 0, but stdout was not an envelope. |
-| `QuorgiSchemaError` | `schema` | The envelope's `schema_version` is not the one this package reads: 4 for usage, 1 for accounts. Upgrade the older of the package and the binary. |
-| `QuorgiTimeoutError` | `timeout` | `timeoutMs` passed. |
-| `QuorgiAbortedError` | `aborted` | `signal` aborted. |
+| `QuorgiSpawnError` | `spawn` | The `quorgi` binary could not be started or found. |
+| `QuorgiFailedError` | `failed` | The CLI exited non-zero, such as invalid config or an unknown account id. Inspect `stderr`. |
+| `QuorgiMalformedError` | `malformed` | Exit status was `0`, but stdout was not valid envelope JSON. |
+| `QuorgiSchemaError` | `schema` | Envelope `schema_version` does not match this package (`4` for usage, `1` for accounts). |
+| `QuorgiTimeoutError` | `timeout` | Execution exceeded `timeoutMs`. |
+| `QuorgiAbortedError` | `aborted` | The `signal` aborted execution. |
 
 ```ts
 import { getUsage, QuorgiError, QuorgiSpawnError } from "quorgi";
 
 try {
-  await getUsage();
+	await getUsage();
 } catch (error) {
-  if (error instanceof QuorgiSpawnError) console.error(error.message); // install quorgi, or name it with `bin`
-  else if (error instanceof QuorgiError) console.error(error.code, error.message);
-  else throw error;
+	if (error instanceof QuorgiSpawnError) {
+		console.error(error.message);
+	} else if (error instanceof QuorgiError) {
+		console.error(error.code, error.message);
+	} else {
+		throw error;
+	}
 }
 ```
 
-## Types
+## Types and constants
 
-`AccountSnapshot`, `Window`, `Balance`, `DeclaredAccount` and the rest mirror the CLI's JSON, field for field. `schema_version` only grows, and this package reads exactly one version of each envelope. A contract test runs the real binary to keep the types and the CLI equal.
+Exported interfaces (`AccountSnapshot`, `Window`, `Balance`, `DeclaredAccount`) mirror the CLI JSON fields in order.
 
-`USAGE_SCHEMA_VERSION`, `ACCOUNTS_SCHEMA_VERSION`, `ACCOUNT_KEYS`, `WINDOW_KEYS` and `DECLARED_ACCOUNT_KEYS` are exported for a host that wants to check or display them.
+The package also exports `USAGE_SCHEMA_VERSION`, `ACCOUNTS_SCHEMA_VERSION`, `ACCOUNT_KEYS`, `WINDOW_KEYS`, and `DECLARED_ACCOUNT_KEYS` for runtime schema checks. Contract tests execute the built CLI binary to verify that these keys match the binary output.
 
 ## Development
 
+Build the CLI binary from the repository root before running tests:
+
 ```bash
-cargo build -p quorgi-cli # repository root: the tests run the real binary
+cargo build -p quorgi-cli
 cd packages/esm
 npm ci
 npm run typecheck
@@ -98,4 +108,4 @@ npm run build
 
 ## License
 
-Apache-2.0
+Apache-2.0.

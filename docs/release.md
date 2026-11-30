@@ -1,45 +1,37 @@
-# Releasing
+# Release guide
 
-One version, two registries: five crates on crates.io and one package on npm. The
-crates go first — the npm package is a wrapper that runs the binary
-`cargo install quorgi-cli` puts on `PATH`, so a published wrapper without a
-published binary is an error message for every user.
+quorgi publishes one synchronized version across two registries: five crates on crates.io and one package on npm. Publish the crates first because the npm wrapper executes the `quorgi` binary installed by `cargo install quorgi-cli`.
 
-## What goes where
+## Packages
 
-| Name | Registry | What a user gets |
+| Name | Registry | Contents |
 | --- | --- | --- |
-| `quorgi-core` | crates.io | domain model, configuration, credentials, coordination, snapshots |
-| `quorgi-providers` | crates.io | provider adapters |
-| `quorgi` | crates.io | the library an embedder adds |
-| `quorgi-mcp` | crates.io | the MCP surface |
-| `quorgi-cli` | crates.io | the `quorgi` binary |
-| `quorgi` | npm | typed ESM wrapper that runs the binary |
+| `quorgi-core` | crates.io | Domain model, config, credentials, coordination, snapshots |
+| `quorgi-providers` | crates.io | Provider adapters |
+| `quorgi` | crates.io | Application library crate |
+| `quorgi-mcp` | crates.io | Stdio MCP server crate |
+| `quorgi-cli` | crates.io | `quorgi` CLI binary |
+| `quorgi` | npm | Typed ESM wrapper spawning the CLI binary |
 
-`quorgi` names the library on purpose: it is what an embedder adds, and the bare
-name mirrors the npm wrapper that carries the same word for a JavaScript host. The
-cost, accepted on 2026-11-17, is that `cargo install quorgi` does not exist and the
-binary is installed as `quorgi-cli`.
+`quorgi` names the Rust library crate so it matches the npm wrapper package name. Install the CLI binary as `quorgi-cli`.
 
-## Once per machine
+## Authenticate once per machine
 
 ```bash
-cargo login        # crates.io token
-npm login          # npm account, 2FA handled by the CLI
+cargo login
+npm login
 ```
 
 ## Bump the version
 
-The version lives in six places and they must agree:
+Update the version number in all six locations so they match:
 
-- `[workspace.package] version` in the root `Cargo.toml`
-- the four `version = "…"` entries under `[workspace.dependencies]` — crates.io
-  drops the path and resolves the sibling from the registry, so a stale number
-  here publishes a dependency on the previous release
-- `packages/esm/package.json`, and the matching `version` fields in its
-  `package-lock.json`
+1. `[workspace.package] version` in `Cargo.toml`.
+2. All four `version = "..."` entries under `[workspace.dependencies]` in `Cargo.toml` (`quorgi-core`, `quorgi`, `quorgi-mcp`, `quorgi-providers`). crates.io strips path fields and resolves siblings from the registry.
+3. `version` in `packages/esm/package.json`.
+4. Matching `version` fields in `packages/esm/package-lock.json`.
 
-## Publish, in dependency order
+## Publish in dependency order
 
 ```bash
 cargo publish --dry-run -p quorgi-core
@@ -53,29 +45,28 @@ cargo publish -p quorgi-cli
 npm --prefix packages/esm publish
 ```
 
-Only `quorgi-core` can be dry-run before the first release: every other crate
-resolves its siblings from crates.io, so its dry run passes only after the crates
-it depends on are live. Wait for the index to catch up — a "no matching package"
-error on the next crate means a minute, not a broken manifest.
+Only `quorgi-core` passes `--dry-run` before the first release because the other crates resolve their workspace siblings from crates.io. If the next `cargo publish` reports a missing crate, wait a minute for the crates.io index to update and retry.
 
-npm publishes the `dist` built by `prepack`, so no separate build step.
+`npm publish` runs `prepack` automatically and builds `packages/esm/dist`.
 
-## Check it landed
+## Verify the release
 
 ```bash
 cargo install quorgi-cli --force
-quorgi --version                     # the version just published
+quorgi --version
 
 cd "$(mktemp -d)" && npm install quorgi
 node -e 'import("quorgi").then((m) => console.log(Object.keys(m)))'
 ```
 
-Then look at the crates.io page: the README renders, the repository link
-resolves, and docs.rs builds all five crates.
+Confirm on crates.io that each crate's README renders, repository links resolve, and docs.rs builds all five crates.
 
-## If something is wrong
+## Recover from a bad release
 
-crates.io never releases a name, and a published version cannot be deleted.
-Yank the version instead — `cargo yank --version 0.1.0 quorgi-core` — fix the
-problem, and publish a patch. npm can unpublish within 72 hours, but a version
-number is cheaper to leave alone and supersede.
+crates.io never deletes a published version or frees a crate name. Yank the broken version, fix the bug, and publish a patch release:
+
+```bash
+cargo yank --version 0.1.0 quorgi-core
+```
+
+Leave broken npm versions in place and supersede them with a new patch version.
