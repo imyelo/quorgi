@@ -236,6 +236,8 @@ cargo build -p quorgi-cli
 npm --prefix packages/esm ci && npm --prefix packages/esm test
 ```
 
+`mise run check` is the first three, under the Rust and Node versions `mise.toml` pins for CI. Development assumes mise: `mise trust` once per checkout.
+
 Repository layout:
 
 ```text

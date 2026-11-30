@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+#MISE description="Publish the version in the manifests to crates.io and npm"
+#USAGE flag "--check" help="Verify the state and print the plan; nothing is uploaded"
+#USAGE flag "--bump <level>" help="Bump before publishing: patch, minor, major or X.Y.Z"
+#USAGE flag "--yes" help="Do not ask for confirmation"
+#USAGE flag "--skip-npm" help="Publish to crates.io only"
+#USAGE flag "--push" help="Push the bookmark and the tag when the release is done"
 #
 # Release one version to crates.io and npm.
 #
@@ -10,12 +16,12 @@
 # release that stopped halfway continues from where it stopped instead of failing
 # on its own history.
 #
-#   scripts/release.sh --check        verify the state and print the plan, no upload
-#   scripts/release.sh                publish the version in the manifests
-#   scripts/release.sh --bump minor   bump, commit, then publish
-#   scripts/release.sh --yes          no confirmation prompt
-#   scripts/release.sh --skip-npm     crates.io only
-#   scripts/release.sh --push         push the bookmark and the tag at the end
+#   mise run release --check        verify the state and print the plan, no upload
+#   mise run release                publish the version in the manifests
+#   mise run release --bump minor   bump, commit, then publish
+#   mise run release --yes          no confirmation prompt
+#   mise run release --skip-npm     crates.io only
+#   mise run release --push         push the bookmark and the tag at the end
 #
 set -euo pipefail
 
@@ -34,7 +40,10 @@ push=0
 bump=""
 
 usage() {
-  sed -n '2,/^set -euo/p' "$0" | sed 's/^# \{0,1\}//; $d'
+  sed -n '2,/^set -euo/p' "$0" |
+    sed 's/^# \{0,1\}//' |
+    grep -vE '^(MISE|USAGE) ' |
+    sed '$d'
 }
 
 die() {
@@ -366,5 +375,5 @@ tag_release "$version"
 if [ "$push" = 1 ]; then
   push_release "$version"
 else
-  note "not pushed; 'scripts/release.sh --push' or 'jj git push --bookmark $bookmark --tag v$version' when ready"
+  note "not pushed; 'mise run release --push' or 'jj git push --bookmark $bookmark --tag v$version' when ready"
 fi

@@ -15,21 +15,23 @@ quorgi publishes one synchronized version across two registries: five crates on 
 
 `quorgi` names the Rust library crate so it matches the npm wrapper package name. Install the CLI binary as `quorgi-cli`.
 
-## The script
+## The release task
 
-`scripts/release.sh` runs the whole sequence: preflight, publish in dependency order, then the tag and the bookmark.
+`mise run release` runs the whole sequence: preflight, publish in dependency order, then the tag and the bookmark. It is a mise file task, `mise-tasks/release`, so it runs under the toolchain mise pins.
 
 ```bash
-scripts/release.sh --check        # what would happen, nothing uploaded
-scripts/release.sh --bump minor   # bump, commit, then publish
-scripts/release.sh --yes          # no confirmation prompt
-scripts/release.sh --skip-npm     # crates.io only
-scripts/release.sh --push         # push the bookmark and the tag when done
+mise run release --check        # what would happen, nothing uploaded
+mise run release --bump minor   # bump, commit, then publish
+mise run release --yes          # no confirmation prompt
+mise run release --skip-npm     # crates.io only
+mise run release --push         # push the bookmark and the tag when done
 ```
 
 It is re-runnable. A version already on a registry is skipped, so a release that stopped halfway — npm asking for a one-time code, a dropped connection — continues from where it stopped. A version that was ever yanked is refused instead: the registry never hands a number out twice.
 
-The sections below are the same sequence by hand, and the description of what the script does.
+The task is a script and not a list of mise commands on purpose: the work is checking six version strings, asking both registries what they already hold, and stopping in the right place when npm wants a human. A task runner has no conditionals for that.
+
+The sections below are the same sequence by hand, and the description of what the task does.
 
 ## Authenticate once per machine
 

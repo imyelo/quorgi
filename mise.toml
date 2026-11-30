@@ -1,0 +1,16 @@
+# The toolchain a release is built with. CI pins the same two numbers, so a
+# release from a laptop resolves what the pipeline resolves.
+[tools]
+rust = "1.99"
+node = "24"
+
+# The release task is a file task: mise-tasks/release. It stays a script because a
+# task runner has no conditionals and no memory of what is already published.
+
+[tasks.check]
+description = "What CI runs before it trusts a commit"
+run = [
+  "cargo fmt --check",
+  "cargo clippy --all-targets -- -D warnings",
+  "cargo test",
+]

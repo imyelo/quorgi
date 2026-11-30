@@ -4,6 +4,7 @@ Thank you for contributing to quorgi.
 
 ## Prerequisites
 
+- [mise](https://mise.jdx.dev), trusted once with `mise trust`. It installs the Rust and Node versions in `mise.toml`, which are the ones CI builds with.
 - Rust 1.99 or newer with `rustfmt` and `clippy`.
 - Node.js 22.18 or newer and npm (tested in CI on Node 24) for `packages/esm`.
 
