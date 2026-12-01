@@ -7,6 +7,7 @@ import (
 	"log"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,16 +26,34 @@ type ledger struct {
 // Read the cache before any provider request. The CLI decides whether an
 // implicit or explicit refresh may contact each provider.
 func loadLedger(ctx context.Context, explicit bool, preview func(ledger)) (ledger, error) {
-	labels, err := readAccounts(ctx)
+	config, err := readSettings(ctx)
+	labels := make(map[string]string, len(config.Accounts))
+	for _, a := range config.Accounts {
+		label := a.Label
+		if label == "" {
+			label = a.ID
+		}
+		labels[a.ID] = label
+	}
+	// An older explicitly selected CLI can still back the usage ledger.
+	if err != nil && strings.Contains(err.Error(), `unknown command "settings"`) {
+		labels, err = readAccounts(ctx)
+	}
 	if err != nil {
 		return ledger{}, err
 	}
+	present := func(accounts []accountSnapshot) ledger {
+		for i := range accounts {
+			accounts[i].display = config.Display
+		}
+		return ledger{accounts: accounts, labels: labels}
+	}
 	if explicit {
 		accounts, err := readUsage(ctx, "refresh", false)
-		return ledger{accounts, labels}, err
+		return present(accounts), err
 	}
 	accounts, err := readUsage(ctx, "get", true)
-	cached := ledger{accounts, labels}
+	cached := present(accounts)
 	if err != nil {
 		return cached, err
 	}
@@ -42,7 +61,7 @@ func loadLedger(ctx context.Context, explicit bool, preview func(ledger)) (ledge
 		if account.Stale || account.ObservedAt == nil {
 			preview(cached)
 			accounts, err = readUsage(ctx, "get", false)
-			return ledger{accounts, labels}, err
+			return present(accounts), err
 		}
 	}
 	return cached, nil
@@ -50,21 +69,24 @@ func loadLedger(ctx context.Context, explicit bool, preview func(ledger)) (ledge
 
 type desktop struct {
 	ledger
-	ctx         context.Context
-	update      func(func())
-	logo        *ui.Bitmap
-	busy        bool
-	loaded      bool
-	problem     error
-	nextCheck   time.Time
-	worker      sync.WaitGroup
-	checkedAt   time.Time
-	selected    string
-	settings    bool
-	configError error
-	invalidate  func()
-	fitWindow   func()
-	fitExpanded func(float32)
+	ctx                  context.Context
+	update               func(func())
+	logo                 *ui.Bitmap
+	busy                 bool
+	loaded               bool
+	problem              error
+	nextCheck            time.Time
+	worker               sync.WaitGroup
+	checkedAt            time.Time
+	selected             string
+	settings             bool
+	prefs                settingsState
+	refreshAfterSettings bool
+	invalidate           func()
+	fitWindow            func()
+	fitExpanded          func(float32)
+	fitOverview          func(float32)
+	fitSettings          func(settingsWindowSize)
 }
 
 // Only the UI thread changes the view state.
@@ -78,12 +100,22 @@ func (d *desktop) refresh(explicit bool) {
 	}
 	d.worker.Go(func() {
 		result, err := loadLedger(d.ctx, explicit, func(cached ledger) {
-			d.update(func() { d.accept(cached); d.problem = nil })
+			d.update(func() {
+				if !d.refreshAfterSettings {
+					d.accept(cached)
+					d.problem = nil
+				}
+			})
 		})
 		if d.ctx.Err() != nil {
 			return
 		}
 		d.update(func() {
+			if d.refreshAfterSettings {
+				d.busy, d.refreshAfterSettings = false, false
+				d.refresh(false)
+				return
+			}
 			if err == nil {
 				d.accept(result)
 			}
@@ -93,8 +125,6 @@ func (d *desktop) refresh(explicit bool) {
 		})
 	})
 }
-
-const setupGuideURL = "https://github.com/imyelo/quorgi#quick-start"
 
 func (d *desktop) accept(l ledger) {
 	d.ledger, d.loaded = l, true
@@ -113,6 +143,23 @@ func (d *desktop) selectedIndex() int {
 }
 
 func (d *desktop) selectAccount(id string) {
+	if d.settings {
+		d.guardSettings(func() { d.leaveSettings(id) })
+		return
+	}
+	d.activateAccount(id)
+}
+
+func (d *desktop) leaveSettings(id string) {
+	if d.prefs.cancel != nil {
+		d.prefs.cancel()
+	}
+	d.resetAccountForm()
+	d.prefs = settingsState{}
+	d.activateAccount(id)
+}
+
+func (d *desktop) activateAccount(id string) {
 	d.selected, d.settings = id, false
 	if d.fitWindow != nil {
 		d.fitWindow()
@@ -165,7 +212,7 @@ func (d *desktop) view(c *ui.Context) {
 		d.openSettings()
 	}
 	if d.settings && c.Shortcut(0, ui.KeyEscape) {
-		d.selectAccount("")
+		d.settingsBack()
 	}
 	index := d.selectedIndex()
 	if index >= 0 && !accountNavigationBusy(c) {
@@ -180,81 +227,109 @@ func (d *desktop) view(c *ui.Context) {
 		index = d.selectedIndex()
 	}
 
-	const contentBottomPadding = 38
+	const windowSidePadding = 14
 	bar := c.TitleBar()
 	titleHeight := bar.Height
 	if titleHeight <= 0 {
 		titleHeight = 45
 	}
-	ui.Column(c).Fill().Background(windowBackground(c)).TextColor(nightText).Padding(0, 14, 1, 14).Children(func() {
+	ui.Column(c).Fill().Background(windowBackground(c)).TextColor(nightText).Padding(0, windowSidePadding, 1, windowSidePadding).Children(func() {
 		ui.Row(c).FillWidth().Height(titleHeight).Shrink(0).DragWindow().
 			Padding(0, max(8, bar.Right), 0, max(8, bar.Left)).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, corgiHeadIcon).Size(18, 18).Shrink(0).TextColor(nightText)
-			ui.Text(c, "Quorgi").FontSize(15).FontWeight(600).MaxLines(1).Grow(1)
+			title := "Quorgi"
+			if d.settings {
+				title = "Settings"
+			}
+			ui.Text(c, title).FontSize(15).FontWeight(600).MaxLines(1).Grow(1)
+			if d.settings && d.prefs.page == "add" && len(d.prefs.doc.Accounts) == 0 && d.prefs.doc.Revision != "" {
+				if action := ui.Button(c.Key("first-run-misc"), "Misc"); action.Clicked() {
+					d.goSettings("misc")
+				}
+			}
 		})
 		ui.Box(c).Height(1).Shrink(0)
-		if d.problem != nil {
-			ui.Column(c).FillWidth().Padding(8, 42).Gap(4).Children(func() {
-				ui.Text(c, "Couldn’t update the ledger").FontWeight(600).TextColor(nightAmber)
-				ui.Text(c, d.problem.Error()).MaxLines(3).Tooltip(d.problem.Error()).TextColor(nightMuted).Selectable()
-				if len(d.accounts) == 0 && iconButton(c.Key("retry-load"), "Refresh", refreshIcon, d.busy) {
-					d.refresh(true)
-				}
-				if errors.Is(d.problem, exec.ErrNotFound) {
-					ui.Text(c, "Install quorgi-cli or set QUORGI_BIN to its executable, then refresh.").TextColor(nightMuted)
-				}
-			})
-		}
-		if index >= 0 {
-			_, windowHeight := c.Size()
-			chromeHeight := titleHeight + contentBottomPadding + 2
-			ui.Column(c).FillWidth().Grow(1).MinHeight(0).Padding(0, 18, contentBottomPadding, 18).
-				Draw(func(_ *ui.Painter, bounds ui.Rect) { chromeHeight = windowHeight - bounds.H + contentBottomPadding }).Children(func() {
-				drawExpandedAccountList(c, d.accounts, d.labels, d.selected, d.selectAccount, func(height float32) {
-					if d.fitExpanded != nil {
-						d.fitExpanded(height + chromeHeight)
-					}
-				})
-			})
+		if d.settings {
+			const compactInset = 24 - windowSidePadding
+			const defaultInset = ledgerViewportInset + ledgerContentInset
+			width, _ := c.Size()
+			inset := compactInset + (defaultInset-compactInset)*windowWidthFraction(width)
+			page := settingsNavigationPage(c, c.Root(), "settings", 1)
+			page.Padding(28, inset, 44, inset).Gap(12).Children(func() { d.drawSettings(c, page) })
 			return
 		}
-		ui.Column(c).FillWidth().Grow(1).MinHeight(0).Padding(10, 18, contentBottomPadding, 18).Gap(14).Children(func() {
-			if d.settings {
-				d.drawSettings(c)
-				return
-			}
-			if len(d.accounts) > 0 {
-				drawAccountsOverview(c, d.accounts, d.labels, d.busy, d.readingStatus(), func() { d.refresh(true) }, d.selectAccount)
-				return
-			}
-			if !d.loaded {
-				if d.problem == nil {
-					ui.Text(c, "Reading saved usage…").Padding(18, 42).TextColor(nightMuted)
-				}
-				return
-			}
-			ui.Row(c).Fill().Padding(18, 42).AlignItems(ui.Center).Gap(16).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Start).Children(func() {
-					ui.Text(c, "No enabled accounts").FontSize(32).FontWeight(600).LetterSpacing(-1)
-					ui.Text(c, "Add or enable an account in config.toml.").FontSize(14).TextColor(nightMuted)
-					if toolbarButton(c.Key("setup-guide"), "Account setup guide", guideIcon, false) {
-						c.OpenURL(setupGuideURL)
+		settingsNavigationPage(c, c.Root(), "ledger", 0).Children(func() {
+			d.drawLedger(c, index, titleHeight)
+		})
+	})
+}
+
+func (d *desktop) drawLedger(c *ui.Context, index int, titleHeight float32) {
+	const contentBottomPadding = 38
+	if d.problem != nil {
+		ui.Column(c).FillWidth().Padding(8, 42).Gap(4).Children(func() {
+			ui.Text(c, "Couldn’t update the ledger").FontWeight(600).TextColor(nightAmber)
+			ui.Text(c, d.problem.Error()).MaxLines(3).Tooltip(d.problem.Error()).TextColor(nightMuted).Selectable()
+			if len(d.accounts) == 0 {
+				ui.Row(c).Gap(10).Children(func() {
+					if iconButton(c.Key("retry-load"), "Refresh", refreshIcon, d.busy) {
+						d.refresh(true)
+					}
+					if !d.loaded && iconButton(c.Key("open-settings"), "Open settings", settingsIcon, false) {
+						d.openSettings()
 					}
 				})
-				if d.logo != nil {
-					ui.Image(c, d.logo).Size(164, 164).Shrink(0)
-					ui.Box(c).Width(40).Shrink(0)
+			}
+			if errors.Is(d.problem, exec.ErrNotFound) {
+				ui.Text(c, "Install quorgi-cli or set QUORGI_BIN to its executable, then refresh.").TextColor(nightMuted)
+			}
+		})
+	}
+	if index >= 0 {
+		_, windowHeight := c.Size()
+		chromeHeight := titleHeight + contentBottomPadding + 2
+		ui.Column(c).FillWidth().Grow(1).MinHeight(0).Padding(0, ledgerViewportInset, contentBottomPadding, ledgerViewportInset).
+			Draw(func(_ *ui.Painter, bounds ui.Rect) { chromeHeight = windowHeight - bounds.H + contentBottomPadding }).Children(func() {
+			drawExpandedAccountList(c, d.accounts, d.labels, d.selected, d.selectAccount, func(height float32) {
+				if d.fitExpanded != nil {
+					d.fitExpanded(height + chromeHeight)
 				}
 			})
+		})
+		return
+	}
+	ui.Column(c).FillWidth().Grow(1).MinHeight(0).Padding(10, ledgerViewportInset, contentBottomPadding, ledgerViewportInset).Gap(14).Children(func() {
+		if len(d.accounts) > 0 {
+			drawAccountsOverview(c, d.accounts, d.labels, d.busy, d.readingStatus(), func() { d.refresh(true) }, d.openSettings, d.selectAccount, d.fitOverview)
+			return
+		}
+		if !d.loaded {
+			if d.problem == nil {
+				ui.Text(c, "Reading saved usage…").Padding(18, 42).TextColor(nightMuted)
+			}
+			return
+		}
+		ui.Row(c).Fill().Padding(18, 42).AlignItems(ui.Center).Gap(16).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Start).Children(func() {
+				ui.Text(c, "No enabled accounts").FontSize(32).FontWeight(600).LetterSpacing(-1)
+				ui.Text(c, "Add an account or resume monitoring in Settings.").FontSize(14).TextColor(nightMuted)
+				if toolbarButton(c.Key("setup-settings"), "Open account settings", settingsIcon, false) {
+					d.openSettings()
+				}
+			})
+			if d.logo != nil {
+				ui.Image(c, d.logo).Size(164, 164).Shrink(0)
+				ui.Box(c).Width(40).Shrink(0)
+			}
 		})
 	})
 }
 
 func (d *desktop) preferredSize() (int, int) {
-	if d.loaded && len(d.accounts) == 0 {
+	if !d.settings && d.loaded && len(d.accounts) == 0 {
 		return 790, 318
 	}
-	return 1090, 620
+	return mainMaxWidth, 620
 }
 
 func main() {
@@ -270,7 +345,8 @@ func main() {
 	mygo.App.WhenReady(func() {
 		width, height := d.preferredSize()
 		window := mygo.NewWindow(mygo.WindowOptions{
-			Title: "Quorgi", Width: width, Height: height, UseContentSize: true, MinWidth: 660, MinHeight: 318,
+			Title: "Quorgi", Width: width, Height: height, UseContentSize: true, MinWidth: mainMinWidth, MinHeight: 318,
+			MaxWidth: mainMaxWidth, DisableFullScreen: true,
 			TitleBarStyle: mygo.TitleBarHidden, TitleBarHeight: 45,
 			TrafficLightPosition: &mygo.Point{X: 24, Y: 16}, Transparent: true, Vibrancy: windowMaterial, Content: ui.View(d.view),
 		})

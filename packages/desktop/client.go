@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,13 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
 )
 
 type accountSnapshot struct {
+	display    settingsDisplay
 	Account    string         `json:"account"`
 	Provider   string         `json:"provider"`
 	Plan       string         `json:"plan"`
@@ -94,21 +93,7 @@ type resetCard struct {
 
 // runCLI keeps diagnostics separate from the JSON contract on stdout.
 func runCLI(ctx context.Context, args ...string) ([]byte, error) {
-	command := exec.CommandContext(ctx, cliBinary(), args...)
-	var stdout, stderr bytes.Buffer
-	command.Stdout, command.Stderr = &stdout, &stderr
-	err := command.Run()
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		detail := strings.TrimSpace(stderr.String())
-		if detail != "" {
-			return stdout.Bytes(), fmt.Errorf("%s: %w", detail, err)
-		}
-		return stdout.Bytes(), fmt.Errorf("quorgi %s: %w", strings.Join(args, " "), err)
-	}
-	return stdout.Bytes(), nil
+	return commandOutput(ctx, exec.CommandContext(ctx, cliBinary(), args...))
 }
 
 func cliBinary() string {

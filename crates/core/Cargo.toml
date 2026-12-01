@@ -16,6 +16,7 @@ jiff.workspace = true
 libc = "0.2"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 toml_edit.workspace = true
 unicode-width.workspace = true
 wait-timeout = "0.2"

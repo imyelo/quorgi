@@ -480,12 +480,15 @@ fn discover_lists_magpie_upstreams_against_a_loopback_stub() {
     );
     write_config(
         home.path(),
-        concat!(
-            "[[accounts]]\n",
-            "id = \"magpie-zai\"\n",
-            "provider = \"magpie\"\n",
-            "credential = { kind = \"none\" }\n",
-            "options = { upstream = \"zai/plan\" }\n",
+        &format!(
+            concat!(
+                "[[accounts]]\n",
+                "id = \"magpie-zai\"\n",
+                "provider = \"magpie\"\n",
+                "credential = {{ kind = \"none\" }}\n",
+                "options = {{ upstream = \"zai/plan\", base_url = \"{}\" }}\n",
+            ),
+            server.base_url(),
         ),
     );
 
@@ -506,9 +509,27 @@ fn discover_lists_magpie_upstreams_against_a_loopback_stub() {
     assert_eq!(listed[0]["credential"]["kind"], "none");
     assert_eq!(listed[0]["options"][0]["key"], "upstream");
     assert_eq!(listed[0]["options"][0]["value"], "zai/plan");
+    assert_eq!(listed[0]["options"][1]["key"], "base_url");
+    assert_eq!(listed[0]["options"][1]["value"], server.base_url());
     assert_eq!(listed[0]["covered_by"], "magpie-zai");
     assert_eq!(listed[1]["covered_by"], Value::Null);
     assert_eq!(listed[0]["suggested_id"], "magpie-zai-plan");
+}
+
+#[test]
+fn discovery_distinguishes_the_same_magpie_upstream_on_different_services() {
+    let home = temp_home();
+    let server = Server::start(r#"{"data":[{"provider":"zai","kind":"plan"}]}"#);
+    write_config(
+        home.path(),
+        "[[accounts]]\nid='default-service'\nprovider='magpie'\ncredential={kind='none'}\noptions={upstream='zai/plan'}\n",
+    );
+    let output = discover(home.path(), &server.base_url());
+    assert_eq!(output.code, 0, "{}", output.stderr);
+    let value = envelope(&output);
+    let candidate = &source(&value, "magpie")["candidates"][0];
+    assert_eq!(candidate["covered_by"], Value::Null);
+    assert_eq!(candidate["options"][1]["value"], server.base_url());
 }
 
 // ACC-12

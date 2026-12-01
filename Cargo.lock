@@ -1193,6 +1193,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "unicode-width 0.2.0",
+ "url",
 ]
 
 [[package]]
@@ -1204,6 +1205,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml_edit",
  "unicode-width 0.2.0",

@@ -43,6 +43,7 @@ mod doctor;
 mod ledger;
 mod mcp;
 mod pane;
+mod settings;
 
 use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
@@ -66,7 +67,7 @@ use quorgi_core::tabbar;
 use quorgi_providers::http::{HttpClient, ReqwestClient};
 use quorgi_providers::short as provider_short;
 
-const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi open\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi mcp [--verbose]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]\n       quorgi --version";
+const USAGE: &str = "usage: quorgi get [<account>] [--cached-only] [--verbose] [--json]\n       quorgi refresh [<account>] [--verbose] [--json]\n       quorgi pane\n       quorgi open\n       quorgi tabbar\n       quorgi accounts list [--json]\n       quorgi accounts add --id <id> --provider <provider> [flags]\n       quorgi accounts discover [--json]\n       quorgi settings read\n       quorgi settings apply\n       quorgi settings check-keychain <provider>\n       quorgi auth login <account> [--timeout <seconds>]\n       quorgi mcp [--verbose]\n       quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]\n       quorgi doctor [--json]\n       quorgi --version";
 
 fn main() -> ExitCode {
     let mut arguments = std::env::args().skip(1);
@@ -86,6 +87,7 @@ fn main() -> ExitCode {
         "open" => open(arguments),
         "tabbar" => tabbar(arguments),
         "accounts" => accounts::run(arguments),
+        "settings" => settings::run(arguments),
         "auth" => auth::run(arguments),
         "mcp" => mcp::run(arguments),
         "setup" => setup(arguments),

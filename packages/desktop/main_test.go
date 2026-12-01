@@ -2,10 +2,24 @@ package main
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
 )
+
+func TestInitialLoadFailureCanOpenSettingsBesideRetry(t *testing.T) {
+	d := &desktop{problem: errors.New("invalid configuration")}
+	view := ui.NewTester(d.view, 660, 318)
+	retry, hasRetry := view.AccessByRole(ui.RoleButton, "Refresh")
+	settings, hasSettings := view.AccessByRole(ui.RoleButton, "Open settings")
+	if !hasRetry || !hasSettings || settings.Bounds.Y != retry.Bounds.Y || settings.Bounds.X <= retry.Bounds.X {
+		t.Fatalf("missing settings action beside retry: refresh=%+v settings=%+v", retry.Bounds, settings.Bounds)
+	}
+	if err := view.Click("Open settings"); err != nil || !d.settings {
+		t.Fatalf("could not open settings after a load failure: %v", err)
+	}
+}
 
 func TestRefreshFailureKeepsTheLastLedger(t *testing.T) {
 	fakeCLI(t, "", "2")
@@ -66,7 +80,7 @@ func TestMainWindowUsesTheWidgetBackdrop(t *testing.T) {
 		for _, width := range []int{1090, 800, 660, 1090} {
 			main.SetSize(width, 620)
 			mainPixel := main.Image().RGBAAt(10, 300)
-			if mainPixel != widgetPixel || (mainPixel.A == 255) != reduce || mainPixel.A == 0 {
+			if mainPixel != widgetPixel || (mainPixel.A == 255) != reduce || mainPixel.A < 225 {
 				t.Errorf("width=%d reduceTransparency=%v: main=%v widget=%v", width, reduce, mainPixel, widgetPixel)
 			}
 		}

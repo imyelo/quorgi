@@ -13,7 +13,9 @@ import (
 // drawExpandedAccount is the readings column inside the selected account row.
 // The ledger owns its fixed account identity and neighboring previews.
 func drawExpandedAccount(c *ui.Context, account accountSnapshot, measured ...func(float32)) {
-	windowWidth, resetWidth := float32(125), float32(254)
+	width, _ := c.Size()
+	density := windowWidthFraction(width)
+	windowWidth, resetWidth := float32(80)+45*density, float32(140)+114*density
 	ui.Scroll(c.Key("expanded-readings-" + account.Account)).Grow(1).MinWidth(0).FillHeight().MinHeight(0).KeepScrollbars(true).
 		Transition(accountContentTransition(c)).Children(func() {
 		ui.Column(c).FillWidth().Shrink(0).FontFeatures("tnum").Draw(func(_ *ui.Painter, bounds ui.Rect) {
@@ -28,7 +30,7 @@ func drawExpandedAccount(c *ui.Context, account accountSnapshot, measured ...fun
 				}
 				ui.Text(c, message).FontSize(12).TextColor(color).Padding(0, 0, 12, 0).Selectable()
 			}
-			ui.Row(c).FillWidth().Height(36).FontSize(12).FontWeight(600).TextColor(nightMuted).Children(func() {
+			ui.Row(c).FillWidth().Height(36).Gap(accountTableInset).FontSize(12).FontWeight(600).TextColor(nightMuted).Children(func() {
 				ui.Text(c, "Window").Width(windowWidth).Shrink(0)
 				ui.Text(c, "Remaining").Grow(1).MinWidth(0)
 				ui.Text(c, "Resets in").Width(resetWidth).Shrink(0)
@@ -39,7 +41,7 @@ func drawExpandedAccount(c *ui.Context, account accountSnapshot, measured ...fun
 				if hasReadings {
 					ui.Box(c).FillWidth().Height(1).Background(ui.Hex("#343950"))
 				}
-				ui.Row(c).FillWidth().MinHeight(103).Padding(18, 0).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).FillWidth().MinHeight(103).Padding(18, 0).Gap(accountTableInset).AlignItems(ui.Center).Children(func() {
 					ui.Text(c, name).Width(windowWidth).Shrink(0).FontSize(17).FontWeight(600).TextColor(nightText).
 						Transition(accountPartTransition(account.Account, part+"-name"))
 					ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(reading)
@@ -60,7 +62,7 @@ func drawExpandedAccount(c *ui.Context, account accountSnapshot, measured ...fun
 						ui.Row(c).FillWidth().Gap(18).Children(func() {
 							ui.Box(c).Grow(1).MinWidth(0).MaxWidth(244).Transition(accountPartTransition(account.Account, part+"-meter")).
 								Children(func() { drawQuotaScale(c, percent, color) })
-							ui.Text(c, windowPercent(window)).FontSize(32).FontWeight(600).LetterSpacing(-1.3).TextColor(color).
+							ui.Text(c, windowPercent(window)).Shrink(0).FontSize(32).FontWeight(600).LetterSpacing(-1.3).TextColor(color).
 								Transition(accountPartTransition(account.Account, part+"-value"))
 						})
 						if window.Remaining != nil || window.Used != nil || window.Limit != nil {
@@ -75,7 +77,7 @@ func drawExpandedAccount(c *ui.Context, account accountSnapshot, measured ...fun
 					}
 				})
 			}
-			balances := visibleBalances(account.Balances)
+			balances := account.displayedBalances()
 			for index, balance := range balances {
 				part := fmt.Sprintf("balance-%d", index)
 				row(part, "Balance", "—", func() {
@@ -173,18 +175,25 @@ func accountDiagnostic(account accountSnapshot) string {
 }
 
 func drawQuotaScale(c *ui.Context, percent float64, color ui.Color) {
-	filled := int(math.Round(math.Max(0, math.Min(100, percent)) / 2))
-	ui.Row(c).FillWidth().Height(16).Gap(2).AlignItems(ui.Center).Label("Remaining quota").Children(func() {
-		for index := 0; index < 50; index++ {
+	ui.Box(c).FillWidth().Height(16).Label("Remaining quota").Draw(func(p *ui.Painter, r ui.Rect) {
+		if r.W <= 0 {
+			return
+		}
+		// Keep at least two points of ink per division. Wide meters retain the
+		// original 50 divisions; narrow meters reduce density instead of vanishing.
+		count := max(1, min(50, int((r.W+2)/4)))
+		filled := int(math.Round(math.Max(0, math.Min(100, percent)) / 100 * float64(count)))
+		barWidth := (r.W - float32(count-1)*2) / float32(count)
+		for index := 0; index < count; index++ {
 			height := float32(11)
-			if index%5 == 0 {
+			if index%max(1, count/10) == 0 {
 				height = 16
 			}
 			fill := nightLine
 			if index < filled {
 				fill = color
 			}
-			ui.Box(c).Grow(1).Basis(0).MinWidth(0).Height(height).Radius(1).Background(fill)
+			p.Fill(ui.Rect{X: r.X + float32(index)*(barWidth+2), Y: r.Y + (16-height)/2, W: barWidth, H: height}, fill, 1)
 		}
 	})
 }
@@ -323,6 +332,19 @@ func formatAmount(value amount) string {
 	default:
 		return fmt.Sprintf("%.2f %s", value.Value, value.Unit)
 	}
+}
+
+func (a accountSnapshot) displayedBalances() []amount {
+	balances := visibleBalances(a.Balances)
+	for i, value := range balances {
+		if a.display.Currency == "" || a.display.Currency == value.Unit {
+			continue
+		}
+		if rate, ok := a.display.Rate[value.Unit]; ok {
+			balances[i] = amount{Value: value.Value * rate, Unit: a.display.Currency}
+		}
+	}
+	return balances
 }
 
 func visibleBalances(balances []amount) []amount {

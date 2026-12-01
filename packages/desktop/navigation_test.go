@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,7 +56,7 @@ func TestDesktopNavigationUsesKeyboardAndExposesSelection(t *testing.T) {
 		t.Fatal("expected Quorgi title bar and the accounts overview")
 	}
 	view.Key(ui.Cmd, ui.KeyComma)
-	if !d.settings || !view.HasText("Open config.toml") {
+	if !d.settings || !view.HasText("Settings") {
 		t.Fatal("Settings shortcut did not open the account configuration")
 	}
 	view.Key(0, ui.KeyEscape)
@@ -67,6 +68,9 @@ func TestDesktopNavigationUsesKeyboardAndExposesSelection(t *testing.T) {
 	}
 	if d.selected != "studio" {
 		t.Fatal("selecting a row did not expand that account")
+	}
+	if _, found := view.AccessByRole(ui.RoleButton, "Open settings"); found {
+		t.Fatal("account details still show a title bar settings button")
 	}
 	view.Key(0, ui.KeyDown)
 	if d.selected != "wallet" {
@@ -82,12 +86,133 @@ func TestDesktopNavigationUsesKeyboardAndExposesSelection(t *testing.T) {
 	}
 }
 
+func TestSettingsBackTargetsFollowTheRoute(t *testing.T) {
+	d := &desktop{settings: true, loaded: true}
+	d.prefs.doc = settingsDocument{Revision: "fixture", Accounts: []settingsAccount{{ID: "studio", Provider: "codex", Enabled: true}}}
+	d.prefs.page = "add"
+	view := ui.NewTester(d.view, 820, 480)
+	back := func(label string) ui.Rect {
+		t.Helper()
+		button, ok := view.AccessByRole(ui.RoleButton, label)
+		if !ok || button.Bounds.W < 44 || button.Bounds.H < 40 {
+			t.Fatalf("%q does not have a full navigation target: %+v", label, button.Bounds)
+		}
+		return button.Bounds
+	}
+	if view.HasText("Done") || view.HasText("Overview") {
+		t.Fatal("Add account contains a second exit action")
+	}
+	target := back("Back to accounts")
+	view.ClickAt(target.X+2, target.Y+2)
+	if d.prefs.page != "accounts" {
+		t.Fatal("the outer edge of the Add back button did not return to Accounts")
+	}
+	target = back("Back to Overview")
+	tab, ok := view.AccessByRole(ui.RoleButton, "Accounts")
+	if !ok || target.X+target.W > tab.Bounds.X {
+		t.Fatal("the primary back button must precede the tabs")
+	}
+	view.ClickAt(target.X+2, target.Y+2)
+	if d.settings {
+		t.Fatal("the primary back button did not return to Overview")
+	}
+}
+
+func TestSettingsBreadcrumbsNavigateAncestorsAndProtectDrafts(t *testing.T) {
+	account := settingsAccount{ID: "studio", Provider: "codex", Label: "Studio", Enabled: true}
+	d := &desktop{settings: true, loaded: true}
+	d.prefs.doc = settingsDocument{Revision: "fixture", Accounts: []settingsAccount{account}}
+	d.startAccountForm(settingsAccount{Provider: "minimax"}, false)
+	view := ui.NewTester(d.view, 660, 620)
+	current := func(label string) {
+		t.Helper()
+		item, ok := view.AccessByRole(ui.RoleText, label)
+		if !ok || item.Current != ui.CurrentPage {
+			t.Fatalf("%q is not the current breadcrumb: %+v", label, item)
+		}
+	}
+	ancestor := func(label string) {
+		t.Helper()
+		link, ok := view.AccessByRole(ui.RoleLink, label)
+		if !ok || link.Bounds.W < 1 || link.Offscreen {
+			t.Fatalf("missing breadcrumb link %q", label)
+		}
+		view.ClickAt(link.Bounds.X+link.Bounds.W/2, link.Bounds.Y+link.Bounds.H/2)
+	}
+	click := func(label string) {
+		t.Helper()
+		if err := view.Click(label); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	noBreadcrumb := func() {
+		t.Helper()
+		if _, ok := view.AccessByRole(ui.RoleNavigation, "Settings breadcrumb"); ok {
+			t.Fatalf("unexpected breadcrumb on %s/%s", d.prefs.page, d.prefs.misc.section)
+		}
+	}
+	current("Connect MiniMax")
+	if _, found := view.AccessByRole(ui.RoleLink, "Settings"); found {
+		t.Fatal("the account path must start at Accounts")
+	}
+	d.prefs.form.account.Label = "Unsaved"
+	ancestor("Add account")
+	if d.prefs.pending == nil || d.prefs.page != "form" {
+		t.Fatal("breadcrumb left a dirty form without confirmation")
+	}
+	click("Keep editing")
+	if d.prefs.form.account.Label != "Unsaved" {
+		t.Fatal("keeping the form lost its draft")
+	}
+	ancestor("Add account")
+	click("Discard changes")
+	current("Add account")
+	ancestor("Accounts")
+	if d.prefs.page != "accounts" {
+		t.Fatal("the parent link did not open the account list")
+	}
+	noBreadcrumb()
+	account.Label = strings.Repeat("Studio ", 50) + "West"
+	d.startAccountForm(account, true)
+	view.Frame()
+	current("Edit " + account.Label)
+	trail, ok := view.AccessByRole(ui.RoleNavigation, "Settings breadcrumb")
+	if !ok || trail.Bounds.X+trail.Bounds.W > 660 {
+		t.Fatalf("long account name pushed the breadcrumb outside the window: %+v", trail)
+	}
+	if _, found := view.AccessByRole(ui.RoleLink, "Add account"); found {
+		t.Fatal("editing an existing account should lead directly back to Accounts")
+	}
+	ancestor("Accounts")
+	if d.prefs.page != "accounts" {
+		t.Fatal("the edit form did not return to the account list")
+	}
+	noBreadcrumb()
+
+	d.showSettingsPage("misc")
+	for _, section := range settingsMiscSections {
+		d.goSettingsMiscSection(section.key)
+		view.Frame()
+		noBreadcrumb()
+	}
+	d.prefs.doc.Accounts = nil
+	d.showSettingsPage("accounts")
+	view.Frame()
+	current("Add account")
+	ancestor("Accounts")
+	current("Add account")
+}
+
 func TestBusyRefreshIsDisabledForAssistiveTechnology(t *testing.T) {
 	d := desktop{loaded: true, busy: true, ledger: ledger{accounts: []accountSnapshot{{Account: "studio"}}}}
 	view := ui.NewTester(d.view, 1090, 620)
 	button, found := view.AccessByRole(ui.RoleButton, "Refresh")
 	if !found || !button.Disabled {
 		t.Fatalf("refresh busy state = %+v, found %v", button, found)
+	}
+	if err := view.Click("Open settings"); err != nil || !d.settings {
+		t.Fatalf("settings did not open during refresh: %v", err)
 	}
 }
 

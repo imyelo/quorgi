@@ -55,17 +55,23 @@ type accountColumns struct {
 	identity, window, reset, banked, age float32
 }
 
+const (
+	ledgerViewportInset         = 18
+	ledgerContentInset          = 24
+	accountTableInset   float32 = 12
+)
+
 var overviewColumns = accountColumns{identity: 205, window: 125, reset: 124, banked: 125, age: 130}
 var previewColumns = accountColumns{identity: 205, window: 125, reset: 124, age: 130}
 
-func drawAccountsOverview(c *ui.Context, accounts []accountSnapshot, labels map[string]string, busy bool, readingStatus string, refresh func(), selectAccount func(string)) {
+func drawAccountsOverview(c *ui.Context, accounts []accountSnapshot, labels map[string]string, busy bool, readingStatus string, refresh, openSettings func(), selectAccount func(string), fitHeight func(float32)) {
 	n := navigationState(c)
 	rememberAccountOrder(n, accounts)
 	if n.activeID != "" {
 		n.returnFocus = n.activeID
 		n.activeID = ""
 	}
-	ui.Column(c.Key("accounts-overview-stage")).FillWidth().Grow(1).MinHeight(0).Padding(12, 24).FontFeatures("tnum").Transition(ui.ElementTransition{Duration: accountNavigationDuration, Enter: &ui.Motion{Opacity: 0}, Exit: &ui.Motion{Opacity: 0}}).Children(func() {
+	ui.Column(c.Key("accounts-overview-stage")).FillWidth().Grow(1).MinHeight(0).Padding(12, ledgerContentInset).FontFeatures("tnum").Transition(ui.ElementTransition{Duration: accountNavigationDuration, Enter: &ui.Motion{Opacity: 0}, Exit: &ui.Motion{Opacity: 0}}).Children(func() {
 		ui.Row(c).FillWidth().Height(80).Shrink(0).Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "All accounts").FontSize(25).FontWeight(600).TextColor(nightText)
 			ui.Textf(c, "%d", len(accounts)).FontSize(14).TextColor(nightMuted)
@@ -74,8 +80,12 @@ func drawAccountsOverview(c *ui.Context, accounts []accountSnapshot, labels map[
 			if iconButton(c.Key("overview-refresh"), "Refresh", refreshIcon, busy) {
 				refresh()
 			}
+			if iconButton(c.Key("open-settings"), "Open settings", settingsIcon, false) {
+				openSettings()
+			}
 		})
-		table := ui.ScrollHorizontal(c.Key("overview-table-scroll")).FillWidth().Grow(1).MinHeight(0).KeepScrollbars(true)
+		table := ui.ScrollHorizontal(c.Key("overview-table-scroll")).FillWidth().Grow(1).MinHeight(0)
+		overviewHorizontalScrollbar(c, table)
 		tableWidth := accountTableWidth(c, table, 800)
 		columns := overviewColumns
 		scale := min(float32(1), tableWidth/978)
@@ -88,35 +98,67 @@ func drawAccountsOverview(c *ui.Context, accounts []accountSnapshot, labels map[
 			ui.Column(c).FillHeight().Width(tableWidth).Shrink(0).MinHeight(0).Children(func() {
 				drawAccountHeadings(c, columns)
 				overviewDivider(c)
-				ui.Scroll(c.Key("overview-rows")).FillWidth().Grow(1).MinHeight(0).KeepScrollbars(true).TrackScroll(&n.overview).Children(func() {
-					for index, account := range accounts {
-						readings := overviewReadings(account, c.Now())
-						rowHeight, padding := float32(53), float32(10)
-						if len(readings) > 1 {
-							rowHeight, padding = 60, 8
+				_, windowH := c.Size()
+				var chrome float32
+				ui.Scroll(c.Key("overview-rows")).FillWidth().Grow(1).MinHeight(0).KeepScrollbars(true).TrackScroll(&n.overview).
+					Draw(func(_ *ui.Painter, r ui.Rect) { chrome = windowH - r.H }).Children(func() {
+					ui.Column(c).FillWidth().Shrink(0).Draw(func(_ *ui.Painter, r ui.Rect) {
+						if fitHeight != nil {
+							fitHeight(chrome + r.H)
 						}
-						row := ui.Row(c.Key("overview-"+account.Account)).FillWidth().MinHeight(rowHeight).Padding(padding, 0).AlignItems(ui.Center).
-							Role(ui.RoleButton).Focusable().Label("Open " + accountLabel(account, labels)).OnClick(func() { navigateAccount(c, account.Account, selectAccount) })
-						if row.Hovered() {
-							row.Background(ui.Hex("#24283B"))
+					}).Children(func() {
+						for index, account := range accounts {
+							readings := overviewReadings(account, c.Now())
+							rowHeight, padding := float32(53), float32(10)
+							if len(readings) > 1 {
+								rowHeight, padding = 60, 8
+							}
+							row := ui.Row(c.Key("overview-"+account.Account)).FillWidth().MinHeight(rowHeight).Padding(padding, accountTableInset).AlignItems(ui.Center).
+								Role(ui.RoleButton).Focusable().Label("Open " + accountLabel(account, labels)).OnClick(func() { navigateAccount(c, account.Account, selectAccount) })
+							if row.Hovered() {
+								row.Background(ui.Hex("#24283B"))
+							}
+							if n.returnFocus == account.Account {
+								row.Focus(ui.FocusOptions{PreventScroll: true})
+								n.returnFocus = ""
+							}
+							row.Children(func() { drawCompactAccount(c, account, labels, columns, readings) })
+							if index+1 < len(accounts) {
+								overviewDivider(c)
+							}
 						}
-						if n.returnFocus == account.Account {
-							row.Focus(ui.FocusOptions{PreventScroll: true})
-							n.returnFocus = ""
-						}
-						row.Children(func() { drawCompactAccount(c, account, labels, columns, readings) })
-						if index+1 < len(accounts) {
-							overviewDivider(c)
-						}
-					}
+					})
 				})
 			})
 		})
 	})
 }
 
+// Keep the bar reachable by mouse at the table edge. Trackpad scrolling shows
+// it briefly even when the pointer stays parked over the middle of the table.
+func overviewHorizontalScrollbar(c *ui.Context, table ui.Element) {
+	type indicator struct {
+		scroll ui.ScrollState
+		lastX  float32
+		until  time.Time
+	}
+	state := ui.Local(table, "horizontal-indicator", func() indicator { return indicator{} })
+	table.TrackScroll(&state.scroll)
+	if state.lastX != state.scroll.X {
+		state.lastX = state.scroll.X
+		state.until = c.Now().Add(800 * time.Millisecond)
+	}
+	remaining := state.until.Sub(c.Now())
+	if remaining > 0 {
+		c.After(remaining)
+	}
+	_, y, hovered := table.PointerPosition()
+	nearEdge := hovered && y >= table.Bounds().H-12
+	table.Scrollbars(nearEdge || remaining > 0)
+}
+
 func drawAccountHeadings(c *ui.Context, columns accountColumns) {
-	ui.Row(c).FillWidth().Height(31).Shrink(0).AlignItems(ui.Center).FontSize(12).FontWeight(600).TextColor(nightMuted).Children(func() {
+	ui.Row(c).FillWidth().Height(31).Shrink(0).Padding(0, accountTableInset).AlignItems(ui.Center).FontSize(12).FontWeight(600).TextColor(nightMuted).Children(func() {
 		ui.Text(c, "Account").Width(columns.identity).Shrink(0)
 		ui.Text(c, "Window").Width(columns.window).Shrink(0)
 		ui.Text(c, "Remaining / balance").Grow(1).MinWidth(0)
@@ -138,7 +180,7 @@ func drawCompactAccount(c *ui.Context, account accountSnapshot, labels map[strin
 			ui.Text(c, reading.name).Transition(accountPartTransition(account.Account, reading.part+"-name")).Height(20).FontSize(13).TextColor(nightMuted).MaxLines(1)
 		}
 	})
-	ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+	ui.Column(c).Grow(1).MinWidth(0).Padding(0, accountTableInset, 0, 0).Gap(3).Children(func() {
 		for _, reading := range readings {
 			ui.Row(c).Height(20).Gap(10).AlignItems(ui.Center).Children(func() {
 				color := nightText
@@ -224,19 +266,20 @@ func drawExpandedAccountList(c *ui.Context, accounts []accountSnapshot, labels m
 			overviewDivider(c)
 		}
 		account := accounts[index]
-		content := ui.ScrollHorizontal(c.Key("expanded-content")).FillWidth().Grow(1).MinHeight(0).KeepScrollbars(true)
-		contentWidth := accountTableWidth(c, content, 900)
+		content := ui.Column(c.Key("expanded-content")).FillWidth().Grow(1).MinHeight(0)
+		windowWidth, _ := c.Size()
+		identityWidth := float32(146) + 59*windowWidthFraction(windowWidth)
 		content.Children(func() {
-			ui.Row(c).FillHeight().MinHeight(0).Width(contentWidth).Shrink(0).Padding(expandedContentPadding, 24).AlignItems(ui.Start).Children(func() {
-				ui.Column(c.Key("identity-"+account.Account)).Width(205).Shrink(0).Padding(32, 0, 0, 0).Gap(8).Draw(func(_ *ui.Painter, bounds ui.Rect) { reportHeight(0, bounds.H) }).Children(func() {
+			ui.Row(c).Fill().MinHeight(0).Padding(expandedContentPadding, 24).Gap(24).AlignItems(ui.Start).Children(func() {
+				ui.Column(c.Key("identity-"+account.Account)).Width(identityWidth).Shrink(0).Padding(32, 0, 0, 0).Gap(8).Draw(func(_ *ui.Painter, bounds ui.Rect) { reportHeight(0, bounds.H) }).Children(func() {
 					back := actionButton(c.Key("detail-back"), "Back to all accounts", 32, false, false, false).Width(32).Tooltip("Back to all accounts")
 					back.Children(func() { ui.Icon(c, backIcon).Size(17, 17).TextColor(nightMuted) })
 					focusAccountBack(c, back)
 					if back.Clicked() {
 						navigateAccount(c, "", selectAccount)
 					}
-					ui.Text(c, accountLabel(account, labels)).Transition(accountPartTransition(account.Account, "name")).FontSize(30).FontWeight(600).LetterSpacing(-1.3).TextColor(nightText)
-					ui.Text(c, accountMetadata(account)).Transition(accountPartTransition(account.Account, "provider")).FontSize(14).TextColor(nightMuted)
+					ui.Text(c, accountLabel(account, labels)).Transition(accountPartTransition(account.Account, "name")).FontSize(30).FontWeight(600).LetterSpacing(-1.3).TextColor(nightText).FillWidth().MinWidth(0).MaxLines(3).Tooltip(accountLabel(account, labels))
+					ui.Text(c, accountMetadata(account)).Transition(accountPartTransition(account.Account, "provider")).FontSize(14).TextColor(nightMuted).FillWidth().MinWidth(0).MaxLines(3)
 					ui.Column(c).Padding(20, 0, 0, 0).Gap(6).Children(func() {
 						if account.Status != "ok" || account.Stale {
 							ui.Text(c, accountState(account)).Transition(accountPartTransition(account.Account, "observation")).FontSize(13).TextColor(overviewStatusColor(account))
@@ -407,7 +450,7 @@ func overviewReadings(account accountSnapshot, now time.Time) []overviewReading 
 		}
 		readings = append(readings, reading)
 	}
-	for index, balance := range visibleBalances(account.Balances) {
+	for index, balance := range account.displayedBalances() {
 		readings = append(readings, overviewReading{part: fmt.Sprintf("balance-%d", index), name: "Balance", value: formatAmount(balance), countdown: "—"})
 	}
 	if account.Unlimited {

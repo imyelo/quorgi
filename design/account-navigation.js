@@ -1,6 +1,8 @@
 const byName = (root, name) => root.querySelector(`[data-pencil-name="${name}"]`);
 const wrapper = document.body.firstElementChild;
 const [overview, detail] = wrapper.children;
+overview.dataset.accountOverview = "true";
+detail.dataset.accountExpanded = "true";
 const rows = [...overview.querySelectorAll('[data-pencil-name$=" account"]')];
 const title = byName(detail, 'Account name');
 const stage = byName(detail, 'Focused account stage');
@@ -12,7 +14,29 @@ let busy = false;
 let scale;
 function resize() {
   const active = detail.hidden ? overview : detail;
-  scale = Math.min(innerWidth / 1090, innerHeight / Math.max(318, active.scrollHeight));
+  const canvasWidth = detail.hidden ? 1090 : Math.min(1090, Math.max(660, innerWidth));
+  wrapper.style.setProperty('width', canvasWidth + 'px', 'important');
+  detail.style.width = canvasWidth + 'px';
+  const density = Math.max(0, Math.min(1, (canvasWidth - 660) / 430));
+  detail.style.setProperty('--identity-width', (146 + 59 * density) + 'px');
+  detail.style.setProperty('--window-width', (80 + 45 * density) + 'px');
+  detail.style.setProperty('--reset-width', (140 + 114 * density) + 'px');
+  detail.style.setProperty('--preview-identity', (canvasWidth < 950 ? 150 : 205) + 'px');
+  detail.style.setProperty('--preview-window', (canvasWidth < 950 ? 90 : 125) + 'px');
+  detail.style.setProperty('--preview-reset', (canvasWidth < 950 ? 85 : 124) + 'px');
+  detail.style.setProperty('--preview-age', (canvasWidth < 950 ? 100 : 130) + 'px');
+  detail.style.setProperty('--preview-meter', (canvasWidth < 900 ? 38 : 78) + 'px');
+  for (const meter of detail.querySelectorAll('[data-pencil-name^="Window "][data-pencil-name$="quota scale"]')) {
+    if (meter.hidden) continue;
+    const count = Math.max(1, Math.min(50, Math.floor((meter.clientWidth + 2) / 4)));
+    const percentage = parseFloat(meter.parentElement.querySelector('[data-pencil-name$="percentage"]')?.textContent || '0');
+    [...meter.children].forEach((bar,k) => {
+      bar.hidden = k >= count;
+      bar.style.height = (k % Math.max(1, Math.floor(count / 10)) === 0 ? 16 : 11) + 'px';
+      bar.style.backgroundColor = k < Math.round(percentage / 100 * count) ? '#7aa2f7' : '#3b4261';
+    });
+  }
+  scale = Math.min(innerWidth / canvasWidth, innerHeight / Math.max(318, active.scrollHeight));
   wrapper.style.transform = 'scale(' + scale + ')';
 }
 detail.style.left = '0';
@@ -46,6 +70,11 @@ function preview(element, row) {
   copy.removeAttribute('tabindex');
   copy.querySelector('[data-pencil-name="Banked resets cell"]').remove();
   copy.style.padding = '0';
+  for (const track of copy.querySelectorAll('[data-pencil-name="Remaining quota scale"]')) {
+    const amount = byName(track, 'Remaining amount');
+    const value = byName(track.parentElement, 'Remaining');
+    if (amount && value) amount.style.width = Math.max(0, Math.min(100, parseFloat(value.textContent) || 0)) + '%';
+  }
   element.firstElementChild.replaceWith(copy);
   element.setAttribute('aria-label', byName(row, 'Account').textContent.trim());
 }
@@ -87,7 +116,7 @@ async function transitionAccount(i, expanding) {
   const switchView = () => {
     overview.hidden = expanding;
     detail.hidden = !expanding;
-    requestAnimationFrame(resize);
+    resize();
   };
   if (matchMedia('(prefers-reduced-motion: reduce)').matches || !document.startViewTransition) {
     switchView();
@@ -160,6 +189,9 @@ async function openAccount(i, direction=0) {
   } finally { busy = false; }
 }
 rows.forEach((row,i)=>button(row,byName(row,'Account').textContent.trim(),()=>openAccount(i)));
+button(byName(overview, 'Open settings'), 'Open settings', () => {
+  location.href = 'settings-navigation-prototype.html';
+});
 button(prev,'Previous account',()=>openAccount(index-1,-1));
 button(next,'Next account',()=>openAccount(index+1,1));
 button(back,'Back to all accounts',async ()=>{

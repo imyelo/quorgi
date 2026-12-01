@@ -276,7 +276,7 @@ func TestExpandedOverflowScrollsReadingsWithoutMovingIdentity(t *testing.T) {
 	}
 }
 
-func TestExpandedNarrowWindowCanPanToResetColumn(t *testing.T) {
+func TestExpandedNarrowWindowShowsResetColumnWithoutPanning(t *testing.T) {
 	percent := 55.0
 	view := ui.NewTester(func(c *ui.Context) {
 		reset := c.Now().Add(3*time.Hour + 5*time.Minute)
@@ -288,10 +288,85 @@ func TestExpandedNarrowWindowCanPanToResetColumn(t *testing.T) {
 		drawExpandedAccountList(c, accounts, nil, "focus", func(string) {})
 	}, 660, 570)
 	view.Advance(accountNavigationDuration)
-	view.Scroll(300, 250, 1000, 0)
-	view.Advance(accountNavigationDuration)
 	reset, found := view.Find("3h 5m")
 	if !found || reset.H <= 0 || reset.X < 0 || reset.X+reset.W > 660 {
-		t.Fatalf("narrow window cannot reach the reset column by horizontal pan: %+v (%v)", reset, found)
+		t.Fatalf("narrow window does not show the reset column without horizontal pan: %+v (%v)", reset, found)
+	}
+}
+
+func TestExpandedPercentAndLongResetKeepAColumnGutter(t *testing.T) {
+	reference := ui.NewTester(func(c *ui.Context) {
+		ui.Row(c).FontFeatures("tnum").Children(func() {
+			for _, value := range []string{"100%", "99.9%"} {
+				ui.Text(c, value).Shrink(0).FontSize(32).FontWeight(600).LetterSpacing(-1.3)
+			}
+		})
+	}, 400, 100)
+	for _, width := range []int{660, 760, 900, 1090} {
+		for _, mode := range []string{"main", "list", "readings"} {
+			view := ui.NewTesterWith(func(c *ui.Context) {
+				full, fractional := 100.0, 99.9
+				reset := c.Now().Add((10000*24 + 23) * time.Hour)
+				account := accountSnapshot{Account: "work", Provider: "codex", Status: "ok", Windows: []usageWindow{
+					{Name: "Full", RemainingPercent: &full, ResetsAt: &reset},
+					{Name: "Allowance", Kind: "allowance", RemainingPercent: &fractional, ExpiresAt: &reset},
+				}}
+				if mode == "readings" {
+					drawExpandedAccount(c, account)
+				} else if mode == "main" {
+					d := &desktop{loaded: true, selected: "work", nextCheck: c.Now().Add(time.Hour), accounts: []accountSnapshot{account}}
+					d.view(c)
+				} else {
+					drawExpandedAccountList(c, []accountSnapshot{account}, nil, "work", func(string) {})
+				}
+			}, width, 620, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
+			view.Advance(2 * accountNavigationDuration)
+			scale, found := view.Find("Remaining quota")
+			if !found || scale.W <= 0 {
+				t.Fatalf("%dpx mode=%s: missing quota scale", width, mode)
+			}
+			ink := 0
+			pixels := view.Image()
+			for y := int(scale.Y); y < int(scale.Y+scale.H); y++ {
+				for x := int(scale.X); x < int(scale.X+scale.W); x++ {
+					pixel := pixels.RGBAAt(x, y)
+					if pixel.R == 0x7a && pixel.G == 0xa2 && pixel.B == 0xf7 {
+						ink++
+					}
+				}
+			}
+			if ink < 50 {
+				t.Errorf("%dpx mode=%s: quota scale vanished, only %d ink pixels", width, mode, ink)
+			}
+			// The default viewport must show both values and resets without panning.
+			resetHeading, _ := view.Find("Resets in")
+			for _, pair := range []struct{ percent, deadline string }{{"100%", "10000d 23h"}, {"99.9%", "Expires in 10000d 23h"}} {
+				percent, found := view.Find(pair.percent)
+				if !found || percent.W <= 0 {
+					t.Fatalf("%dpx: missing %s", width, pair.percent)
+				}
+				reset, found := view.Find(pair.deadline)
+				if !found || reset.W <= 0 {
+					t.Fatalf("%dpx: missing long reset", width)
+				}
+				fullValue, _ := reference.Find(pair.percent)
+				if math.Abs(float64(percent.W-fullValue.W)) > .1 {
+					t.Errorf("%dpx mode=%s: percentage clipped: got %v want %v", width, mode, percent.W, fullValue.W)
+				}
+				expectedResetWidth := 140 + 114*windowWidthFraction(float32(width))
+				if math.Abs(float64(reset.W-expectedResetWidth)) > .1 {
+					t.Errorf("%dpx mode=%s: reset column clipped: got %v want %v", width, mode, reset.W, expectedResetWidth)
+				}
+				if percent.X < 0 || percent.X+percent.W > float32(width) || reset.X+reset.W > float32(width) {
+					t.Errorf("%dpx mode=%s: reading is outside viewport: percent=%+v reset=%+v", width, mode, percent, reset)
+				}
+				if gap := reset.X - percent.X - percent.W; gap < 11.9 {
+					t.Errorf("%dpx mode=%s: %s/reset gutter=%v, want >=12", width, mode, pair.percent, gap)
+				}
+				if reset.X != resetHeading.X {
+					t.Errorf("%dpx: reset data/header misaligned", width)
+				}
+			}
+		}
 	}
 }

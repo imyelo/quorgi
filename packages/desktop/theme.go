@@ -11,14 +11,15 @@ const windowMaterial = mygo.VibrancyHUD
 
 // The desktop window and the menu-bar panel share the Tokyo Night palette.
 var (
-	nightBG      = ui.Hex("#1A1B26")
-	nightSurface = ui.Hex("#292E42")
-	nightText    = ui.Hex("#C0CAF5")
-	nightMuted   = ui.Hex("#A9B1D6")
-	nightLine    = ui.Hex("#3B4261")
-	nightBlue    = ui.Hex("#7AA2F7")
-	nightAmber   = ui.Hex("#E0AF68")
-	nightRed     = ui.Hex("#F7768E")
+	nightBG          = ui.Hex("#1A1B26")
+	nightSurface     = ui.Hex("#292E42")
+	nightText        = ui.Hex("#C0CAF5")
+	nightPlaceholder = ui.Hex("#8995C2")
+	nightMuted       = ui.Hex("#A9B1D6")
+	nightLine        = ui.Hex("#3B4261")
+	nightBlue        = ui.Hex("#7AA2F7")
+	nightAmber       = ui.Hex("#E0AF68")
+	nightRed         = ui.Hex("#F7768E")
 )
 
 var nightTheme = func() *ui.Theme {
@@ -38,7 +39,7 @@ func applyNight(c *ui.Context) {
 func windowBackground(c *ui.Context) ui.Color {
 	c.Root().Background(ui.Transparent)
 	if c.Vibrancy() && !c.Preferences().ReduceTransparency {
-		return nightBG.Alpha(0.4)
+		return nightBG.Alpha(0.90)
 	}
 	return nightBG
 }
@@ -52,7 +53,6 @@ var (
 	spinningRefreshIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 27.5 27.5" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M4.75 13.75a9 9 0 0 1 15.364-6.364l2.636 2.636v-5m0 5h-5M22.75 13.75a9 9 0 0 1-15.364 6.364L4.75 17.478v5m0-5h5"/></svg>`))
 	backIcon            = lineIcon(`<path d="m15 18-6-6 6-6"/>`)
 	openFileIcon        = lineIcon(`<path d="M14 3H5v18h14V9zM14 3v6h5"/>`)
-	guideIcon           = lineIcon(`<path d="M3 4.5c3.5-1.3 6.3-.8 9 1.2 2.7-2 5.5-2.5 9-1.2v15c-3.5-1.3-6.3-.8-9 1.2-2.7-2-5.5-2.5-9-1.2zM12 5.7v15"/>`)
 )
 
 // Standard and quiet controls share their keyboard, pointer and disabled states.

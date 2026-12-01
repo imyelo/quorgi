@@ -379,7 +379,10 @@ fn magpie_upstreams(ctx: &Context<'_>) -> Report {
             suggested_id: format!("{}-{}", magpie::ID, slug(&selector)),
             credential_kind: CredentialKind::None,
             credential_name: None,
-            options: vec![("upstream".to_string(), selector)],
+            options: vec![
+                ("upstream".to_string(), selector),
+                ("base_url".to_string(), ctx.magpie_base_url.to_string()),
+            ],
         });
     }
 

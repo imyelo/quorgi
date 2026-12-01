@@ -23,6 +23,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use quorgi_core::accounts::{
     AccountView, CandidateView, CredentialView, OptionView, SourceStatus, SourceView,
@@ -161,6 +162,11 @@ fn add(arguments: impl Iterator<Item = String>) -> ExitCode {
 
     let paths = Paths::from_env();
     let path = paths.config_file();
+    let _lock = match config::ConfigLock::acquire(&path, Duration::from_secs(5)) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return hard("configuration is being changed by another process; retry"),
+        Err(error) => return hard(&format!("cannot lock {}: {error}", path.display())),
+    };
     let config = match read_config(&paths) {
         Ok(Some(config)) => config,
         Ok(None) => Config::default(),
@@ -378,7 +384,10 @@ fn single(slot: &mut Option<String>, value: String, flag: &str) -> Result<(), Ex
 }
 
 /// The credential's name, checked against the shape its kind needs.
-fn credential_name(kind: CredentialKind, name: Option<String>) -> Result<Option<String>, ExitCode> {
+pub(crate) fn credential_name(
+    kind: CredentialKind,
+    name: Option<String>,
+) -> Result<Option<String>, ExitCode> {
     match kind {
         CredentialKind::None => match name {
             Some(_) => Err(refuse(
@@ -479,7 +488,7 @@ fn credential_name(kind: CredentialKind, name: Option<String>) -> Result<Option<
 }
 
 /// The options one provider reads, so `add` cannot write a key `doctor` will flag.
-fn options_problem(provider: &str, options: &[(String, String)]) -> Option<String> {
+pub(crate) fn options_problem(provider: &str, options: &[(String, String)]) -> Option<String> {
     let known = providers::known_options(provider);
     for (key, _) in options {
         if !known.contains(&key.as_str()) {
@@ -496,7 +505,7 @@ fn options_problem(provider: &str, options: &[(String, String)]) -> Option<Strin
     None
 }
 
-fn slug_problem(id: &str) -> Option<String> {
+pub(crate) fn slug_problem(id: &str) -> Option<String> {
     let bytes = id.as_bytes();
     let ugly = id.is_empty()
         || !bytes
@@ -656,10 +665,32 @@ fn covers(account: &Account, candidate: &discover::Candidate) -> bool {
         return false;
     }
 
-    candidate
-        .options
-        .iter()
-        .all(|(key, value)| account.option_text(key).as_deref() == Some(value.as_str()))
+    let default_base_url = match candidate.provider {
+        "codex" => Some(providers::codex::DEFAULT_BASE_URL),
+        "pen" => Some(providers::pen::DEFAULT_BASE_URL),
+        "qianwen" => Some(providers::qianwen::DEFAULT_BASE_URL),
+        "antigravity" => Some(providers::antigravity::DEFAULT_BASE_URL),
+        _ => None,
+    };
+    if let Some(default) = default_base_url
+        && let Some(existing) = account.option_text("base_url")
+        && existing.trim_end_matches('/') != default.trim_end_matches('/')
+    {
+        return false;
+    }
+
+    candidate.options.iter().all(|(key, value)| {
+        let existing = account.option_text(key);
+        if candidate.provider == "magpie" && key == "base_url" {
+            existing
+                .as_deref()
+                .unwrap_or(providers::magpie::DEFAULT_BASE_URL)
+                .trim_end_matches('/')
+                == value.trim_end_matches('/')
+        } else {
+            existing.as_deref() == Some(value.as_str())
+        }
+    })
 }
 
 fn canonical(path: &str) -> PathBuf {

@@ -2,11 +2,50 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 )
+
+func TestOverviewHorizontalBarHidesWhilePointerStaysOnTheTable(t *testing.T) {
+	ink := ui.Hex("#FF0080")
+	view := ui.NewTester(func(c *ui.Context) {
+		table := ui.ScrollHorizontal(c).Size(180, 80).ScrollbarStyle(ui.ScrollbarStyle{Thumb: ink, Hover: ink, Active: ink})
+		overviewHorizontalScrollbar(c, table)
+		table.Children(func() { ui.Box(c).Width(480).Height(60).Shrink(0) })
+	}, 180, 80)
+	visible := func() bool {
+		pixels := view.Image()
+		for y := 68; y < 80; y++ {
+			for x := range 180 {
+				p := pixels.RGBAAt(x, y)
+				if p.R > 220 && p.G < 15 && p.B > 90 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	view.Move(80, 40)
+	if visible() {
+		t.Fatal("idle horizontal bar covered the table")
+	}
+	view.Scroll(80, 40, 30, 0)
+	view.Frame()
+	if !visible() {
+		t.Fatal("wheel scrolling did not reveal the horizontal indicator")
+	}
+	view.Advance(time.Second)
+	if visible() {
+		t.Fatal("indicator stayed visible after scrolling ended")
+	}
+	view.Move(80, 77)
+	if !visible() {
+		t.Fatal("pointer at the bottom edge could not reach the thumb")
+	}
+}
 
 func TestAllAccountsShowsReadingsAndSelectsDetails(t *testing.T) {
 	percent, monthly := 64.0, 81.5
@@ -18,7 +57,7 @@ func TestAllAccountsShowsReadingsAndSelectsDetails(t *testing.T) {
 		{Account: "wallet", Provider: "deepseek", Status: "ok", Unlimited: true, Balances: []amount{{Value: 2.5, Unit: "USD"}, {Value: 3.5, Unit: "CNY"}}},
 	}
 	view := ui.NewTester(func(c *ui.Context) {
-		drawAccountsOverview(c, accounts, map[string]string{"work": "Studio"}, false, "Last checked at 14:32", func() {}, func(id string) { selected = id })
+		drawAccountsOverview(c, accounts, map[string]string{"work": "Studio"}, false, "Last checked at 14:32", func() {}, func() {}, func(id string) { selected = id }, nil)
 	}, 1090, 620)
 	for _, expected := range []string{"All accounts", "Studio", "Codex · Plus", "5-hour", "Monthly", "64%", "81.5%", "$2.50", "¥3.50 CNY", "Unlimited", "Rate limited", "Banked resets", "Last checked at 14:32"} {
 		if !view.HasText(expected) {
@@ -91,7 +130,7 @@ func TestOverviewReadingsPreserveUnknownsAndUnits(t *testing.T) {
 func TestOverviewRefreshAction(t *testing.T) {
 	refreshed := 0
 	view := ui.NewTester(func(c *ui.Context) {
-		drawAccountsOverview(c, nil, nil, false, "", func() { refreshed++ }, func(string) {})
+		drawAccountsOverview(c, nil, nil, false, "", func() { refreshed++ }, func() {}, func(string) {}, nil)
 	}, 1090, 620)
 	if err := view.Click("Refresh"); err != nil {
 		t.Fatal(err)
@@ -176,7 +215,7 @@ func TestOverviewScrollKeepsHeadingsAndRestoresSelectionFocus(t *testing.T) {
 	var scrollY float32
 	view := ui.NewTesterWith(func(c *ui.Context) {
 		if selected == "" {
-			drawAccountsOverview(c, accounts, nil, false, "", func() {}, func(id string) { selected = id })
+			drawAccountsOverview(c, accounts, nil, false, "", func() {}, func() {}, func(id string) { selected = id }, nil)
 		} else {
 			drawExpandedAccountList(c, accounts, nil, selected, func(id string) { selected = id })
 		}
@@ -229,7 +268,7 @@ func TestAccountNavigationWaitsForMotionToFinish(t *testing.T) {
 	selected := ""
 	view := ui.NewTester(func(c *ui.Context) {
 		if selected == "" {
-			drawAccountsOverview(c, accounts, nil, false, "", func() {}, func(id string) { selected = id })
+			drawAccountsOverview(c, accounts, nil, false, "", func() {}, func() {}, func(id string) { selected = id }, nil)
 		} else {
 			drawExpandedAccountList(c, accounts, nil, selected, func(id string) { selected = id })
 		}
@@ -349,6 +388,117 @@ func TestExpandedPreviewFadeFacesAwayFromFocusedAccount(t *testing.T) {
 		top, bottom := picture.RGBAAt(3, 5), picture.RGBAAt(3, 64)
 		if previous && top.R >= bottom.R || !previous && top.R <= bottom.R {
 			t.Fatalf("previous=%v: fade darkens the focused edge: top=%v bottom=%v", previous, top, bottom)
+		}
+	}
+}
+
+func TestOverviewHeadingsAndHoveredRowsShareTwelvePointInsets(t *testing.T) {
+	for _, width := range []int{660, 760, 900, 1090} {
+		view := ui.NewTesterWith(func(c *ui.Context) {
+			applyNight(c)
+			drawAccountsOverview(c, []accountSnapshot{{Account: "Studio", Provider: "codex", Status: "ok"}}, nil, false, "", func() {}, func() {}, func(string) {}, nil)
+		}, width, 620, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
+		row, found := view.Find("Open Studio")
+		if !found {
+			t.Fatal("missing overview row")
+		}
+		label, _ := view.Find("Studio")
+		heading, _ := view.Find("Account")
+		if label.X-row.X != 12 || heading.X != label.X {
+			t.Errorf("%dpx: row=%+v label=%+v heading=%+v", width, row, label, heading)
+		}
+		view.Move(row.X+2, row.Y+row.H/2)
+		pixel := view.Image().RGBAAt(int(row.X+2), int(row.Y+row.H/2))
+		if pixel.R != 0x24 || pixel.G != 0x28 || pixel.B != 0x3b {
+			t.Errorf("%dpx: hover inset is not painted: %v", width, pixel)
+		}
+		if width < 900 {
+			view.Scroll(float32(width-30), row.Y+row.H/2, 1000, 0)
+			view.Frame()
+		}
+		row, _ = view.Find("Open Studio")
+		last, _ := view.Find("Last observed")
+		if math.Abs(float64(row.X+row.W-last.X-last.W-12)) > .01 {
+			t.Errorf("%dpx: right inset=%v, want 12", width, row.X+row.W-last.X-last.W)
+		}
+	}
+}
+
+func TestExpandedNeighborPreviewSeparatesPercentagesFromLongResets(t *testing.T) {
+	for _, width := range []int{660, 760, 900, 1090} {
+		view := ui.NewTesterWith(func(c *ui.Context) {
+			full, fraction := 100.0, 99.9
+			reset := c.Now().Add((10000*24 + 23) * time.Hour)
+			d := &desktop{loaded: true, selected: "focus", nextCheck: c.Now().Add(time.Hour), accounts: []accountSnapshot{
+				{Account: "focus", Provider: "codex", Status: "ok"},
+				{Account: "neighbor", Provider: "codex", Status: "ok", Windows: []usageWindow{{Name: "5-hour", RemainingPercent: &full, ResetsAt: &reset}, {Name: "Monthly", RemainingPercent: &fraction, ResetsAt: &reset}}},
+			}}
+			d.view(c)
+		}, width, 620, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
+		view.Advance(2 * accountNavigationDuration)
+		reset, found := view.Find("10000d 23h")
+		if !found || reset.W <= 0 {
+			t.Fatal("missing neighboring reset")
+		}
+		for _, value := range []string{"100%", "99.9%"} {
+			percent, found := view.Find(value)
+			if !found || percent.W < 35 {
+				t.Fatalf("%dpx: compact percentage is clipped: %+v", width, percent)
+			}
+			if gap := reset.X - percent.X - percent.W; gap < 11.9 {
+				t.Errorf("%dpx %s: neighbor percentage/reset gap=%v", width, value, gap)
+			}
+			if reset.X+reset.W > float32(width) {
+				t.Errorf("%dpx: neighbor reset leaves viewport", width)
+			}
+		}
+	}
+}
+
+func TestExpandedAntigravityIdentityHasARealReadingGutter(t *testing.T) {
+	reference := ui.NewTester(func(c *ui.Context) {
+		applyNight(c)
+		ui.Row(c).Children(func() { ui.Text(c, "Antigravity").FontSize(30).FontWeight(600).LetterSpacing(-1.3) })
+	}, 400, 100)
+	natural, _ := reference.Find("Antigravity")
+	for _, width := range []int{660, 760, 900, 1090} {
+		for _, name := range []string{"Antigravity", "Antigravity Studio"} {
+			view := ui.NewTesterWith(func(c *ui.Context) {
+				full, fraction := 100.0, 99.9
+				reset := c.Now().Add((10000*24 + 23) * time.Hour)
+				account := accountSnapshot{
+					Account: name, Provider: "antigravity", Status: "ok",
+					Windows: []usageWindow{
+						{Name: "5-hour", RemainingPercent: &full, ResetsAt: &reset},
+						{Name: "Monthly", RemainingPercent: &fraction, ResetsAt: &reset},
+					},
+				}
+				d := desktop{loaded: true, selected: name, nextCheck: c.Now().Add(time.Hour), accounts: []accountSnapshot{account}}
+				d.view(c)
+			}, width, 620, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
+			view.Advance(2 * accountNavigationDuration)
+			title, found := view.Find(name)
+			if !found {
+				t.Fatal("missing account title")
+			}
+			window, _ := view.Find("Window")
+			row, _ := view.Find("5-hour")
+			if gap := window.X - title.X - title.W; gap < 23.9 {
+				t.Errorf("%dpx %s: identity/Window gap=%v", width, name, gap)
+			}
+			if window.X != row.X {
+				t.Errorf("%dpx: Window heading and reading are misaligned", width)
+			}
+			if name == "Antigravity" && (title.W < natural.W || math.Abs(float64(title.H-natural.H)) > .1) {
+				t.Errorf("%dpx: Antigravity no longer fits naturally at 30pt: %+v", width, title)
+			}
+			reset, _ := view.Find("10000d 23h")
+			for _, value := range []string{"100%", "99.9%"} {
+				percent, _ := view.Find(value)
+				if reset.X-percent.X-percent.W < 11.9 || reset.X+reset.W > float32(width) {
+					t.Errorf("%dpx %s: identity spacing displaced percentage/reset", width, value)
+				}
+			}
 		}
 	}
 }

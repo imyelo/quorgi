@@ -1,6 +1,6 @@
-//! Reads and validates `config.toml`.
+//! Reads, validates and atomically writes `config.toml`.
 //!
-//! The file is hand written and quorgi only ever reads it. Every diagnostic names
+//! The file can be hand written or edited through settings. Every diagnostic names
 //! the file, the line and the field, and never echoes the document: a config can
 //! mention credential paths, and those must not reach a terminal or a log.
 
@@ -8,11 +8,28 @@ use std::collections::BTreeMap;
 use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use toml_edit::{ArrayOfTables, Document, DocumentMut, InlineTable, Item, Table, Value, value};
 
 use crate::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
 use crate::precondition::{PreconditionConfig, PublicIpConfig};
+
+/// Serializes configuration writers across atomic file replacements.
+///
+/// The lock is a stable sibling of the configuration, so renaming the document
+/// does not release it or let a second writer lock an obsolete inode.
+pub struct ConfigLock {
+    _held: crate::lock::FileLock,
+}
+
+impl ConfigLock {
+    pub fn acquire(path: &Path, timeout: Duration) -> io::Result<Option<Self>> {
+        let lock_path = path.with_extension("lock");
+        crate::lock::FileLock::acquire(&lock_path, timeout, &crate::clock::SystemClock)
+            .map(|held| held.map(|held| Self { _held: held }))
+    }
+}
 
 /// A byte range in the config text, kept `Copy` so it can be passed around freely.
 type Span = Option<(usize, usize)>;

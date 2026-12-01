@@ -17,7 +17,7 @@ const (
 func (m *menuBar) pinnedView(c *ui.Context) { m.draw(c, true) }
 
 func widgetHasOnlyPercentages(account accountSnapshot) bool {
-	if len(account.Windows) == 0 || len(visibleBalances(account.Balances)) > 0 {
+	if len(account.Windows) == 0 || len(account.displayedBalances()) > 0 {
 		return false
 	}
 	for _, window := range account.Windows {
@@ -60,7 +60,7 @@ func (m *menuBar) resizeTo(width, height int) {
 }
 
 func widgetAccountHeight(account accountSnapshot) int {
-	lines := max(1, len(account.Windows)+len(visibleBalances(account.Balances)))
+	lines := max(1, len(account.Windows)+len(account.displayedBalances()))
 	return max(44, lines*16+(lines-1)*6+6)
 }
 

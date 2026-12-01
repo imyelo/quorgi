@@ -26,6 +26,7 @@ pub mod config;
 pub mod credential;
 pub mod lock;
 pub mod paths;
+pub mod settings;
 pub mod state;
 pub mod store;
 

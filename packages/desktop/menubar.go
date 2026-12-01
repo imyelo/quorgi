@@ -350,7 +350,7 @@ func (m *menuBar) readings(c *ui.Context, account accountSnapshot) {
 			}
 		})
 	}
-	for _, balance := range visibleBalances(account.Balances) {
+	for _, balance := range account.displayedBalances() {
 		ui.Row(c).FillWidth().Height(16).Children(func() {
 			if width >= 360 {
 				ui.Text(c, "Balance").FontSize(12).TextColor(nightMuted).Grow(1)
@@ -379,9 +379,10 @@ func (m *menuBar) empty(c *ui.Context) {
 			ui.Image(c, m.desktop.logo).Size(52, 52)
 		}
 		ui.Text(c, "No enabled accounts").FontSize(17).FontWeight(600)
-		ui.Text(c, "Add or enable an account in config.toml, then refresh.").FillWidth().MaxWidth(300).FontSize(12).TextColor(nightMuted).TextAlign(ui.Center)
-		if toolbarButton(c.Key("widget-setup"), "Account setup guide", guideIcon, false) {
-			c.OpenURL(setupGuideURL)
+		ui.Text(c, "Add an account or resume monitoring in Settings.").FillWidth().MaxWidth(300).FontSize(12).TextColor(nightMuted).TextAlign(ui.Center)
+		if toolbarButton(c.Key("widget-setup"), "Open account settings", settingsIcon, false) {
+			m.desktop.openSettings()
+			m.open()
 		}
 	})
 }

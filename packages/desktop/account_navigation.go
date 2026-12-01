@@ -80,7 +80,13 @@ func focusAccountBack(c *ui.Context, element ui.Element) {
 type accountPartKey struct{ account, part string }
 
 func accountPartTransition(account, part string) ui.ElementTransition {
-	return ui.ElementTransition{Duration: accountNavigationDuration, Ease: ui.CubicBezier(.2, .75, .25, 1), Match: accountPartKey{account, part}, Fly: true, ScaleContent: true}
+	// Fly scales matching fields between account views. Apply measured column
+	// widths immediately when Overview returns so the text settles with the page.
+	return ui.ElementTransition{
+		Duration: accountNavigationDuration, Ease: ui.CubicBezier(.2, .75, .25, 1),
+		Match: accountPartKey{account, part}, Fly: true, ScaleContent: true,
+		Position: true, Height: true, Colors: true, Shadows: true,
+	}
 }
 
 func accountContentTransition(c *ui.Context) ui.ElementTransition {

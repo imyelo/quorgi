@@ -132,12 +132,11 @@ func TestWidgetDimensionsAndEmptyGuide(t *testing.T) {
 		t.Fatalf("empty size=%d×%d", m.width, m.height)
 	}
 	view := ui.NewTester(m.view, 288, 232)
-	if err := view.Click("Account setup guide"); err != nil {
+	if err := view.Click("Open account settings"); err != nil {
 		t.Fatal(err)
 	}
-	urls := view.OpenedURLs()
-	if len(urls) != 1 || urls[0] != setupGuideURL {
-		t.Fatalf("unexpected guide URLs: %q", urls)
+	if !d.settings {
+		t.Fatal("empty widget did not open account settings")
 	}
 }
 
