@@ -31,10 +31,19 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build -p quorgi-cli
 QUORGI_TEST_BIN="$PWD/target/debug/quorgi" go -C packages/desktop test ./...
+go -C packages/desktop vet ./...
+go -C packages/desktop build -o ../../target/quorgi-desktop .
 npm --prefix packages/esm ci
 npm --prefix packages/esm run typecheck
 npm --prefix packages/esm test
 npm --prefix packages/esm run build
+```
+
+To verify full desktop app bundling (which compiles `quorgi-cli` into `packages/desktop/resources/<os>-<arch>/bin/quorgi`, gitignored), run:
+
+```bash
+go -C packages/desktop tool mygo vet
+go -C packages/desktop tool mygo build -skip-dmg
 ```
 
 Build `quorgi-cli` before running either client's contract tests. The tests run the compiled CLI with a temporary configuration and local fixture servers.

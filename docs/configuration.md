@@ -1,6 +1,6 @@
 # Configuration reference
 
-quorgi reads one configuration file and writes to it only when you run `quorgi accounts add`.
+quorgi reads one configuration file and writes to it when you run `quorgi accounts add` or save changes in desktop Settings (via `quorgi settings apply`).
 
 ## File locations
 
@@ -20,6 +20,7 @@ quorgi creates and reads these files under those roots:
 | `<config dir>/secrets.toml` | Token table for `kind = "secret"`, kept at mode `0600`. |
 | `<config dir>/credentials/<name>.json` | Managed credential written by `quorgi auth login`. |
 | `<config dir>/herdr-plugin/herdr-plugin.toml` | Generated Herdr plugin manifest written by `quorgi setup --apply`. |
+| `<config dir>/desktop-widget.json` | Saved desktop menu bar widget size and position. |
 | `<cache dir>/snapshots/<id>.json` | Latest stored snapshot per account, replaced atomically. |
 | `<state dir>/state.json` | Last attempt times, backoff levels, and freshness state per account. |
 | `<state dir>/locks/<id>.lock` | Coordination lock file per account. |

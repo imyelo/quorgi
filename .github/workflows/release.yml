@@ -1,0 +1,154 @@
+name: Release Desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach desktop packages to (defaults to current ref)"
+        required: false
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: verify manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - name: Verify manifest versions
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          cargo_ver=$(awk '
+            /^\[/ { section = $0 }
+            section == "[workspace.package]" && /^version = / { gsub(/"/, "", $3); print $3; exit }
+          ' Cargo.toml)
+          esm_ver=$(node -p 'require("./packages/esm/package.json").version')
+          desktop_ver=$(node -p 'require("./packages/desktop/mygo.json").version')
+
+          if [ "$cargo_ver" != "$esm_ver" ] || [ "$cargo_ver" != "$desktop_ver" ]; then
+            echo "Manifest mismatch: Cargo.toml=$cargo_ver esm=$esm_ver mygo.json=$desktop_ver" >&2
+            exit 1
+          fi
+
+          ref_tag="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          if [ "${ref_tag#v}" != "$ref_tag" ] && [ "${ref_tag#v}" != "$cargo_ver" ]; then
+            echo "Tag $ref_tag does not match manifest version $cargo_ver" >&2
+            exit 1
+          fi
+
+  build-macos:
+    name: build desktop (macOS universal)
+    needs: verify
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: packages/desktop/go.mod
+          cache-dependency-path: packages/desktop/go.sum
+
+      - name: Add Apple Rust targets
+        run: |
+          toolchain="$(rustc --version --verbose | awk '/^release:/ {print $2}')"
+          rustup target add --toolchain "$toolchain" aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build macOS desktop package
+        env:
+          QUORGI_DESKTOP_PLATFORMS: darwin/universal
+        run: go -C packages/desktop tool mygo build -platform darwin/universal
+
+      - name: Collect macOS artifacts
+        run: |
+          mkdir -p dist-release
+          cp target/desktop/darwin-universal/*.dmg dist-release/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-macos
+          path: dist-release/*
+          if-no-files-found: error
+
+  build-linux:
+    name: build desktop (Linux amd64)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: jdx/mise-action@v5
+        with:
+          cache: true
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: packages/desktop/go.mod
+          cache-dependency-path: packages/desktop/go.sum
+
+      - name: Build Linux desktop packages
+        env:
+          QUORGI_DESKTOP_PLATFORMS: linux/amd64
+        run: go -C packages/desktop tool mygo build -platform linux/amd64
+
+      - name: Collect Linux artifacts
+        run: |
+          mkdir -p dist-release
+          for file in \
+            target/desktop/linux-amd64/*.tar.gz \
+            target/desktop/linux-amd64/*.deb \
+            target/desktop/linux-amd64/*.rpm \
+            target/desktop/linux-amd64/install.sh \
+            target/desktop/linux-amd64/PKGBUILD; do
+            [ -f "$file" ] && cp "$file" dist-release/
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-linux
+          path: dist-release/*
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub release
+    needs: [verify, build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Compute checksums
+        working-directory: dist-release
+        run: sha256sum -- * > SHA256SUMS.txt
+
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          tag="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist-release/* --clobber
+          else
+            gh release create "$tag" dist-release/* --title "$tag" --generate-notes
+          fi

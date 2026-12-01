@@ -1,10 +1,10 @@
 # Release guide
 
-quorgi publishes one synchronized version across two registries: five crates on crates.io and one package on npm. Publish the crates first because the npm wrapper executes the `quorgi` binary installed by `cargo install quorgi-cli`.
+quorgi publishes one synchronized version across three distribution targets: five crates on crates.io, one package on npm, and native desktop packages built from `packages/desktop`. Publish the crates first because the npm wrapper executes the `quorgi` binary installed by `cargo install quorgi-cli`, and the desktop package bundles the compiled `quorgi` binary inside its app resources.
 
 ## Packages
 
-| Name | Registry | Contents |
+| Name | Target | Contents |
 | --- | --- | --- |
 | `quorgi-core` | crates.io | Domain model, config, credentials, coordination, snapshots |
 | `quorgi-providers` | crates.io | Provider adapters |
@@ -12,24 +12,35 @@ quorgi publishes one synchronized version across two registries: five crates on 
 | `quorgi-mcp` | crates.io | Stdio MCP server crate |
 | `quorgi-cli` | crates.io | `quorgi` CLI binary |
 | `quorgi` | npm | Typed ESM wrapper spawning the CLI binary |
+| `Quorgi` | GitHub Releases (`packages/desktop`) | Native MyGo desktop app and menu bar widget bundling `quorgi` |
 
 `quorgi` names the Rust library crate so it matches the npm wrapper package name. Install the CLI binary as `quorgi-cli`.
 
 ## The release task
 
-`mise run release` runs the whole sequence: preflight, publish in dependency order, then the tag and the bookmark. It is a mise file task, `mise-tasks/release`, so it runs under the toolchain mise pins.
+`mise run release` runs the whole sequence: preflight, crates.io and npm publishing in dependency order, desktop packaging via `mygo build`, then the tag and the bookmark. It is a mise file task, `mise-tasks/release`, so it runs under the toolchain mise pins.
 
 ```bash
-mise run release --check        # what would happen, nothing uploaded
-mise run release --bump minor   # bump, commit, then publish
-mise run release --yes          # no confirmation prompt
-mise run release --skip-npm     # crates.io only
-mise run release --push         # push the bookmark and the tag when done
+mise run release --check                     # verify versions and print the plan; nothing uploaded or built
+mise run release --bump minor                # bump all manifests, commit, publish, and build desktop
+mise run release --yes                       # no confirmation prompt
+mise run release --skip-npm                  # crates.io and desktop only
+mise run release --skip-desktop              # crates.io and npm only
+mise run release --desktop-only              # build desktop packages without publishing crates or npm
+mise run release --desktop-platform darwin/universal
+mise run release --upload-desktop            # upload desktop packages and SHA256SUMS.txt via gh
+mise run release --push                      # push the bookmark and the tag when done
 ```
 
 It is re-runnable. A version already on a registry is skipped, so a release that stopped halfway — npm asking for a one-time code, a dropped connection — continues from where it stopped. A version that was ever yanked is refused instead: the registry never hands a number out twice.
 
-The task is a script and not a list of mise commands on purpose: the work is checking six version strings, asking both registries what they already hold, and stopping in the right place when npm wants a human. A task runner has no conditionals for that.
+The task is a script and not a list of mise commands on purpose: the work is checking seven version strings across five manifest files, asking both registries what they already hold, building platform desktop bundles, and stopping in the right place when npm wants a human. A task runner has no conditionals for that.
+
+### Automated desktop releases in CI
+
+When `mise run release --push` pushes a `vX.Y.Z` tag, [.github/workflows/release.yml](../.github/workflows/release.yml) verifies that the tag matches `Cargo.toml`, `packages/esm/package.json`, and `packages/desktop/mygo.json`, builds desktop packages on `macos-latest` (`darwin/universal` `.dmg`) and `ubuntu-latest` (`linux/amd64` `.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`), and attaches them with `SHA256SUMS.txt` to the GitHub Release.
+
+Use `--upload-desktop` locally only when you want to build and attach packages from your machine (for example, with a local `MYGO_SIGN` Developer ID identity).
 
 The sections below are the same sequence by hand, and the description of what the task does.
 
@@ -38,18 +49,20 @@ The sections below are the same sequence by hand, and the description of what th
 ```bash
 cargo login
 npm login
+gh auth login   # only needed for --upload-desktop
 ```
 
 ## Bump the version
 
-Update the version number in all six locations so they match:
+Update the version number in all seven locations across five files so they match:
 
 1. `[workspace.package] version` in `Cargo.toml`.
 2. All four `version = "..."` entries under `[workspace.dependencies]` in `Cargo.toml` (`quorgi-core`, `quorgi`, `quorgi-mcp`, `quorgi-providers`). crates.io strips path fields and resolves siblings from the registry.
 3. `version` in `packages/esm/package.json`.
-4. Matching `version` fields in `packages/esm/package-lock.json`.
+4. Both `version` fields (`version` and `packages[""].version`) in `packages/esm/package-lock.json`.
+5. `version` in `packages/desktop/mygo.json`.
 
-## Publish in dependency order
+## Publish crates and npm in dependency order
 
 ```bash
 cargo publish --dry-run -p quorgi-core
@@ -67,6 +80,24 @@ Only `quorgi-core` passes `--dry-run` before the first release because the other
 
 `npm publish` runs `prepack` automatically and builds `packages/esm/dist`.
 
+## Build the desktop app
+
+Requires Rust 1.99+ and Go 1.27.3+. `mygo build` runs `packages/desktop/bundle-cli.sh` to build `quorgi-cli --release --locked` and embed it inside the app bundle:
+
+```bash
+# Host platform (for example darwin/arm64 or linux/amd64)
+go -C packages/desktop tool mygo build
+
+# Universal macOS bundle and DMG (requires both Apple Rust targets installed)
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+QUORGI_DESKTOP_PLATFORMS=darwin/universal go -C packages/desktop tool mygo build -platform darwin/universal
+```
+
+Outputs are written under `target/desktop/<os>-<arch>/`:
+
+- **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg` (or `quorgi-<version>.dmg` for `darwin/universal`). Pass `-sign "<identity>"` (or set `MYGO_SIGN` with `mise run release`) to sign with a Developer ID instead of ad-hoc `-`.
+- **Linux**: `quorgi` executable, `quorgi.desktop`, `quorgi.png`, `quorgi-<version>-linux-<arch>.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`.
+
 ## Verify the release
 
 ```bash
@@ -77,7 +108,14 @@ cd "$(mktemp -d)" && npm install quorgi
 node -e 'import("quorgi").then((m) => console.log(Object.keys(m)))'
 ```
 
-Confirm on crates.io that each crate's README renders, repository links resolve, and docs.rs builds all five crates.
+On macOS, verify the bundled desktop app and its embedded CLI version:
+
+```bash
+target/desktop/darwin-universal/Quorgi.app/Contents/Resources/bin/quorgi --version
+open target/desktop/darwin-universal/Quorgi.app
+```
+
+Confirm on crates.io that each crate's README renders, repository links resolve, docs.rs builds all five crates, and GitHub Releases carries the expected desktop packages and `SHA256SUMS.txt`.
 
 ## Recover from a bad release
 
@@ -89,8 +127,8 @@ cargo yank --version 0.1.0 quorgi-core
 
 A yanked number is burnt, not recycled: the replacement has to be a number the registry has never seen. Always `cargo yank` rather than deleting, and check that the next release number is unused before the bump.
 
-Leave broken npm versions in place and supersede them with a new patch version.
+Leave broken npm versions in place and supersede them with a new patch version. For a broken desktop build on GitHub Releases, yank or mark the release broken and cut a new patch version across all manifests.
 
 ## Not `np`
 
-`np` is an npm release helper: bump `package.json`, run tests, publish, tag git, push. Here that is one of six uploads and none of the ordering — it cannot publish `quorgi-core` before `quorgi-providers`, cannot read `Cargo.toml`, and does not know a jj bookmark from a git branch. The script keeps the same one-command ergonomics without adding a root `package.json` to a Rust repository just to hold a script alias.
+`np` is an npm release helper: bump `package.json`, run tests, publish, tag git, push. Here that is one of several uploads and none of the ordering — it cannot publish `quorgi-core` before `quorgi-providers`, cannot read `Cargo.toml` or `mygo.json`, cannot bundle `quorgi-cli` into MyGo desktop packages, and does not know a jj bookmark from a git branch. The script keeps the same one-command ergonomics without adding a root `package.json` to a Rust repository just to hold a script alias.

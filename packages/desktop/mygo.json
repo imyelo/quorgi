@@ -1,8 +1,13 @@
 {
   "name": "Quorgi",
   "identifier": "io.github.imyelo.quorgi",
-  "version": "0.1.0",
+  "version": "0.2.1",
+  "license": "Apache-2.0",
   "out": "../../target/desktop",
   "buildCommand": "sh bundle-cli.sh",
-  "linux": { "webview": false }
+  "linux": {
+    "webview": false,
+    "comment": "Local-first observer for AI subscription quotas and balances",
+    "categories": ["Utility"]
+  }
 }
