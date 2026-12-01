@@ -9,6 +9,7 @@ Quorgi ships a native desktop client (`packages/desktop`) built with [MyGo](http
 Download the package for your platform from [GitHub Releases](https://github.com/imyelo/quorgi/releases/):
 
 - **macOS (`darwin/universal`)**: Open `quorgi-<version>.dmg` and drag `Quorgi.app` to **Applications**.
+- **macOS via Homebrew**: `brew install --cask imyelo/quorgi/quorgi` installs `Quorgi.app` and links the bundled CLI as `quorgi`.
 - **Linux (`amd64`)**: Install the `.deb`, `.rpm`, or `PKGBUILD` package, or extract the `.tar.gz` archive and run `install.sh` to install under `~/.local`.
 
 > [!NOTE]

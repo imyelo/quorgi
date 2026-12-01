@@ -152,3 +152,40 @@ jobs:
           else
             gh release create "$tag" dist-release/* --title "$tag" --generate-notes
           fi
+
+  update-tap:
+    name: update Homebrew tap
+    needs: publish
+    runs-on: ubuntu-latest
+    steps:
+      - name: Bump the cask in imyelo/homebrew-quorgi
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not set; skipping the cask update." >&2
+            exit 0
+          fi
+          RELEASE_TAG="${TAG_INPUT:-${GITHUB_REF_NAME}}"
+          version="${RELEASE_TAG#v}"
+          sha="$(curl -fsSL "https://github.com/imyelo/quorgi/releases/download/${RELEASE_TAG}/SHA256SUMS.txt" \
+            | awk -v f="quorgi-${version}.dmg" '$2 == f { print $1 }')"
+          if [ -z "$sha" ]; then
+            echo "no checksum for quorgi-${version}.dmg in ${RELEASE_TAG}" >&2
+            exit 1
+          fi
+          git clone --depth 1 "https://x-access-token:${TAP_TOKEN}@github.com/imyelo/homebrew-quorgi.git" tap
+          sed -i -E \
+            -e "s/^  version \".*\"/  version \"${version}\"/" \
+            -e "s/^  sha256 \".*\"/  sha256 \"${sha}\"/" \
+            tap/Casks/quorgi.rb
+          cd tap
+          if git diff --quiet; then
+            echo "cask is already at ${version}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "quorgi ${version}"
+          git push

@@ -1,6 +1,6 @@
 # Release guide
 
-quorgi publishes one synchronized version across three distribution targets: five crates on crates.io, one package on npm, and native desktop packages built from `packages/desktop`. Publish the crates first because the npm wrapper runs the `quorgi` binary installed by `cargo install quorgi-cli`. The desktop package also bundles the compiled `quorgi` binary inside its app resources.
+quorgi publishes one synchronized version across four distribution targets: five crates on crates.io, one package on npm, native desktop packages built from `packages/desktop`, and a Homebrew cask that installs those packages. Publish the crates first because the npm wrapper runs the `quorgi` binary installed by `cargo install quorgi-cli`. The desktop package also bundles the compiled `quorgi` binary inside its app resources.
 
 ## Packages
 
@@ -13,6 +13,7 @@ quorgi publishes one synchronized version across three distribution targets: fiv
 | `quorgi-cli` | crates.io | `quorgi` CLI binary |
 | `quorgi` | npm | Typed ESM wrapper spawning the CLI binary |
 | `Quorgi` | GitHub Releases (`packages/desktop`) | Native MyGo desktop app and menu bar widget bundling `quorgi` |
+| `quorgi` | Homebrew cask (`imyelo/homebrew-quorgi`) | Installs the macOS `Quorgi.app` from Releases and links its bundled CLI |
 
 `quorgi` names the Rust library crate so it matches the npm wrapper package name. Install the CLI binary as `quorgi-cli`.
 
@@ -41,6 +42,38 @@ The task is a script rather than a list of mise commands. It must check nine ver
 When `mise run release --push` pushes a `vX.Y.Z` tag, [.github/workflows/release.yml](../.github/workflows/release.yml) verifies that the tag matches `Cargo.toml`, `packages/esm/package.json`, and `packages/desktop/mygo.json`. The workflow builds desktop packages on `macos-latest` (`darwin/universal` `.dmg`) and `ubuntu-latest` (`linux/amd64` `.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`). It then attaches the packages and `SHA256SUMS.txt` to the GitHub Release.
 
 Pass `--upload-desktop` only when you want to build and attach packages from your machine, such as when signing with a local `MYGO_SIGN` Developer ID identity.
+
+### Homebrew tap
+
+macOS users install the app from a tap, [`imyelo/homebrew-quorgi`](https://github.com/imyelo/homebrew-quorgi):
+
+```bash
+brew install --cask imyelo/quorgi/quorgi
+```
+
+The tap is a separate repository holding one cask, `Casks/quorgi.rb`. One-time setup:
+
+1. Create the public repository `imyelo/homebrew-quorgi` with `Casks/quorgi.rb` and a README.
+2. Create a fine-grained token with `Contents: write` on that repository only, and save it as the `HOMEBREW_TAP_TOKEN` secret in this repository.
+
+`mise run release` needs nothing else. After `release.yml` publishes the GitHub Release, its `update-tap` job downloads `SHA256SUMS.txt`, rewrites `version` and `sha256` in the cask, and commits straight to the tap. Without `HOMEBREW_TAP_TOKEN` the job prints a notice and skips, so a release never fails on a missing tap.
+
+To bump the cask by hand:
+
+```bash
+brew bump-cask-pr --version 0.2.3 quorgi
+```
+
+Check the cask before committing:
+
+```bash
+brew style imyelo/quorgi
+brew audit --cask --strict imyelo/quorgi/quorgi
+brew livecheck imyelo/quorgi/quorgi
+```
+
+Releases are ad-hoc signed, and Homebrew 7 always marks cask downloads with `com.apple.quarantine`, so Gatekeeper can block the first launch. The cask caveats tell users to run `xattr -cr /Applications/Quorgi.app`. Signing with a Developer ID and notarizing in CI removes that step and is the right fix before the tap is advertised widely.
+
 
 The sections below are the same sequence by hand, and the description of what the task does.
 
