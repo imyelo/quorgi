@@ -1,6 +1,6 @@
 {
   "name": "quorgi",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Typed ESM wrapper around the quorgi CLI: AI subscription quotas and balances as JSON.",
   "type": "module",
   "license": "Apache-2.0",
