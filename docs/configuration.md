@@ -1,6 +1,6 @@
 # Configuration reference
 
-quorgi reads one configuration file and writes to it when you run `quorgi accounts add` or save changes in desktop Settings (via `quorgi settings apply`).
+quorgi reads one configuration file and writes to it when you run `quorgi accounts add` or save changes in desktop **Settings** with `quorgi settings apply`.
 
 ## File locations
 

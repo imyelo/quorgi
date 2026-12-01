@@ -15,7 +15,7 @@ CX ▅▃ · OG ██▇ · PEN █▄ · GLM ▇▆ · DS ¥16.78 · Relay $64
 - 🧱 **Layered, client-extensible architecture.** Separates `quorgi-core`, `quorgi-providers`, and the `quorgi` application crate (`crates/api`) from thin clients, so new CLI, editor, agent, or library clients reuse one refresh, locking, and normalization pipeline.
 - 📊 **Normalized local snapshots.** Reads remaining quotas, reset times, reset cards, and prepaid balances across AI providers, relays, and aggregators into one JSON snapshot per account.
 - 🖥️ **Terminal ledger and interactive popup.** Prints a 64-cell summary via `quorgi get`, plain lines on pipes, and an 80-cell scrollable TUI via `quorgi pane`.
-- 🪟 **Native desktop app and menu bar widget.** Runs natively on macOS and Linux (GTK 3) with an expandable quota ledger, floating or pinned menu bar widget, and GUI settings editor.
+- 🪟 **Native desktop app and menu bar widget.** Runs on macOS and Linux (GTK 3) with an expandable quota ledger, a menu bar widget you can pin, and a settings editor.
 - 📌 **Herdr tab bar integration.** Renders a single-line status summary with `quorgi tabbar` and opens the popup on `prefix+u` after `quorgi setup --apply`.
 - 🤖 **MCP server and typed JS wrapper.** Exposes `list_accounts`, `get_usage`, and `refresh_usage` over stdio via `quorgi mcp`, and provides `getUsage` and `listAccounts` in the `quorgi` npm package.
 - 🔒 **Daemon-free request coordination.** Uses per-account file locks, provider minimum intervals, and failure backoff so concurrent callers never duplicate API requests.
@@ -33,7 +33,7 @@ cargo install quorgi-cli
 
 To build from a local checkout instead, run `cargo install --path crates/cli`.
 
-For the desktop app (`Quorgi.app` on macOS, `.deb`/`.rpm`/`PKGBUILD`/`.tar.gz` on Linux), download a release package from [GitHub Releases](https://github.com/imyelo/quorgi/releases) or build locally from `packages/desktop` (see [Desktop app](#desktop-app)).
+To install the desktop app, download the `.dmg` disk image on macOS or a `.deb`, `.rpm`, `PKGBUILD`, or `.tar.gz` package on Linux from [GitHub Releases](https://github.com/imyelo/quorgi/releases/). You can also [build the desktop app from source](#desktop-app).
 
 For JavaScript or TypeScript hosts (Node.js 22.18 or newer), install both the binary and the npm wrapper:
 
@@ -87,25 +87,24 @@ In a color terminal at least 22 columns wide and 12 rows tall, `quorgi get`, `qu
 
 ## Desktop app
 
-The MyGo desktop app opens on **All accounts**. Compare remaining quota, balances, reset times, and banked resets in the table. Recurring resets appear in amber when less than 40% of the period remains and turn red below 15%. Banked resets expiring within three days appear in amber in both the table and account details. Details show each expiry in local time (`YYYY-DD-MM HH:mm`).
+Quorgi includes a native desktop app (`packages/desktop`) for macOS and Linux (GTK 3). It opens on **All accounts** to compare remaining quotas, balances, reset countdowns, and reset cards across enabled accounts. Select an account row to inspect its windows, balances, and reset cards. Open **Settings** (`⌘,` on macOS, `Ctrl+,` on Linux) to discover local credentials, reorder or pause accounts, and edit `config.toml`.
 
-Select a row to expand the account. When a provider reports a quota percentage and a quantity, the progress bar shows the percentage and the quantity appears beneath it. The window adjusts its height to fit the readings, up to the space available on the display. Click a neighboring account or use `Up` / `Down` to switch accounts. Press `Escape` or click the back arrow to return to the table. Open **Settings** using the button beside **Refresh**, or press **⌘, / Ctrl+,**.
+<p>
+<img src="assets/desktop-overview.png" width="500" alt="Quorgi desktop All accounts window" />
+<img src="assets/desktop-widget.png" width="329" alt="Quorgi desktop menu bar widget" />
+</p>
 
-In **Settings**, **Add account** discovers local credential sources alongside all supported providers and checks OS keychain access before adding. **Accounts** lets you drag to reorder, edit labels or credentials, pause monitoring, or remove an account without deleting external credentials. **Misc** configures display currency and rates, per-provider refresh intervals, and `[precondition.public_ip]`.
+On macOS, click the menu bar icon to toggle the widget, or double-click it to open the main window. You can pin the widget to float above other windows. On Linux, open the widget from the system tray menu. The main window and widget share saved snapshots, check for stale accounts every 30 seconds while visible, and refresh immediately when you press `⌘R` or `Ctrl+R`.
 
-On macOS, click the menu bar corgi to open the widget or double-click it to open the main window. Drag the empty header area to move the widget, drag any edge or corner to resize it, or pin it to float above other apps. Both size and position persist between launches. Closing the main window on macOS hides it while keeping the tray active (`⌘Q` quits). On Linux desktops with a system tray, choose **Show quota widget** from the tray menu.
+Download the latest desktop release for macOS (`.dmg`) or Linux (`.deb`, `.rpm`, `PKGBUILD`, or `.tar.gz`) from [GitHub Releases](https://github.com/imyelo/quorgi/releases/).
 
-The desktop window and widgets share saved snapshots and recheck for stale accounts every 30 seconds while visible. Use the refresh button or **⌘R / Ctrl+R** to request an update immediately. If a refresh fails, the last readings remain available.
-
-Build the application on macOS or Linux from this checkout with Rust 1.99 and Go 1.27.3 or newer:
+To build the packaged app from source instead (requires Rust 1.99 or newer and Go 1.27.3 or newer), run:
 
 ```bash
 go -C packages/desktop tool mygo build
 ```
 
-This runs `packages/desktop/bundle-cli.sh` to compile `quorgi-cli` in release mode and writes the packaged app (`Quorgi.app` and `.dmg` on macOS; executable, `.desktop`, `.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD` on Linux) under `target/desktop/<os>-<arch>/`. Pass `-skip-dmg` on macOS to skip building the disk image, or set `QUORGI_DESKTOP_PLATFORMS=darwin/universal` with `-platform darwin/universal` for a universal macOS build.
-
-For development without packaging, run `go -C packages/desktop run .` with `quorgi` on `PATH` or `QUORGI_BIN` pointing to the CLI binary. If you use `QUORGI_HOME` or environment-based credentials, launch the executable from a shell that exports those variables. See [the desktop app guide](docs/desktop.md) for shortcuts, widget behavior, and troubleshooting.
+The build runs `packages/desktop/bundle-cli.sh` to compile `quorgi-cli` in release mode and writes the packaged app under `target/desktop/<os>-<arch>/`. For universal macOS builds, running from source, shortcuts, and troubleshooting, see [the desktop app guide](docs/desktop.md).
 
 ## Herdr tab bar and popup
 
@@ -130,7 +129,7 @@ quorgi setup --apply  # write Herdr config, plugin manifest, and keybinding
 | `quorgi accounts list [--json]` | Print declared accounts in config order. | No |
 | `quorgi accounts add ...` | Append one validated account to `config.toml`. | No |
 | `quorgi accounts discover [--json]` | Report discoverable credentials without modifying config. | Local magpie HTTP query only |
-| `quorgi settings <read \| apply \| check-keychain <provider>>` | Read or atomically update `config.toml` and check keychain access for the desktop app. | No |
+| `quorgi settings <read \| apply \| check-keychain <provider>>` | Read or atomically update `config.toml`, or check OS keychain access. | No |
 | `quorgi auth login <account> [--timeout <secs>]` | Run the provider device flow and write a managed credential. | Yes |
 | `quorgi setup [--apply] [--config <path>] [--plugin-dir <path>]` | Preview or install the Herdr tab bar entry and popup plugin. | No |
 | `quorgi doctor [--json]` | Inspect config, credentials, permissions, and snapshots offline. | No |
@@ -156,7 +155,7 @@ quorgi setup --apply  # write Herdr config, plugin manifest, and keybinding
 | Herdr plugin (`0.9.5+`) | `quorgi setup --apply`, `quorgi tabbar`, `quorgi open` | Tab bar status line and `prefix+u` popup | [Herdr tab bar and popup](#herdr-tab-bar-and-popup) |
 | MCP server | `quorgi mcp` | Stdio MCP server (`list_accounts`, `get_usage`, `refresh_usage`) for hosts such as Claude Code, Codex, OpenCode, and Cursor | [MCP guide](docs/mcp.md) |
 | ESM wrapper (`Node.js 22.18+`) | `npm install quorgi` | Typed JavaScript and TypeScript wrapper (`getUsage`, `listAccounts`) over CLI JSON | [ESM README](packages/esm/README.md) |
-| MyGo desktop app | `Quorgi.app` / `quorgi` | Native quota ledger, menu bar widget, and settings UI | [Desktop app guide](docs/desktop.md) |
+| Desktop app | `Quorgi.app` (macOS), `quorgi` (Linux) | Native quota ledger, menu bar widget, and settings editor | [Desktop app guide](docs/desktop.md) |
 | Rust library | `quorgi` crate (`crates/api`) | Embeddable application layer over `quorgi-core` and `quorgi-providers` | [Development](#development) |
 
 ### Providers

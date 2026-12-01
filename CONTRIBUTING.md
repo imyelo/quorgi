@@ -39,14 +39,14 @@ npm --prefix packages/esm test
 npm --prefix packages/esm run build
 ```
 
-To verify full desktop app bundling (which compiles `quorgi-cli` into `packages/desktop/resources/<os>-<arch>/bin/quorgi`, gitignored), run:
+To verify desktop app bundling, run `mygo vet` and `mygo build -skip-dmg`. These commands build `quorgi-cli` into the gitignored `packages/desktop/resources/<os>-<arch>/bin/quorgi` directory:
 
 ```bash
 go -C packages/desktop tool mygo vet
 go -C packages/desktop tool mygo build -skip-dmg
 ```
 
-Build `quorgi-cli` before running either client's contract tests. The tests run the compiled CLI with a temporary configuration and local fixture servers.
+Build `quorgi-cli` before running the desktop or npm contract tests. The tests run the compiled CLI with a temporary configuration and local fixture servers.
 
 ## Conventions
 

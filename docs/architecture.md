@@ -7,16 +7,16 @@ For exact term definitions, see [GLOSSARY.md](../GLOSSARY.md). Individual design
 ## Refresh flow
 
 ```text
-quorgi tabbar ─┐
-quorgi get    ─┼─▶ coordinator ──▶ adapter ──▶ provider API
-quorgi pane   ─┤        │                          │
-quorgi mcp    ─┤        ▼                          ▼
-Quorgi desktop┘  state (lock, interval,      normalized observation
-                 backoff, last attempt)            │
-                                                   ▼
-                                  cache/snapshots/<account>.json
-                                                   │
-                            every surface reads ───┘
+quorgi tabbar  ─┐
+quorgi get     ─┼─▶ coordinator ──▶ adapter ──▶ provider API
+quorgi pane    ─┤        │                          │
+quorgi mcp     ─┤        ▼                          ▼
+Quorgi desktop ─┘  state (lock, interval,      normalized observation
+                   backoff, last attempt)            │
+                                                     ▼
+                                    cache/snapshots/<account>.json
+                                                     │
+                              every surface reads ───┘
 ```
 
 A single refresh targets one account. An adapter may send multiple HTTP requests during one refresh, such as querying quota windows, reset cards, and balance. The coordinator tracks locks, minimum intervals, and backoff per refresh rather than per HTTP request.
@@ -38,7 +38,7 @@ quorgi runs no persistent daemon. Refreshes occur only when a surface triggers o
 - `quorgi tabbar` prints the cached line first and spawns a detached single-account child process only when a displayed account is stale or unobserved. Setting `trigger_refresh = false` disables that child process.
 - `quorgi pane` draws the cached frame immediately, asks the coordinator in the background, and rechecks every 30 seconds while open if any account becomes stale.
 - `quorgi mcp` refreshes during `get_usage` and `refresh_usage` tool calls.
-- The desktop app (`packages/desktop`) previews cached snapshots via `quorgi get --cached-only --json`, runs `quorgi get --json` when any account is stale or unobserved, rechecks every 30 seconds while a window or menu bar widget is visible, and sends `quorgi refresh --json` on manual refresh. Settings edits run through `quorgi settings read` and `quorgi settings apply` under the same `config.toml` lock and optimistic revision check.
+- The desktop app (`packages/desktop`) reads cached snapshots first with `quorgi get --cached-only --json`. If any account is stale or unobserved, it runs `quorgi get --json`. While the main window or widget is visible, the app checks for stale snapshots every 30 seconds. Manual refresh runs `quorgi refresh --json`. Settings edits read configuration with `quorgi settings read` and save changes with `quorgi settings apply` under the `config.toml` lock and revision check.
 
 ## Failures and held preconditions
 
