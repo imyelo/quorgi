@@ -354,7 +354,7 @@ func TestSettingsAntigravityDrawsOnlyTheFieldItsModeUses(t *testing.T) {
 	d := &desktop{}
 	d.startAccountForm(settingsAccount{Provider: "antigravity"}, false)
 	command := ui.NewTesterWith(func(c *ui.Context) { applyNight(c); d.drawSettingsForm(c) }, 1090, 760, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
-	if _, found := command.AccessByRole(ui.RoleTextField, "agy command (optional)"); !found {
+	if _, found := command.AccessByRole(ui.RoleTextField, "Program"); !found {
 		t.Fatal("command mode does not offer the program path")
 	}
 
@@ -363,7 +363,7 @@ func TestSettingsAntigravityDrawsOnlyTheFieldItsModeUses(t *testing.T) {
 	if _, found := view.AccessByRole(ui.RoleTextField, "Service URL"); !found {
 		t.Fatal("HTTP mode does not offer its host")
 	}
-	if _, found := view.AccessByRole(ui.RoleTextField, "agy command (optional)"); found {
+	if _, found := view.AccessByRole(ui.RoleTextField, "Program"); found {
 		t.Fatal("HTTP mode still offers the program path, which it never runs")
 	}
 }
@@ -378,8 +378,11 @@ func TestEditingALegacyAntigravityAccountStaysCommandMode(t *testing.T) {
 	if d.accountFormDirty() {
 		t.Fatal("opening an account with no mode wrote one")
 	}
-	if d.prefs.form.mode != "" {
-		t.Fatalf("an unwritten mode must stay unwritten, got %q", d.prefs.form.mode)
+	if d.prefs.form.mode != "command" {
+		t.Fatalf("the default mode should be the one shown, got %q", d.prefs.form.mode)
+	}
+	if _, stated := d.prefs.form.currentAccount().Options["mode"]; stated {
+		t.Fatal("showing the default wrote it into the account")
 	}
 	current := d.prefs.form.currentAccount()
 	if problems := validateSettingsAccount(current, original.ID, d.prefs.doc.Accounts); len(problems) != 0 {
@@ -445,7 +448,7 @@ func TestSettingsAdvancedSettingsPreservesOriginalSectionsAndFooter(t *testing.T
 				if provider.id == "antigravity" {
 					// Its own section carries the mode, and the program field stands where
 					// the host would.
-					field = "agy command (optional)"
+					field = "Program"
 				}
 				id, _ := view.AccessByRole(ui.RoleTextField, "Account ID")
 				connection, found := view.AccessByRole(ui.RoleTextField, field)

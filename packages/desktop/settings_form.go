@@ -121,6 +121,22 @@ func settingsCredentialDefault(provider accountSettingsProvider, kind, id string
 	return ""
 }
 
+// accountMode is the mode an account actually runs in, which is what the form shows.
+//
+// An Antigravity account with no `mode` runs the CLI: that is the adapter's default, so
+// the form selects it rather than offering an "automatic" entry nobody asked for. Every
+// other provider keeps its stored value, because theirs is not a default worth naming.
+func accountMode(account settingsAccount) string {
+	mode := account.Options["mode"]
+	if account.Provider != "antigravity" {
+		return mode
+	}
+	if strings.EqualFold(strings.TrimSpace(mode), "http") {
+		return "http"
+	}
+	return "command"
+}
+
 func (d *desktop) resetAccountForm() {
 	generation := d.prefs.form.generation + 1
 	if d.prefs.form.loginCancel != nil {
@@ -160,7 +176,7 @@ func (d *desktop) startAccountForm(account settingsAccount, editing bool) {
 		account: account, original: copySettingsAccount(account), initialized: true, editing: editing,
 		generation: generation, sourceKind: account.Credential.Kind,
 		credentialName: account.Credential.Name, credentialNames: map[string]string{account.Credential.Kind: account.Credential.Name},
-		baseURL: account.Options["base_url"], mode: account.Options["mode"], binary: account.Options["binary"],
+		baseURL: account.Options["base_url"], mode: accountMode(account), binary: account.Options["binary"],
 		userID: account.Options["user_id"], upstream: account.Options["upstream"],
 	}
 	d.prefs.page = "form"
@@ -198,7 +214,11 @@ func (f *settingsFormState) currentAccount() settingsAccount {
 		}
 	}
 	if account.Provider == "antigravity" {
-		set("mode", f.mode)
+		// Command mode is the default, so an account that never stated one stays
+		// unstated: opening the form must not rewrite a line that says nothing new.
+		if _, stated := f.original.Options["mode"]; stated || f.mode != "command" {
+			set("mode", f.mode)
+		}
 		set("binary", f.binary)
 	}
 	if account.Provider == "magpie" {
@@ -598,14 +618,12 @@ func (d *desktop) drawSettingsAntigravity(c *ui.Context) {
 
 	var choices ui.SelectParts[string]
 	ui.Row(c).FillWidth().Height(39).Gap(10).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, "Mode").FontSize(13).TextColor(nightMuted).Width(128).Shrink(0)
+		ui.Text(c, "Read from").FontSize(13).TextColor(nightMuted).Width(128).Shrink(0)
 		choices = ui.SelectBase[string](c.Key("antigravity-mode"), &form.mode)
 		choices.Trigger.FillWidth().Grow(1).Height(30).Padding(0, 10).Radius(5).Background(nightSurface).Border(1, nightLine).Label("Antigravity mode").Error(form.errors["mode"]).Children(func() {
-			label := "Run the agy CLI"
+			label := "Ask agy"
 			if strings.EqualFold(strings.TrimSpace(form.mode), "http") {
-				label = "Ask the AI Code service"
-			} else if form.mode == "" {
-				label = "Automatic (existing configuration)"
+				label = "Ask Google directly"
 			}
 			ui.Text(c, label).FontSize(13).Grow(1)
 			ui.Icon(c, accountSettingsDownIcon).Size(14, 14).TextColor(nightMuted)
@@ -614,11 +632,8 @@ func (d *desktop) drawSettingsAntigravity(c *ui.Context) {
 	choices.Popup(func(panel ui.Element) {
 		panel.Background(nightSurface).Border(1, nightLine).Radius(5).Padding(4)
 		options := []struct{ value, label string }{
-			{"command", "Run the agy CLI"},
-			{"http", "Ask the AI Code service"},
-		}
-		if form.editing && form.original.Options["mode"] == "" {
-			options = append(options, struct{ value, label string }{"", "Automatic (existing configuration)"})
+			{"command", "Ask agy"},
+			{"http", "Ask Google directly"},
 		}
 		for _, option := range options {
 			item := choices.Item(option.value).Padding(6, 10).Label(option.label)
@@ -631,12 +646,12 @@ func (d *desktop) drawSettingsAntigravity(c *ui.Context) {
 
 	if strings.EqualFold(strings.TrimSpace(form.mode), "http") {
 		settingsFormField(c.Key("antigravity-base-url"), "Service URL", &form.baseURL, provider.endpoint, form.errors["base_url"], false)
-		ui.Text(c, "The service answers only a client that names itself the agy CLI, which is why this mode is not the default.").FontSize(12).TextColor(nightMuted).MaxLines(2).Padding(2, 0, 4, 138)
+		ui.Text(c, "Faster, but it tells Google it is agy — which is why it is not the default.").FontSize(12).TextColor(nightMuted).MaxLines(2).Padding(2, 0, 4, 138)
 		return
 	}
 
-	settingsFormField(c.Key("antigravity-binary"), "agy command (optional)", &form.binary, "agy", "", false)
-	ui.Text(c, "Leave blank to use agy from PATH. The CLI signs itself in, so this mode needs no credential.").FontSize(12).TextColor(nightMuted).MaxLines(2).Padding(2, 0, 4, 138)
+	settingsFormField(c.Key("antigravity-binary"), "Program", &form.binary, "agy", "", false)
+	ui.Text(c, "Leave empty to use agy from your PATH; it is already signed in.").FontSize(12).TextColor(nightMuted).MaxLines(2).Padding(2, 0, 4, 138)
 }
 
 func (d *desktop) drawSettingsMagpie(c *ui.Context) {
