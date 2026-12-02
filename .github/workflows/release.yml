@@ -76,8 +76,9 @@ jobs:
           SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
           SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
           SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-          NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
-          NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
         run: |
           # Without the signing secrets the build stays ad-hoc signed, as it was
           # before Developer ID support, so a fork can still run this workflow.
@@ -96,10 +97,12 @@ jobs:
           else
             args+=(-sign -)
           fi
-          if [ -n "$SIGNING_CERTIFICATE" ] && [ -n "$NOTARY_PASSWORD" ]; then
-            team="$(printf '%s' "$SIGNING_IDENTITY" | sed -E 's/.*\(([A-Z0-9]+)\)$/\1/')"
+          if [ -n "$NOTARY_KEY" ]; then
+            key="$RUNNER_TEMP/AuthKey_${NOTARY_KEY_ID}.p8"
+            printf '%s' "$NOTARY_KEY" | base64 --decode > "$key"
+            chmod 600 "$key"
             xcrun notarytool store-credentials quorgi-notary \
-              --apple-id "$NOTARY_APPLE_ID" --team-id "$team" --password "$NOTARY_PASSWORD"
+              --key "$key" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER"
           else
             args+=(-skip-notarize)
           fi

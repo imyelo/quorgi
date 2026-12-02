@@ -145,12 +145,15 @@ Outputs are written under `target/desktop/<os>-<arch>/`:
 A local `mygo build` then signs the app, the bundled `bin/quorgi`, and the DMG with the Developer ID, submits the app and the image to Apple's notary service, and staples both tickets. It needs two things on the machine:
 
 1. The **Developer ID Application** certificate in the login keychain (`security find-identity -v -p codesigning` lists it).
-2. Notarization credentials stored once per machine:
+2. Notarization credentials stored once per machine, from an App Store Connect API key:
 
 ```bash
 xcrun notarytool store-credentials quorgi-notary \
-  --apple-id "<apple-id>" --team-id SW8763W42X
+  --key ~/private_keys/AuthKey_XXXXXXXXXX.p8 \
+  --key-id XXXXXXXXXX --issuer <issuer-uuid>
 ```
+
+An API key (team key, `Developer` role) is revocable on its own, unlike the app-specific password of an Apple ID, which also unlocks iCloud and mail for that account. Download the `.p8` once from App Store Connect, keep it out of the repository, and delete local copies after storing the profile.
 
 The difference is visible in Gatekeeper's verdict: `spctl -a -vv -t exec Quorgi.app` reports `source=Unnotarized Developer ID` until the ticket is stapled, and `accepted` after.
 
@@ -161,8 +164,11 @@ CI signs only when these secrets are set, and otherwise builds ad-hoc exactly as
 | `MACOS_SIGNING_CERTIFICATE` | base64 of the exported `.p12` Developer ID certificate |
 | `MACOS_SIGNING_PASSWORD` | password of that `.p12` |
 | `MACOS_SIGNING_IDENTITY` | `Developer ID Application: <name> (<team>)` |
-| `MACOS_NOTARY_APPLE_ID` | Apple ID that owns the team |
-| `MACOS_NOTARY_PASSWORD` | app-specific password for notarization |
+| `MACOS_NOTARY_KEY` | base64 of the `AuthKey_<key-id>.p8` App Store Connect API key |
+| `MACOS_NOTARY_KEY_ID` | key ID of that API key (10 characters) |
+| `MACOS_NOTARY_ISSUER` | issuer UUID shown above the key list in App Store Connect |
+
+Rotate the API key from App Store Connect → Users and Access → Integrations: revoke the old key, generate a new one, replace the three `MACOS_NOTARY_*` secrets. Revoking the key invalidates nothing already notarized; only future submissions stop.
 
 ## Verify the release
 
