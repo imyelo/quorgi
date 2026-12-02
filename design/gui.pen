@@ -38319,6 +38319,1130 @@
               }
             }
           ]
+        },
+        {
+          "type": "frame",
+          "id": "o7gMn",
+          "x": 6320,
+          "y": 1348,
+          "name": "Settings · Edit account · Antigravity · Advanced expanded",
+          "context": "Actual existing Studio account form with Advanced settings expanded. Default entry remains collapsed in Settings · Edit account. Connection restores the full left section index and right endpoint fields. Remove account stays at the original footer right; confirms before removal. All Settings pages open 1090 px wide with 28 px vertical outer spacing and content-fit height up to the work area and 760 px. Child path omits the Settings root. Known Accounts/Add account parents remain clickable; the final item is current. Preserve existing Back/Forward and first-run behavior. Default 1090 pt Settings content edges align with Overview at 56 pt from each window edge. Keep 28 pt top padding and 44 pt bottom padding. At 660 pt use 24 pt horizontal padding; interpolate up to 56 pt at 1090 pt. Toolbar remains unchanged.",
+          "clip": true,
+          "width": 1090,
+          "fill": "#1A1B26E6",
+          "cornerRadius": 13,
+          "stroke": "#3B4261",
+          "strokeWidth": 1,
+          "layout": "vertical",
+          "children": [
+            {
+              "id": "eb7X5",
+              "type": "ref",
+              "ref": "WjnBS",
+              "name": "Unified window toolbar",
+              "width": "fill_container",
+              "height": 45
+            },
+            {
+              "type": "frame",
+              "id": "M7ePVC",
+              "name": "Settings workspace",
+              "width": "fill_container",
+              "layout": "vertical",
+              "gap": 13,
+              "padding": [
+                28,
+                56,
+                44,
+                56
+              ],
+              "children": [
+                {
+                  "id": "vUbf0",
+                  "type": "ref",
+                  "ref": "lctAx",
+                  "name": "Settings breadcrumb path",
+                  "width": "fill_container",
+                  "height": 22,
+                  "variant": {
+                    "Route": "Studio"
+                  },
+                  "descendants": {
+                    "UBZxq": {
+                      "content": "Edit Antigravity"
+                    }
+                  }
+                },
+                {
+                  "type": "frame",
+                  "id": "zaxol",
+                  "name": "Section navigation and actions",
+                  "width": "fill_container",
+                  "height": 44,
+                  "gap": 16,
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "id": "XzvRA",
+                      "type": "ref",
+                      "ref": "Z5L1B",
+                      "name": "Back to accounts",
+                      "context": "route:accounts",
+                      "width": 44,
+                      "height": 40
+                    },
+                    {
+                      "type": "text",
+                      "id": "wdwbS",
+                      "name": "Screen title",
+                      "fill": "$quorgi-primary-text",
+                      "content": "Edit Antigravity",
+                      "fontFamily": "Inter",
+                      "fontSize": 24,
+                      "fontWeight": "600",
+                      "letterSpacing": -0.6
+                    },
+                    {
+                      "type": "frame",
+                      "id": "Ip8HR",
+                      "name": "Flexible space",
+                      "width": "fill_container",
+                      "height": 1
+                    },
+                    {
+                      "id": "fp0Bg",
+                      "type": "ref",
+                      "ref": "fH2Qu",
+                      "name": "Cancel action",
+                      "context": "route:accounts",
+                      "descendants": {
+                        "JJFgU": {
+                          "enabled": false
+                        },
+                        "azDnA": {
+                          "name": "Cancel action title",
+                          "fill": "$quorgi-secondary-text",
+                          "content": "Cancel",
+                          "fontWeight": "normal"
+                        }
+                      }
+                    },
+                    {
+                      "id": "Aam4M",
+                      "type": "ref",
+                      "ref": "NHPg5",
+                      "name": "Save changes action",
+                      "context": "route:accounts",
+                      "descendants": {
+                        "LiVrG": {
+                          "enabled": false
+                        },
+                        "ukQFM": {
+                          "name": "Save changes action title",
+                          "fill": "$quorgi-primary-text",
+                          "content": "Save changes",
+                          "fontWeight": "500"
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "type": "rectangle",
+                  "id": "TCjwj",
+                  "name": "Title rule",
+                  "fill": "$quorgi-section-divider",
+                  "width": "fill_container",
+                  "height": 1
+                },
+                {
+                  "type": "frame",
+                  "id": "W9Ya8",
+                  "name": "Account section",
+                  "width": "fill_container",
+                  "gap": 24,
+                  "children": [
+                    {
+                      "id": "g9vwn",
+                      "type": "ref",
+                      "ref": "uNg8s",
+                      "name": "Account index",
+                      "width": 184,
+                      "gap": 4,
+                      "padding": [
+                        9,
+                        0,
+                        0,
+                        0
+                      ],
+                      "descendants": {
+                        "pQIcH": {
+                          "name": "Section heading",
+                          "content": "Account"
+                        },
+                        "GCU2E": {
+                          "enabled": false
+                        }
+                      }
+                    },
+                    {
+                      "type": "frame",
+                      "id": "EyBS4",
+                      "name": "Account contents",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "tfWcs",
+                          "name": "Account ID setting",
+                          "width": "fill_container",
+                          "height": 39,
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "RFxlH",
+                              "name": "Account ID label",
+                              "fill": "$quorgi-secondary-text",
+                              "textGrowth": "fixed-width",
+                              "width": 128,
+                              "content": "Account ID",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "tH0Sv",
+                              "name": "Value",
+                              "fill": "$quorgi-primary-text",
+                              "content": "antigravity",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "NLKd1",
+                          "name": "Display name setting",
+                          "width": "fill_container",
+                          "height": 39,
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "l6tZH",
+                              "name": "Display name label",
+                              "fill": "$quorgi-secondary-text",
+                              "textGrowth": "fixed-width",
+                              "width": 128,
+                              "content": "Display name (optional)",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "id": "jCNR3",
+                              "type": "ref",
+                              "ref": "n7VRih",
+                              "name": "Display name input",
+                              "width": "fill_container",
+                              "stroke": "$quorgi-scale-rule",
+                              "strokeWidth": 1,
+                              "descendants": {
+                                "PhcKw": {
+                                  "content": "Antigravity",
+                                  "fill": "$quorgi-primary-text",
+                                  "fontSize": 13,
+                                  "fontFamily": "Inter"
+                                },
+                                "MpuiP": {
+                                  "enabled": false,
+                                  "icon": "chevron-down"
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "mkM3F",
+                          "name": "Provider setting",
+                          "width": "fill_container",
+                          "height": 39,
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "ojxeB",
+                              "name": "Provider label",
+                              "fill": "$quorgi-secondary-text",
+                              "textGrowth": "fixed-width",
+                              "width": 128,
+                              "content": "Provider",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "A5IuZi",
+                              "name": "Value",
+                              "fill": "$quorgi-primary-text",
+                              "content": "Antigravity",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "id": "R9kJt",
+                          "type": "ref",
+                          "ref": "CwYgG",
+                          "name": "Enabled setting",
+                          "width": "fill_container",
+                          "height": 39,
+                          "variant": {
+                            "Lifecycle": "Existing account"
+                          },
+                          "descendants": {
+                            "VeYp6": {
+                              "name": "Enable Studio switch"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "rectangle",
+                  "id": "OWHwf",
+                  "name": "Account divider",
+                  "fill": "$quorgi-section-divider",
+                  "width": "fill_container",
+                  "height": 1
+                },
+                {
+                  "type": "frame",
+                  "id": "WOsgh",
+                  "name": "Credential section",
+                  "width": "fill_container",
+                  "gap": 24,
+                  "children": [
+                    {
+                      "id": "yMeDN",
+                      "type": "ref",
+                      "ref": "uNg8s",
+                      "name": "Credential index",
+                      "width": 184,
+                      "gap": 4,
+                      "padding": [
+                        9,
+                        0,
+                        0,
+                        0
+                      ],
+                      "descendants": {
+                        "pQIcH": {
+                          "name": "Section heading",
+                          "content": "Credential"
+                        },
+                        "GCU2E": {
+                          "enabled": false
+                        }
+                      }
+                    },
+                    {
+                      "type": "frame",
+                      "id": "vaKtJ",
+                      "name": "Credential contents",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "VVUzx",
+                          "type": "ref",
+                          "ref": "BlKWh",
+                          "name": "Credential file settings",
+                          "width": "fill_container",
+                          "descendants": {
+                            "mTPPn": {
+                              "name": "Source setting"
+                            },
+                            "Iqx4g/PhcKw": {
+                              "content": "No credential"
+                            },
+                            "b4iQ6O": {
+                              "name": "File setting"
+                            },
+                            "KkcGL": {
+                              "enabled": false,
+                              "name": "File label"
+                            },
+                            "R1PKrA": {
+                              "enabled": false,
+                              "name": "File input"
+                            },
+                            "uP82J": {
+                              "enabled": false,
+                              "name": "Browse… action"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "rectangle",
+                  "id": "cIXMG",
+                  "name": "Credential divider",
+                  "fill": "$quorgi-section-divider",
+                  "width": "fill_container",
+                  "height": 1
+                },
+                {
+                  "id": "y6tuQ",
+                  "type": "ref",
+                  "ref": "r9syK",
+                  "name": "Advanced settings disclosure",
+                  "context": "Collapsed by default. Expand to reveal full Connection rows and the original footer. Provider values stay unchanged.",
+                  "width": "fill_container",
+                  "variant": {
+                    "Expanded": "true"
+                  },
+                  "descendants": {
+                    "vr34g": {
+                      "content": "Advanced settings"
+                    }
+                  }
+                },
+                {
+                  "type": "frame",
+                  "id": "h2mFDN",
+                  "name": "Advanced settings content",
+                  "context": "Shown only while Advanced settings is expanded. Restore the full two-column Connection section. Existing-account removal is at the original footer right edge.",
+                  "width": "fill_container",
+                  "layout": "vertical",
+                  "gap": 13,
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "VVvQ9",
+                      "name": "Connection section",
+                      "context": "Optional provider endpoint fields. Visible only while the Advanced settings disclosure is expanded.",
+                      "width": "fill_container",
+                      "gap": 24,
+                      "children": [
+                        {
+                          "id": "wKNW6",
+                          "type": "ref",
+                          "ref": "uNg8s",
+                          "name": "Connection index",
+                          "enabled": true,
+                          "width": 184,
+                          "gap": 4,
+                          "padding": [
+                            9,
+                            0,
+                            0,
+                            0
+                          ],
+                          "descendants": {
+                            "pQIcH": {
+                              "name": "Section heading",
+                              "content": "Connection"
+                            },
+                            "GCU2E": {
+                              "enabled": false
+                            }
+                          }
+                        },
+                        {
+                          "type": "frame",
+                          "id": "mt9oM",
+                          "name": "Connection contents",
+                          "width": "fill_container",
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "id": "NUbgt",
+                              "type": "ref",
+                              "ref": "gFUH3",
+                              "name": "Mode setting",
+                              "width": "fill_container",
+                              "descendants": {
+                                "G2DGM0": {
+                                  "name": "Mode setting"
+                                },
+                                "BKOm9/PhcKw": {
+                                  "content": "CLI"
+                                },
+                                "HQ5Gq": {
+                                  "name": "User ID setting"
+                                },
+                                "CQsJl": {
+                                  "enabled": false,
+                                  "name": "User ID label"
+                                },
+                                "pz1wf": {
+                                  "enabled": false,
+                                  "name": "User ID input"
+                                }
+                              }
+                            },
+                            {
+                              "id": "OdWfu",
+                              "type": "ref",
+                              "ref": "CPGJS",
+                              "name": "Base URL setting",
+                              "width": "fill_container",
+                              "descendants": {
+                                "HECsw": {
+                                  "content": "Program"
+                                },
+                                "X2k8kk": {
+                                  "enabled": false
+                                },
+                                "l5DtG/PhcKw": {
+                                  "content": "agy"
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "r2qjB",
+                      "name": "Account edit footer",
+                      "width": "fill_container",
+                      "height": 32,
+                      "gap": 16,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "i6T3X",
+                          "name": "Draft state",
+                          "fill": "#929BB7",
+                          "content": "Unsaved changes",
+                          "fontFamily": "Inter",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "frame",
+                          "id": "t87e06",
+                          "name": "Flexible space",
+                          "width": "fill_container",
+                          "height": 1
+                        },
+                        {
+                          "type": "frame",
+                          "id": "FcbLM",
+                          "name": "Remove account",
+                          "context": "action:confirm-remove. Confirm before removing; preserve the external credential source.",
+                          "height": 24,
+                          "gap": 6,
+                          "padding": [
+                            0,
+                            4
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "J01if1",
+                              "name": "Remove account label",
+                              "fill": "$quorgi-secondary-text",
+                              "content": "Remove account…",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "frame",
+          "id": "xKPbv",
+          "x": 7584,
+          "y": 1348,
+          "name": "Settings · Edit account · Antigravity · API · Advanced expanded",
+          "context": "Actual existing Studio account form with Advanced settings expanded. Default entry remains collapsed in Settings · Edit account. Connection restores the full left section index and right endpoint fields. Remove account stays at the original footer right; confirms before removal. All Settings pages open 1090 px wide with 28 px vertical outer spacing and content-fit height up to the work area and 760 px. Child path omits the Settings root. Known Accounts/Add account parents remain clickable; the final item is current. Preserve existing Back/Forward and first-run behavior. Default 1090 pt Settings content edges align with Overview at 56 pt from each window edge. Keep 28 pt top padding and 44 pt bottom padding. At 660 pt use 24 pt horizontal padding; interpolate up to 56 pt at 1090 pt. Toolbar remains unchanged.",
+          "clip": true,
+          "width": 1090,
+          "fill": "#1A1B26E6",
+          "cornerRadius": 13,
+          "stroke": "#3B4261",
+          "strokeWidth": 1,
+          "layout": "vertical",
+          "children": [
+            {
+              "id": "LimwK",
+              "type": "ref",
+              "ref": "WjnBS",
+              "name": "Unified window toolbar",
+              "width": "fill_container",
+              "height": 45
+            },
+            {
+              "type": "frame",
+              "id": "RtuDT",
+              "name": "Settings workspace",
+              "width": "fill_container",
+              "layout": "vertical",
+              "gap": 13,
+              "padding": [
+                28,
+                56,
+                44,
+                56
+              ],
+              "children": [
+                {
+                  "id": "RKuY3",
+                  "type": "ref",
+                  "ref": "lctAx",
+                  "name": "Settings breadcrumb path",
+                  "width": "fill_container",
+                  "height": 22,
+                  "variant": {
+                    "Route": "Studio"
+                  },
+                  "descendants": {
+                    "UBZxq": {
+                      "content": "Edit Antigravity"
+                    }
+                  }
+                },
+                {
+                  "type": "frame",
+                  "id": "pR9rD",
+                  "name": "Section navigation and actions",
+                  "width": "fill_container",
+                  "height": 44,
+                  "gap": 16,
+                  "alignItems": "center",
+                  "children": [
+                    {
+                      "id": "XAj7m",
+                      "type": "ref",
+                      "ref": "Z5L1B",
+                      "name": "Back to accounts",
+                      "context": "route:accounts",
+                      "width": 44,
+                      "height": 40
+                    },
+                    {
+                      "type": "text",
+                      "id": "jU1eH",
+                      "name": "Screen title",
+                      "fill": "$quorgi-primary-text",
+                      "content": "Edit Antigravity",
+                      "fontFamily": "Inter",
+                      "fontSize": 24,
+                      "fontWeight": "600",
+                      "letterSpacing": -0.6
+                    },
+                    {
+                      "type": "frame",
+                      "id": "OhbwG",
+                      "name": "Flexible space",
+                      "width": "fill_container",
+                      "height": 1
+                    },
+                    {
+                      "id": "u1YpUv",
+                      "type": "ref",
+                      "ref": "fH2Qu",
+                      "name": "Cancel action",
+                      "context": "route:accounts",
+                      "descendants": {
+                        "JJFgU": {
+                          "enabled": false
+                        },
+                        "azDnA": {
+                          "name": "Cancel action title",
+                          "fill": "$quorgi-secondary-text",
+                          "content": "Cancel",
+                          "fontWeight": "normal"
+                        }
+                      }
+                    },
+                    {
+                      "id": "woDFJ",
+                      "type": "ref",
+                      "ref": "NHPg5",
+                      "name": "Save changes action",
+                      "context": "route:accounts",
+                      "descendants": {
+                        "LiVrG": {
+                          "enabled": false
+                        },
+                        "ukQFM": {
+                          "name": "Save changes action title",
+                          "fill": "$quorgi-primary-text",
+                          "content": "Save changes",
+                          "fontWeight": "500"
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "type": "rectangle",
+                  "id": "cOocK",
+                  "name": "Title rule",
+                  "fill": "$quorgi-section-divider",
+                  "width": "fill_container",
+                  "height": 1
+                },
+                {
+                  "type": "frame",
+                  "id": "yPxjX",
+                  "name": "Account section",
+                  "width": "fill_container",
+                  "gap": 24,
+                  "children": [
+                    {
+                      "id": "RLLF6",
+                      "type": "ref",
+                      "ref": "uNg8s",
+                      "name": "Account index",
+                      "width": 184,
+                      "gap": 4,
+                      "padding": [
+                        9,
+                        0,
+                        0,
+                        0
+                      ],
+                      "descendants": {
+                        "pQIcH": {
+                          "name": "Section heading",
+                          "content": "Account"
+                        },
+                        "GCU2E": {
+                          "enabled": false
+                        }
+                      }
+                    },
+                    {
+                      "type": "frame",
+                      "id": "HNyft",
+                      "name": "Account contents",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "type": "frame",
+                          "id": "kbLB8",
+                          "name": "Account ID setting",
+                          "width": "fill_container",
+                          "height": 39,
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "Kdhph",
+                              "name": "Account ID label",
+                              "fill": "$quorgi-secondary-text",
+                              "textGrowth": "fixed-width",
+                              "width": 128,
+                              "content": "Account ID",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "uOsuN",
+                              "name": "Value",
+                              "fill": "$quorgi-primary-text",
+                              "content": "antigravity",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "o1J5f8",
+                          "name": "Display name setting",
+                          "width": "fill_container",
+                          "height": 39,
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "mG6Zf",
+                              "name": "Display name label",
+                              "fill": "$quorgi-secondary-text",
+                              "textGrowth": "fixed-width",
+                              "width": 128,
+                              "content": "Display name (optional)",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "id": "Fgs71",
+                              "type": "ref",
+                              "ref": "n7VRih",
+                              "name": "Display name input",
+                              "width": "fill_container",
+                              "stroke": "$quorgi-scale-rule",
+                              "strokeWidth": 1,
+                              "descendants": {
+                                "PhcKw": {
+                                  "fill": "$quorgi-primary-text",
+                                  "content": "Antigravity",
+                                  "fontSize": 13,
+                                  "fontFamily": "Inter"
+                                },
+                                "MpuiP": {
+                                  "enabled": false,
+                                  "icon": "chevron-down"
+                                }
+                              }
+                            }
+                          ]
+                        },
+                        {
+                          "type": "frame",
+                          "id": "jA8mZ",
+                          "name": "Provider setting",
+                          "width": "fill_container",
+                          "height": 39,
+                          "gap": 10,
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "jsQdC",
+                              "name": "Provider label",
+                              "fill": "$quorgi-secondary-text",
+                              "textGrowth": "fixed-width",
+                              "width": 128,
+                              "content": "Provider",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            },
+                            {
+                              "type": "text",
+                              "id": "y55PX",
+                              "name": "Value",
+                              "fill": "$quorgi-primary-text",
+                              "content": "Antigravity",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        },
+                        {
+                          "id": "lvwDU",
+                          "type": "ref",
+                          "ref": "CwYgG",
+                          "name": "Enabled setting",
+                          "width": "fill_container",
+                          "height": 39,
+                          "variant": {
+                            "Lifecycle": "Existing account"
+                          },
+                          "descendants": {
+                            "VeYp6": {
+                              "name": "Enable Studio switch"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "rectangle",
+                  "id": "Ozjpg",
+                  "name": "Account divider",
+                  "fill": "$quorgi-section-divider",
+                  "width": "fill_container",
+                  "height": 1
+                },
+                {
+                  "type": "frame",
+                  "id": "f7e3i",
+                  "name": "Credential section",
+                  "width": "fill_container",
+                  "gap": 24,
+                  "children": [
+                    {
+                      "id": "m1FFHc",
+                      "type": "ref",
+                      "ref": "uNg8s",
+                      "name": "Credential index",
+                      "width": 184,
+                      "gap": 4,
+                      "padding": [
+                        9,
+                        0,
+                        0,
+                        0
+                      ],
+                      "descendants": {
+                        "pQIcH": {
+                          "name": "Section heading",
+                          "content": "Credential"
+                        },
+                        "GCU2E": {
+                          "enabled": false
+                        }
+                      }
+                    },
+                    {
+                      "type": "frame",
+                      "id": "X25y2",
+                      "name": "Credential contents",
+                      "width": "fill_container",
+                      "layout": "vertical",
+                      "children": [
+                        {
+                          "id": "Q7wqG",
+                          "type": "ref",
+                          "ref": "BlKWh",
+                          "name": "Credential file settings",
+                          "width": "fill_container",
+                          "descendants": {
+                            "mTPPn": {
+                              "name": "Source setting"
+                            },
+                            "Iqx4g/PhcKw": {
+                              "content": "OS Keychain"
+                            },
+                            "b4iQ6O": {
+                              "name": "File setting"
+                            },
+                            "KkcGL": {
+                              "content": "Keychain entry",
+                              "enabled": true,
+                              "name": "File label"
+                            },
+                            "R1PKrA": {
+                              "enabled": true,
+                              "name": "File input"
+                            },
+                            "R1PKrA/PhcKw": {
+                              "content": "gemini/antigravity"
+                            },
+                            "uP82J": {
+                              "enabled": false,
+                              "name": "Browse… action"
+                            }
+                          }
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "type": "rectangle",
+                  "id": "OZCfO",
+                  "name": "Credential divider",
+                  "fill": "$quorgi-section-divider",
+                  "width": "fill_container",
+                  "height": 1
+                },
+                {
+                  "id": "RYu68",
+                  "type": "ref",
+                  "ref": "r9syK",
+                  "name": "Advanced settings disclosure",
+                  "context": "Collapsed by default. Expand to reveal full Connection rows and the original footer. Provider values stay unchanged.",
+                  "width": "fill_container",
+                  "variant": {
+                    "Expanded": "true"
+                  },
+                  "descendants": {
+                    "vr34g": {
+                      "content": "Advanced settings"
+                    }
+                  }
+                },
+                {
+                  "type": "frame",
+                  "id": "JB83l",
+                  "name": "Advanced settings content",
+                  "context": "Shown only while Advanced settings is expanded. Restore the full two-column Connection section. Existing-account removal is at the original footer right edge.",
+                  "width": "fill_container",
+                  "layout": "vertical",
+                  "gap": 13,
+                  "children": [
+                    {
+                      "type": "frame",
+                      "id": "ogPkX",
+                      "name": "Connection section",
+                      "context": "Optional provider endpoint fields. Visible only while the Advanced settings disclosure is expanded.",
+                      "width": "fill_container",
+                      "gap": 24,
+                      "children": [
+                        {
+                          "id": "S8jYtO",
+                          "type": "ref",
+                          "ref": "uNg8s",
+                          "name": "Connection index",
+                          "enabled": true,
+                          "width": 184,
+                          "gap": 4,
+                          "padding": [
+                            9,
+                            0,
+                            0,
+                            0
+                          ],
+                          "descendants": {
+                            "pQIcH": {
+                              "name": "Section heading",
+                              "content": "Connection"
+                            },
+                            "GCU2E": {
+                              "enabled": false
+                            }
+                          }
+                        },
+                        {
+                          "type": "frame",
+                          "id": "raZEr",
+                          "name": "Connection contents",
+                          "width": "fill_container",
+                          "layout": "vertical",
+                          "children": [
+                            {
+                              "id": "i39EF",
+                              "type": "ref",
+                              "ref": "gFUH3",
+                              "name": "Mode setting",
+                              "width": "fill_container",
+                              "descendants": {
+                                "G2DGM0": {
+                                  "name": "Mode setting"
+                                },
+                                "BKOm9/PhcKw": {
+                                  "content": "API"
+                                },
+                                "HQ5Gq": {
+                                  "name": "User ID setting"
+                                },
+                                "CQsJl": {
+                                  "name": "User ID label",
+                                  "enabled": false
+                                },
+                                "pz1wf": {
+                                  "name": "User ID input",
+                                  "enabled": false
+                                }
+                              }
+                            },
+                            {
+                              "id": "bPNQ7",
+                              "type": "ref",
+                              "ref": "CPGJS",
+                              "name": "Base URL setting",
+                              "width": "fill_container",
+                              "descendants": {
+                                "HECsw": {
+                                  "content": "Base URL"
+                                },
+                                "X2k8kk": {
+                                  "enabled": false
+                                },
+                                "l5DtG/PhcKw": {
+                                  "content": "https://daily-cloudcode-pa.googleapis.com"
+                                }
+                              }
+                            }
+                          ]
+                        }
+                      ]
+                    },
+                    {
+                      "type": "frame",
+                      "id": "bZmvJ",
+                      "name": "Account edit footer",
+                      "width": "fill_container",
+                      "height": 32,
+                      "gap": 16,
+                      "alignItems": "center",
+                      "children": [
+                        {
+                          "type": "text",
+                          "id": "Z8RVjh",
+                          "name": "Draft state",
+                          "fill": "#929BB7",
+                          "content": "Unsaved changes",
+                          "fontFamily": "Inter",
+                          "fontSize": 12,
+                          "fontWeight": "normal"
+                        },
+                        {
+                          "type": "frame",
+                          "id": "I8e4z",
+                          "name": "Flexible space",
+                          "width": "fill_container",
+                          "height": 1
+                        },
+                        {
+                          "type": "frame",
+                          "id": "HYXXl",
+                          "name": "Remove account",
+                          "context": "action:confirm-remove. Confirm before removing; preserve the external credential source.",
+                          "height": 24,
+                          "gap": 6,
+                          "padding": [
+                            0,
+                            4
+                          ],
+                          "alignItems": "center",
+                          "children": [
+                            {
+                              "type": "text",
+                              "id": "O64E3",
+                              "name": "Remove account label",
+                              "fill": "$quorgi-secondary-text",
+                              "content": "Remove account…",
+                              "fontFamily": "Inter",
+                              "fontSize": 13,
+                              "fontWeight": "normal"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
         }
       ]
     },
