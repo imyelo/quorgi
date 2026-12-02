@@ -39,7 +39,15 @@ The task is a script rather than a list of mise commands. It must check nine ver
 
 ### Automated desktop releases in CI
 
-When `mise run release --push` pushes a `vX.Y.Z` tag, [.github/workflows/release.yml](../.github/workflows/release.yml) verifies that the tag matches `Cargo.toml`, `packages/esm/package.json`, and `packages/desktop/mygo.json`. The workflow builds desktop packages on `macos-latest` (`darwin/universal` `.dmg`) and `ubuntu-latest` (`linux/amd64` `.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`). It then attaches the packages and `SHA256SUMS.txt` to the GitHub Release.
+When `mise run release --push` pushes a protected `vX.Y.Z` tag, [.github/workflows/release.yml](../.github/workflows/release.yml) verifies that the tag matches `Cargo.toml`, `packages/esm/package.json`, and `packages/desktop/mygo.json`. The workflow builds desktop packages on `macos-latest` (`darwin/universal` `.dmg`) and `ubuntu-latest` (`linux/amd64` `.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`). It then attaches the packages and `SHA256SUMS.txt` to the GitHub Release.
+
+Before enabling CI releases, configure these controls in the GitHub repository settings.
+
+1. Under **Rules → Rulesets**, create an active tag ruleset for `v*`. Restrict tag creation, updates and deletion. Grant bypass only to the people or automation authorized to release reviewed commits.
+2. Under **Environments**, create `macos-signing` and `homebrew-tap`. For each environment select **Selected branches and tags** and add only a **Tag** rule for `v*`. Place the Apple credentials in `macos-signing` and the tap credential in `homebrew-tap`. Move existing credentials from your credential store and remove repository-level copies and any organization-level grants to this repository. Repository-level credentials remain available to other workflows even when an environment has a secret of the same name.
+3. For a manual run select the existing protected tag as the workflow ref, for example `gh workflow run release.yml --ref v0.2.2`. The tag selects both the commit to build and the release to update. Verification stops on a branch, an unprotected tag or a version mismatch.
+
+Both build jobs run with read-only repository access. A separate macOS runner downloads the ad-hoc disk image from that run, signs the bundled CLI and app, then packages and signs the final image. When notarization is configured, it staples tickets to both the app and the image. Only the GitHub Release upload job receives repository write access.
 
 Pass `--upload-desktop` only when you want to build and attach packages from your machine, such as when signing with a local `MYGO_SIGN` Developer ID identity.
 
@@ -54,9 +62,9 @@ brew install --cask imyelo/quorgi/quorgi
 The tap is a separate repository holding one cask, `Casks/quorgi.rb`. One-time setup:
 
 1. Create the public repository `imyelo/homebrew-quorgi` with `Casks/quorgi.rb` and a README.
-2. Create a fine-grained token with `Contents: write` on that repository only, and save it as the `HOMEBREW_TAP_TOKEN` secret in this repository.
+2. Create a fine-grained token with `Contents: write` on that repository only, and save it as the `HOMEBREW_TAP_TOKEN` environment secret in `homebrew-tap`.
 
-`mise run release` needs nothing else. After `release.yml` publishes the GitHub Release, its `update-tap` job downloads `SHA256SUMS.txt`, rewrites `version` and `sha256` in the cask, and commits straight to the tap. Without `HOMEBREW_TAP_TOKEN` the job prints a notice and skips, so a release never fails on a missing tap.
+`mise run release` needs nothing else. After `release.yml` publishes the GitHub Release, its `update-tap` job takes the disk image checksum from the successful publish job, rewrites `version` and `sha256` in the cask, and commits straight to the tap. Without `HOMEBREW_TAP_TOKEN` the job prints a notice and skips, so a release never fails on a missing tap.
 
 To bump the cask by hand:
 
@@ -72,8 +80,7 @@ brew audit --cask --strict imyelo/quorgi/quorgi
 brew livecheck imyelo/quorgi/quorgi
 ```
 
-Releases are ad-hoc signed, and Homebrew 7 always marks cask downloads with `com.apple.quarantine`, so Gatekeeper can block the first launch. The cask caveats tell users to run `xattr -cr /Applications/Quorgi.app`. Signing with a Developer ID and notarizing in CI removes that step and is the right fix before the tap is advertised widely.
-
+Gatekeeper can block the first launch of ad-hoc builds. Configure Developer ID signing and notarization before distributing the cask to users.
 
 The sections below are the same sequence by hand, and the description of what the task does.
 
@@ -157,7 +164,7 @@ An API key (team key, `Developer` role) is revocable on its own, unlike the app-
 
 The difference is visible in Gatekeeper's verdict: `spctl -a -vv -t exec Quorgi.app` reports `source=Unnotarized Developer ID` until the ticket is stapled, and `accepted` after.
 
-CI signs only when these secrets are set, and otherwise builds ad-hoc exactly as before:
+Configure all three `MACOS_SIGNING_*` secrets in the `macos-signing` environment for Developer ID signing. Add all three `MACOS_NOTARY_*` secrets for notarization. With all six absent, CI publishes the original ad-hoc image. An incomplete credential group fails the release.
 
 | Secret | Contents |
 | --- | --- |
