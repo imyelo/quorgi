@@ -297,6 +297,99 @@ func TestSettingsOptionalDisplayNameRemainsAnEmptyEditableDraft(t *testing.T) {
 	}
 }
 
+func TestSettingsAntigravityDefaultsToTheCLIAndKeepsTheWireOptIn(t *testing.T) {
+	d := &desktop{}
+	d.startAccountForm(settingsAccount{Provider: "antigravity"}, false)
+	form := &d.prefs.form
+
+	if form.sourceKind != "none" {
+		t.Fatalf("Antigravity should default to no credential, got %q", form.sourceKind)
+	}
+	if form.mode != "command" {
+		t.Fatalf("Antigravity should default to command mode, got %q", form.mode)
+	}
+
+	fresh := form.currentAccount()
+	if fresh.Options["mode"] != "command" {
+		t.Fatalf("command mode was not written down: %+v", fresh.Options)
+	}
+	if _, pinned := fresh.Options["binary"]; pinned {
+		t.Fatal("an untouched account must not pin a binary path")
+	}
+	if problems := validateSettingsAccount(fresh, "", nil); len(problems) != 0 {
+		t.Fatalf("a fresh command-mode account is valid: %v", problems)
+	}
+
+	// The wire is opt-in, and it reads the Keychain token: without one the form says so
+	// before the CLI has to.
+	form.mode = "http"
+	wire := form.currentAccount()
+	if wire.Options["mode"] != "http" {
+		t.Fatalf("HTTP mode was not written down: %+v", wire.Options)
+	}
+	if problems := validateSettingsAccount(wire, "", nil); problems["credential"] == "" {
+		t.Fatal("HTTP mode without a credential must be refused in the form")
+	}
+
+	form.sourceKind = "keychain"
+	form.credentialName = "gemini/antigravity"
+	form.binary = "/opt/homebrew/bin/agy"
+	ready := form.currentAccount()
+	if problems := validateSettingsAccount(ready, "", nil); len(problems) != 0 {
+		t.Fatalf("a wired account with its token is valid: %v", problems)
+	}
+	if ready.Options["binary"] != "/opt/homebrew/bin/agy" {
+		t.Fatalf("the program path was not kept: %+v", ready.Options)
+	}
+
+	// Back to the CLI: the host stays out of the account, because nothing would read it.
+	form.mode = "command"
+	back := form.currentAccount()
+	if _, kept := back.Options["base_url"]; kept {
+		t.Fatalf("command mode kept a host it never asks: %+v", back.Options)
+	}
+}
+
+func TestSettingsAntigravityDrawsOnlyTheFieldItsModeUses(t *testing.T) {
+	d := &desktop{}
+	d.startAccountForm(settingsAccount{Provider: "antigravity"}, false)
+	command := ui.NewTesterWith(func(c *ui.Context) { applyNight(c); d.drawSettingsForm(c) }, 1090, 760, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
+	if _, found := command.AccessByRole(ui.RoleTextField, "agy command (optional)"); !found {
+		t.Fatal("command mode does not offer the program path")
+	}
+
+	d.prefs.form.mode = "http"
+	view := ui.NewTesterWith(func(c *ui.Context) { applyNight(c); d.drawSettingsForm(c) }, 1090, 760, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
+	if _, found := view.AccessByRole(ui.RoleTextField, "Service URL"); !found {
+		t.Fatal("HTTP mode does not offer its host")
+	}
+	if _, found := view.AccessByRole(ui.RoleTextField, "agy command (optional)"); found {
+		t.Fatal("HTTP mode still offers the program path, which it never runs")
+	}
+}
+
+func TestEditingALegacyAntigravityAccountStaysCommandMode(t *testing.T) {
+	original := settingsAccount{ID: "agy", Provider: "antigravity", Label: "Antigravity", Enabled: true,
+		Credential: settingsCredential{Kind: "keychain", Name: "gemini/antigravity"}}
+	d := &desktop{}
+	d.prefs.doc.Accounts = []settingsAccount{original}
+	d.startAccountForm(original, true)
+
+	if d.accountFormDirty() {
+		t.Fatal("opening an account with no mode wrote one")
+	}
+	if d.prefs.form.mode != "" {
+		t.Fatalf("an unwritten mode must stay unwritten, got %q", d.prefs.form.mode)
+	}
+	current := d.prefs.form.currentAccount()
+	if problems := validateSettingsAccount(current, original.ID, d.prefs.doc.Accounts); len(problems) != 0 {
+		t.Fatalf("a legacy account is editable: %v", problems)
+	}
+	if !reflect.DeepEqual(current, original) {
+		t.Fatalf("the draft changed the stored account: %+v", current)
+	}
+}
+
 func TestSettingsAdvancedSettingsPreservesOriginalSectionsAndFooter(t *testing.T) {
 	for _, provider := range accountSettingsProviders {
 		for _, editing := range []bool{false, true} {
@@ -311,6 +404,8 @@ func TestSettingsAdvancedSettingsPreservesOriginalSectionsAndFooter(t *testing.T
 					field = "Service URL"
 				}
 				_, visible := view.AccessByRole(ui.RoleTextField, field)
+				// NewAPI requires its host. Antigravity draws one only in HTTP mode, and a
+				// form opened without a mode is command mode.
 				if visible != (provider.id == "newapi") {
 					t.Fatal("incorrect default Connection visibility")
 				}
@@ -322,7 +417,9 @@ func TestSettingsAdvancedSettingsPreservesOriginalSectionsAndFooter(t *testing.T
 				if _, found := view.Find("Remove account…"); found {
 					t.Fatal("Remove is exposed before opening Advanced settings")
 				}
-				hasAdvanced := provider.id != "newapi" || editing
+				// A provider whose connection is always on screen has no Advanced panel of
+				// its own to open: NewAPI's host, Antigravity's mode.
+				hasAdvanced := (provider.id != "newapi" && provider.id != "antigravity") || editing
 				_, found := view.AccessByRole(ui.RoleDisclosure, "Advanced settings")
 				if found != hasAdvanced {
 					t.Fatal("empty or missing Advanced settings disclosure")
@@ -344,6 +441,11 @@ func TestSettingsAdvancedSettingsPreservesOriginalSectionsAndFooter(t *testing.T
 				}
 				if disclosures != 1 {
 					t.Fatalf("got %d disclosures, want one shared Advanced settings", disclosures)
+				}
+				if provider.id == "antigravity" {
+					// Its own section carries the mode, and the program field stands where
+					// the host would.
+					field = "agy command (optional)"
 				}
 				id, _ := view.AccessByRole(ui.RoleTextField, "Account ID")
 				connection, found := view.AccessByRole(ui.RoleTextField, field)

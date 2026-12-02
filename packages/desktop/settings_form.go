@@ -30,6 +30,7 @@ type settingsFormState struct {
 	credentialNames   map[string]string
 	baseURL           string
 	mode              string
+	binary            string
 	userID            string
 	upstream          string
 	submitted         bool
@@ -147,6 +148,9 @@ func (d *desktop) startAccountForm(account settingsAccount, editing bool) {
 		if provider.id == "newapi" && account.Options["mode"] == "" {
 			account.Options["mode"] = "account"
 		}
+		if provider.id == "antigravity" && account.Options["mode"] == "" {
+			account.Options["mode"] = "command"
+		}
 		if provider.id == "magpie" && account.Options["base_url"] == "" {
 			account.Options["base_url"] = provider.endpoint
 		}
@@ -156,7 +160,8 @@ func (d *desktop) startAccountForm(account settingsAccount, editing bool) {
 		account: account, original: copySettingsAccount(account), initialized: true, editing: editing,
 		generation: generation, sourceKind: account.Credential.Kind,
 		credentialName: account.Credential.Name, credentialNames: map[string]string{account.Credential.Kind: account.Credential.Name},
-		baseURL: account.Options["base_url"], mode: account.Options["mode"], userID: account.Options["user_id"], upstream: account.Options["upstream"],
+		baseURL: account.Options["base_url"], mode: account.Options["mode"], binary: account.Options["binary"],
+		userID: account.Options["user_id"], upstream: account.Options["upstream"],
 	}
 	d.prefs.page = "form"
 	if !d.prefs.conflict {
@@ -191,6 +196,10 @@ func (f *settingsFormState) currentAccount() settingsAccount {
 		} else {
 			delete(options, "user_id")
 		}
+	}
+	if account.Provider == "antigravity" {
+		set("mode", f.mode)
+		set("binary", f.binary)
 	}
 	if account.Provider == "magpie" {
 		set("upstream", f.upstream)
@@ -282,6 +291,14 @@ func validateSettingsAccount(account settingsAccount, editingID string, accounts
 	mode := strings.ToLower(strings.TrimSpace(account.Options["mode"]))
 	if account.Provider == "newapi" && mode != "account" && mode != "token" && !(mode == "" && editingID != "") {
 		problems["mode"] = "Choose account balance or API token quota."
+	}
+	if account.Provider == "antigravity" {
+		if mode != "command" && mode != "http" && !(mode == "" && editingID != "") {
+			problems["mode"] = "Choose command mode or HTTP mode."
+		}
+		if mode == "http" && kind == "none" {
+			problems["credential"] = "HTTP mode reads the Keychain token; choose the Keychain credential, or let quorgi run the agy CLI instead."
+		}
 	}
 	if account.Provider == "magpie" {
 		parts := strings.Split(account.Options["upstream"], "/")
@@ -421,9 +438,12 @@ func (d *desktop) drawSettingsForm(c *ui.Context) {
 					}
 				})
 			}
-			optionalConnection := known && provider.id != "newapi"
+			optionalConnection := known && provider.id != "newapi" && provider.id != "antigravity"
 			if provider.id == "newapi" {
 				settingsFormSection(c.Key("options"), "Connection", connection)
+			}
+			if provider.id == "antigravity" {
+				settingsFormSection(c.Key("quota-source"), "Quota source", func() { d.drawSettingsAntigravity(c) })
 			}
 			if provider.id == "magpie" {
 				settingsFormSection(c.Key("upstream"), "Upstream", func() { d.drawSettingsMagpie(c) })
@@ -563,6 +583,60 @@ func (d *desktop) drawSettingsNewAPI(c *ui.Context) {
 	if !strings.EqualFold(strings.TrimSpace(form.mode), "token") {
 		settingsFormField(c.Key("newapi-user-id"), "User ID (optional)", &form.userID, "", "", false)
 	}
+}
+
+// drawSettingsAntigravity asks where Antigravity's numbers come from.
+//
+// Two modes with nothing in common but the account: command mode runs the `agy` CLI,
+// which owns its own sign-in, so it needs no credential and takes an optional path to the
+// program; HTTP mode asks the AI Code service with the Keychain token and needs a host.
+// Only the field the chosen mode uses is drawn, because a Base URL in command mode is a
+// setting nothing reads.
+func (d *desktop) drawSettingsAntigravity(c *ui.Context) {
+	form := &d.prefs.form
+	provider, _ := accountSettingsDefinition(form.account.Provider)
+
+	var choices ui.SelectParts[string]
+	ui.Row(c).FillWidth().Height(39).Gap(10).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, "Mode").FontSize(13).TextColor(nightMuted).Width(128).Shrink(0)
+		choices = ui.SelectBase[string](c.Key("antigravity-mode"), &form.mode)
+		choices.Trigger.FillWidth().Grow(1).Height(30).Padding(0, 10).Radius(5).Background(nightSurface).Border(1, nightLine).Label("Antigravity mode").Error(form.errors["mode"]).Children(func() {
+			label := "Run the agy CLI"
+			if strings.EqualFold(strings.TrimSpace(form.mode), "http") {
+				label = "Ask the AI Code service"
+			} else if form.mode == "" {
+				label = "Automatic (existing configuration)"
+			}
+			ui.Text(c, label).FontSize(13).Grow(1)
+			ui.Icon(c, accountSettingsDownIcon).Size(14, 14).TextColor(nightMuted)
+		})
+	})
+	choices.Popup(func(panel ui.Element) {
+		panel.Background(nightSurface).Border(1, nightLine).Radius(5).Padding(4)
+		options := []struct{ value, label string }{
+			{"command", "Run the agy CLI"},
+			{"http", "Ask the AI Code service"},
+		}
+		if form.editing && form.original.Options["mode"] == "" {
+			options = append(options, struct{ value, label string }{"", "Automatic (existing configuration)"})
+		}
+		for _, option := range options {
+			item := choices.Item(option.value).Padding(6, 10).Label(option.label)
+			if item.Highlighted() {
+				item.Background(ui.Hex("#394B70"))
+			}
+			item.Children(func() { ui.Text(c, option.label).FontSize(13) })
+		}
+	})
+
+	if strings.EqualFold(strings.TrimSpace(form.mode), "http") {
+		settingsFormField(c.Key("antigravity-base-url"), "Service URL", &form.baseURL, provider.endpoint, form.errors["base_url"], false)
+		ui.Text(c, "The service answers only a client that names itself the agy CLI, which is why this mode is not the default.").FontSize(12).TextColor(nightMuted).MaxLines(2).Padding(2, 0, 4, 138)
+		return
+	}
+
+	settingsFormField(c.Key("antigravity-binary"), "agy command (optional)", &form.binary, "agy", "", false)
+	ui.Text(c, "Leave blank to use agy from PATH. The CLI signs itself in, so this mode needs no credential.").FontSize(12).TextColor(nightMuted).MaxLines(2).Padding(2, 0, 4, 138)
 }
 
 func (d *desktop) drawSettingsMagpie(c *ui.Context) {

@@ -44,7 +44,7 @@ var accountSettingsProviders = []accountSettingsProvider{
 	{id: "qianwen", label: "Qianwen", kinds: []string{"keychain", "file", "managed"}, keychain: "qianwen-cli/cli_credentials", endpoint: "https://cli.qianwenai.com"},
 	{id: "newapi", label: "New API", kinds: []string{"env", "secret", "file"}, environment: "RELAY_API_TOKEN"},
 	{id: "codex", label: "Codex", kinds: []string{"file"}, endpoint: "https://chatgpt.com/backend-api"},
-	{id: "antigravity", label: "Antigravity", kinds: []string{"keychain"}, keychain: "gemini/antigravity", endpoint: "https://aicode.googleapis.com"},
+	{id: "antigravity", label: "Antigravity", kinds: []string{"none", "keychain"}, keychain: "gemini/antigravity", endpoint: "https://daily-cloudcode-pa.googleapis.com"},
 	{id: "pen", label: "Pen", kinds: []string{"file"}, endpoint: "https://api.pen.dev"},
 	{id: "magpie", label: "Magpie", kinds: []string{"none"}, endpoint: "http://127.0.0.1:3425"},
 }
@@ -173,6 +173,9 @@ func settingsCandidateDetail(candidate settingsCandidate) string {
 				url = "http://127.0.0.1:3425"
 			}
 			return url
+		}
+		if candidate.Provider == "antigravity" {
+			return "Runs the agy CLI"
 		}
 		return candidate.Source
 	}
