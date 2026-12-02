@@ -406,44 +406,80 @@ publish_npm() {
   fi
 }
 
-build_desktop() {
-  local -a flags=()
-  note "building desktop packages for $desktop_platform"
-  flags=(-platform "$desktop_platform")
-  if [ -n "${MYGO_SIGN:-}" ]; then
-    flags+=(-sign "$MYGO_SIGN")
+desktop_dmg() {
+  local target="$1" version="$2" suffix=""
+  if [ "$target" != darwin/universal ]; then
+    suffix="-${target#darwin/}"
   fi
-  QUORGI_DESKTOP_PLATFORMS="$desktop_platform" go -C "$desktop_dir" tool mygo build "${flags[@]}"
-  note "desktop artifacts written under $desktop_out/"
+  printf '%s/%s/quorgi-%s%s.dmg\n' "$desktop_out" "${target/\//-}" "$version" "$suffix"
 }
 
+build_desktop() (
+  local version="$1" raw target dmg sign_dir=""
+  note "building desktop packages for $desktop_platform"
+  # MyGo replaces each target directory with a fresh staging directory after a
+  # successful build. Signing starts after all requested targets have built.
+  QUORGI_DESKTOP_PLATFORMS="$desktop_platform" go -C "$desktop_dir" tool mygo build \
+    -platform "$desktop_platform" -sign - -skip-notarize || exit 1
+
+  trap '[ -z "$sign_dir" ] || rm -rf "$sign_dir"' EXIT
+  IFS=',' read -ra raw <<<"$desktop_platform"
+  for target in "${raw[@]}"; do
+    target="${target//[[:space:]]/}"
+    case "$target" in
+      darwin/*)
+        dmg=$(desktop_dmg "$target" "$version")
+        [ -f "$dmg" ] || die "missing desktop release artifact $dmg"
+        if [ -z "$sign_dir" ]; then
+          sign_dir=$(mktemp -d "$root/$desktop_out/.signing.XXXXXX")
+        fi
+        mise -E release run sign-macos "$root/$dmg" "$sign_dir/$(basename "$dmg")" || exit 1
+        mv "$sign_dir/$(basename "$dmg")" "$dmg" || exit 1
+        ;;
+    esac
+  done
+  collect_desktop_artifacts "$version" >/dev/null || exit 1
+  note "desktop artifacts written under $desktop_out/"
+)
+
 collect_desktop_artifacts() {
-  local raw target dir file
+  local version="$1" raw target dir file
   local -a found=()
 
   IFS=',' read -ra raw <<<"$desktop_platform"
   for target in "${raw[@]}"; do
     target="${target//[[:space:]]/}"
     dir="$desktop_out/${target/\//-}"
-    [ -d "$dir" ] || continue
-    for file in "$dir"/*.dmg "$dir"/*.tar.gz "$dir"/*.deb "$dir"/*.rpm "$dir"/install.sh "$dir"/PKGBUILD; do
-      if [ -f "$file" ]; then
+    case "$target" in
+      darwin/*)
+        file=$(desktop_dmg "$target" "$version")
+        [ -f "$file" ] || die "missing desktop release artifact $file"
         found+=("$file")
-      fi
-    done
+        ;;
+      linux/*)
+        [ -d "$dir" ] || die "missing desktop release directory $dir"
+        for file in "$dir"/*.tar.gz "$dir"/*.deb "$dir"/*.rpm "$dir"/install.sh "$dir"/PKGBUILD; do
+          if [ -f "$file" ]; then
+            found+=("$file")
+          fi
+        done
+        ;;
+    esac
   done
 
+  [ "${#found[@]}" -gt 0 ] || die "no desktop release artifacts found under $desktop_out/"
   printf '%s\n' "${found[@]}"
 }
 
 upload_desktop_release() {
   local version="$1" tag="v$1"
   local -a artifacts=() upload_files=()
-  local stage_dir
+  local stage_dir artifact_list
 
+  artifact_list=$(collect_desktop_artifacts "$version") || return 1
   while IFS= read -r line; do
     [ -n "$line" ] && artifacts+=("$line")
-  done < <(collect_desktop_artifacts)
+  done <<<"$artifact_list"
 
   [ "${#artifacts[@]}" -gt 0 ] || die "no desktop release artifacts found under $desktop_out/"
 
@@ -580,7 +616,7 @@ if [ "$skip_npm" = 0 ]; then
 fi
 
 if [ "$skip_desktop" = 0 ]; then
-  build_desktop
+  build_desktop "$version"
 fi
 
 tag_release "$version"

@@ -49,7 +49,7 @@ Before enabling CI releases, configure these controls in the GitHub repository s
 
 Both build jobs run with read-only repository access. A separate macOS runner downloads the ad-hoc disk image from that run, signs the bundled CLI and app, then packages and signs the final image. When notarization is configured, it staples tickets to both the app and the image. Only the GitHub Release upload job receives repository write access.
 
-Pass `--upload-desktop` only when you want to build and attach packages from your machine, such as when signing with a local `MYGO_SIGN` Developer ID identity.
+For a manual desktop release, `mise run release --desktop-only --upload-desktop` builds the selected targets. For each macOS target it signs the finished DMG with the mise release environment and local keychain, completing any configured notarization before computing `SHA256SUMS.txt` and uploading. Use `--desktop-platform darwin/universal` for the universal image used by the Homebrew cask.
 
 ### Homebrew tap
 
@@ -122,29 +122,22 @@ QUORGI_DESKTOP_PLATFORMS=darwin/universal go -C packages/desktop tool mygo build
 
 Outputs are written under `target/desktop/<os>-<arch>/`:
 
-- **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`, or `quorgi-<version>.dmg` for `darwin/universal`. `macos.signingIdentity` in `mygo.json` signs with the Developer ID; pass `-sign -` for an ad-hoc build and `-skip-notarize` when no notarization profile exists.
+- **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`, or `quorgi-<version>.dmg` for `darwin/universal`. Direct MyGo builds use ad-hoc signing. The release task signs the DMG separately.
 - **Linux**: `quorgi` executable, `quorgi.desktop`, `quorgi.png`, `quorgi-<version>-linux-<arch>.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`.
 
 ### Signing and notarization
 
-`packages/desktop/mygo.json` carries the macOS signing configuration:
+The `[env]` table in [mise.release.toml](../mise.release.toml) defines two public release settings. `QUORGI_MACOS_SIGNING_IDENTITY` selects the Developer ID Application certificate, and `QUORGI_MACOS_NOTARY_PROFILE` names the keychain entry used by Apple’s notary service. CI reads these two literal strings from the tagged commit. On your Mac, mise loads them when you select the `release` environment.
 
-```json
-"macos": {
-  "signingIdentity": "Developer ID Application: huang zeyu (SW8763W42X)",
-  "notarize": { "keychainProfile": "quorgi-notary" }
-}
-```
+To use a different identity or profile on one machine, override the corresponding setting under `[env]` in the untracked `mise.release.local.toml`. An empty local profile selects signing without notarization. Keep the certificate's private key and the notarization credentials in Keychain. List available signing identities with `security find-identity -v -p codesigning`.
 
-A local `mygo build` then signs the app, the bundled `bin/quorgi`, and the DMG with the Developer ID, submits the app and the image to Apple's notary service, and staples both tickets. It needs two things on the machine:
-
-1. The **Developer ID Application** certificate in the login keychain (`security find-identity -v -p codesigning` lists it).
-2. Notarization credentials stored once per machine, from an App Store Connect API key:
+Set `KEY_ID` and `ISSUER_ID` to your App Store Connect key and issuer IDs. Store notarization credentials once under the effective profile name:
 
 ```bash
-xcrun notarytool store-credentials quorgi-notary \
-  --key ~/private_keys/AuthKey_XXXXXXXXXX.p8 \
-  --key-id XXXXXXXXXX --issuer <issuer-uuid>
+profile=$(mise -E release exec -- printenv QUORGI_MACOS_NOTARY_PROFILE)
+xcrun notarytool store-credentials "$profile" \
+  --key "$HOME/private_keys/AuthKey_${KEY_ID}.p8" \
+  --key-id "$KEY_ID" --issuer "$ISSUER_ID"
 ```
 
 An API key (team key, `Developer` role) is revocable on its own, unlike the app-specific password of an Apple ID, which also unlocks iCloud and mail for that account. Download the `.p8` once from App Store Connect, keep it out of the repository, and delete local copies after storing the profile.
@@ -156,22 +149,21 @@ The difference is visible in Gatekeeper's verdict: `spctl -a -vv -t exec Quorgi.
 With the Developer ID identity and notary profile set up as above, run:
 
 ```sh
-mise run sign-macos target/desktop/darwin-universal/quorgi-0.2.2.dmg
+mise -E release run sign-macos target/desktop/darwin-universal/quorgi-0.2.2.dmg
 ```
 
-The task uses the identity and profile from `packages/desktop/mygo.json` and your local keychain. It signs the bundled CLI and app, notarizes and staples the app, then signs, notarizes and staples the new DMG. It saves the result in `signed/` beside the input, with the original filename. An existing output file stops the task. To select another destination, pass its path as the second argument. Use `--skip-notarize` for a signing-only run or `MYGO_SIGN` to select another signing identity.
+It signs the bundled CLI and app, notarizes and staples the app, then signs, notarizes and staples the new DMG. It saves the result in `signed/` beside the input, with the original filename. An existing output file stops the task. To select another destination, pass its path as the second argument. Use `--skip-notarize` to skip notarization for one run.
 
 For a manual release, upload the finished DMG under its release filename. Run `shasum -a 256` on that DMG and update its entry in the release's `SHA256SUMS.txt` before updating the Homebrew cask.
 
 #### CI signing credentials
 
-Configure all three `MACOS_SIGNING_*` secrets in the `macos-signing` environment for Developer ID signing. Add all three `MACOS_NOTARY_*` secrets for notarization. With all six absent, CI publishes the original ad-hoc image. An incomplete credential group fails the release.
+Configure the signing certificate and password in the `macos-signing` environment for Developer ID signing. Add all three `MACOS_NOTARY_*` secrets for notarization. With all five secrets absent, CI publishes the original ad-hoc image. An incomplete credential group fails the release.
 
 | Secret | Contents |
 | --- | --- |
 | `MACOS_SIGNING_CERTIFICATE` | base64 of the exported `.p12` Developer ID certificate |
 | `MACOS_SIGNING_PASSWORD` | password of that `.p12` |
-| `MACOS_SIGNING_IDENTITY` | `Developer ID Application: <name> (<team>)` |
 | `MACOS_NOTARY_KEY` | base64 of the `AuthKey_<key-id>.p8` App Store Connect API key |
 | `MACOS_NOTARY_KEY_ID` | key ID of that API key (10 characters) |
 | `MACOS_NOTARY_ISSUER` | issuer UUID shown above the key list in App Store Connect |

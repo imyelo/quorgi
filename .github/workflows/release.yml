@@ -20,6 +20,9 @@ jobs:
   verify:
     name: verify manifests
     runs-on: ubuntu-latest
+    outputs:
+      signing-identity: ${{ steps.signing-config.outputs.signing-identity }}
+      notary-profile: ${{ steps.signing-config.outputs.notary-profile }}
     steps:
       - name: Require a protected version tag
         shell: bash
@@ -48,6 +51,29 @@ jobs:
           desktop = json.loads(Path("packages/desktop/mygo.json").read_text())
           if any(manifest["version"] != version for manifest in (cargo, esm, desktop)):
               raise SystemExit("The release tag must match all three manifest versions.")
+
+      - name: Read public signing configuration
+        id: signing-config
+        shell: python
+        run: |
+          import os
+          import tomllib
+          from pathlib import Path
+
+          config = tomllib.loads(Path("mise.release.toml").read_text())["env"]
+          names = {
+              "signing-identity": "QUORGI_MACOS_SIGNING_IDENTITY",
+              "notary-profile": "QUORGI_MACOS_NOTARY_PROFILE",
+          }
+          outputs = {}
+          for output, name in names.items():
+              value = config.get(name)
+              if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
+                  raise SystemExit(f"{name} must be a single-line literal string.")
+              outputs[output] = value
+          with open(os.environ["GITHUB_OUTPUT"], "a") as destination:
+              for output, value in outputs.items():
+                  destination.write(f"{output}={value}\n")
 
   build-macos:
     name: build desktop (macOS universal)
@@ -88,7 +114,7 @@ jobs:
 
   sign-macos:
     name: sign macOS desktop package
-    needs: build-macos
+    needs: [verify, build-macos]
     runs-on: macos-latest
     environment: macos-signing
     outputs:
@@ -112,7 +138,8 @@ jobs:
         env:
           SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
           SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
-          SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          QUORGI_MACOS_SIGNING_IDENTITY: ${{ needs.verify.outputs.signing-identity }}
+          QUORGI_MACOS_NOTARY_PROFILE: ${{ needs.verify.outputs.notary-profile }}
           NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
           NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}

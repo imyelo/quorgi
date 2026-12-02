@@ -1,0 +1,3 @@
+[env]
+QUORGI_MACOS_SIGNING_IDENTITY = "Developer ID Application: huang zeyu (SW8763W42X)"
+QUORGI_MACOS_NOTARY_PROFILE = "quorgi-notary"

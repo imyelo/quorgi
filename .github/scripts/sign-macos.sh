@@ -17,20 +17,23 @@ output=$2
 
 SIGNING_CERTIFICATE=${SIGNING_CERTIFICATE:-}
 SIGNING_PASSWORD=${SIGNING_PASSWORD:-}
-SIGNING_IDENTITY=${SIGNING_IDENTITY:-}
+QUORGI_MACOS_SIGNING_IDENTITY=${QUORGI_MACOS_SIGNING_IDENTITY:-}
+QUORGI_MACOS_NOTARY_PROFILE=${QUORGI_MACOS_NOTARY_PROFILE:-}
 NOTARY_KEY=${NOTARY_KEY:-}
 NOTARY_KEY_ID=${NOTARY_KEY_ID:-}
 NOTARY_ISSUER=${NOTARY_ISSUER:-}
-export -n SIGNING_CERTIFICATE SIGNING_PASSWORD SIGNING_IDENTITY NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER
+export -n SIGNING_CERTIFICATE SIGNING_PASSWORD QUORGI_MACOS_SIGNING_IDENTITY QUORGI_MACOS_NOTARY_PROFILE NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER
 
-if [[ -z "$SIGNING_CERTIFICATE" && -z "$SIGNING_PASSWORD" && -z "$SIGNING_IDENTITY" ]]; then
+if [[ -z "$SIGNING_CERTIFICATE" && -z "$SIGNING_PASSWORD" ]]; then
   [[ -z "$NOTARY_KEY$NOTARY_KEY_ID$NOTARY_ISSUER" ]] || fail 'Notarization requires signing credentials.'
   /bin/cp "$input" "$output"
   exit 0
 fi
-[[ -n "$SIGNING_CERTIFICATE" && -n "$SIGNING_PASSWORD" && -n "$SIGNING_IDENTITY" ]] || fail 'All three signing credentials are required.'
+[[ -n "$SIGNING_CERTIFICATE" && -n "$SIGNING_PASSWORD" ]] || fail 'Both signing certificate and password are required.'
+[[ "$QUORGI_MACOS_SIGNING_IDENTITY" =~ [^[:space:]] && "$QUORGI_MACOS_SIGNING_IDENTITY" != -* ]] || fail 'A Developer ID Application signing identity is required.'
 if [[ -n "$NOTARY_KEY$NOTARY_KEY_ID$NOTARY_ISSUER" ]]; then
   [[ -n "$NOTARY_KEY" && -n "$NOTARY_KEY_ID" && -n "$NOTARY_ISSUER" ]] || fail 'All three notarization credentials are required.'
+  [[ "$QUORGI_MACOS_NOTARY_PROFILE" =~ [^[:space:]] && "$QUORGI_MACOS_NOTARY_PROFILE" != -* ]] || fail 'A notarization profile is required.'
 fi
 
 work=$(/usr/bin/mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/quorgi-sign.XXXXXX")
@@ -56,11 +59,11 @@ unset SIGNING_CERTIFICATE SIGNING_PASSWORD
 profile=""
 if [[ -n "$NOTARY_KEY" ]]; then
   printf '%s' "$NOTARY_KEY" | /usr/bin/base64 --decode > "$work/notary.p8"
-  /usr/bin/xcrun notarytool store-credentials quorgi-notary --keychain "$keychain" \
+  /usr/bin/xcrun notarytool store-credentials "$QUORGI_MACOS_NOTARY_PROFILE" --keychain "$keychain" \
     --key "$work/notary.p8" --key-id "$NOTARY_KEY_ID" --issuer "$NOTARY_ISSUER" >/dev/null
   /bin/rm -f "$work/notary.p8"
-  profile=quorgi-notary
+  profile=$QUORGI_MACOS_NOTARY_PROFILE
 fi
 unset NOTARY_KEY NOTARY_KEY_ID NOTARY_ISSUER
 
-/bin/bash scripts/sign-macos.sh "$input" "$output" "$SIGNING_IDENTITY" "$profile" "$keychain"
+/bin/bash scripts/sign-macos.sh "$input" "$output" "$QUORGI_MACOS_SIGNING_IDENTITY" "$profile" "$keychain"
