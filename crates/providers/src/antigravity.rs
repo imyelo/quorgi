@@ -27,16 +27,17 @@
 //!   ```text
 //!   POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary
 //!   Authorization: Bearer <the CLI's OAuth token>
-//!   User-Agent: antigravity/cli/…
+//!   User-Agent: quorgi/…
 //!   {"project":"aicode-consumers"}
 //!   ```
 //!
 //!   The endpoint is the one the CLI's panel is built from, but it answers only a client
-//!   that names itself the CLI: with any other `User-Agent` it refuses with `403` and a
-//!   licence message. Sending the CLI's name is an impersonation quorgi would rather not
-//!   make; it is kept as an opt-in second mode, and `.scratch/antigravity-provider/`
-//!   records the upstream request for a licence that would remove it. A person who turns
-//!   this mode on has decided the trade for themselves.
+//!   that names itself the CLI: with any other `User-Agent` — this build's own included —
+//!   it refuses with `403` and a licence message. quorgi sends its own name and takes
+//!   that refusal rather than borrow the vendor's. The mode stays opt-in and is kept for
+//!   the day the vendor licenses a third-party client, or for an installation it already
+//!   allows; `.scratch/antigravity-provider/` records the upstream request. CLI mode is
+//!   the mode whose numbers arrive today.
 //!
 //! # What becomes a window
 //!
@@ -99,8 +100,8 @@
 //! were committed, so the fixtures keep the shape and none of one account's live state;
 //! `meta.toml` states exactly what moved. The conditions of ADR-0013 hold for the wire —
 //! JSON, a stored read-only credential, and failure as a status — and the follow-up in
-//! `.scratch/` asks the vendor for a licence that would let a client ask without
-//! borrowing its name.
+//! `.scratch/` asks the vendor for a licence that would let a third-party client ask at
+//! all.
 
 use std::collections::HashSet;
 
@@ -182,13 +183,6 @@ const DISABLE_AUTO_UPDATE: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"
 /// server before it answers — so the deadline is well above that and well below the
 /// minute its own signed-out wait would take.
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
-
-/// The name this client sends in API mode.
-///
-/// The service routes on it: the CLI's own product name opens the consumer report, and
-/// anything else is refused. Borrowed, not owned — see the module note.
-const CLI_USER_AGENT: &str =
-    "antigravity/cli/1.5.20 (aidev_client; os_type=darwin; arch=arm64; auth_method=consumer)";
 
 /// Where the CLI's log may go without leaving a file behind.
 #[cfg(windows)]
@@ -343,7 +337,7 @@ fn from_http(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        .header("User-Agent", CLI_USER_AGENT);
+        .header("User-Agent", USER_AGENT);
 
     let response = match ctx.http.execute(&request) {
         Ok(response) => response,
@@ -639,7 +633,8 @@ fn plan_name(ctx: &FetchContext<'_>) -> Option<String> {
 /// What a non-2xx answer means, and the short redacted snippet that explains it.
 fn provider_failure(status: u16, body: &[u8], redactor: &Redactor) -> Failure {
     // 403 is left ungrouped: the service uses it for a refused token, an account without
-    // the licence, and a client whose `User-Agent` it does not recognise.
+    // the licence, and a client whose `User-Agent` it does not recognise — which, since
+    // API mode sends quorgi's own name, is this mode's answer until a licence exists.
     let kind = classify_status(status, false);
     let message = refusal_message(kind, SUBJECT, &status_location(status, None));
 

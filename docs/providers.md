@@ -108,6 +108,6 @@ Two modes, chosen by `options.mode`. Nothing is inferred from the credential.
 - **API mode** (`options.mode = "api"`). Asks the AI Code service directly with the CLI's stored OAuth token.
   - **Credential.** `keychain` with name `gemini/antigravity`.
   - **Options.** Accepts `base_url` (default `https://daily-cloudcode-pa.googleapis.com`).
-  - **Caveat.** The service only answers a client that names itself the CLI, so this mode sends `agy`'s `User-Agent`. That impersonation is an opt-in trade, and `.scratch/antigravity-provider/issues/01-ask-agy-for-a-license.md` records the upstream request for a licence that would remove it.
+  - **Caveat.** The service answers only a client that names itself the CLI, so a request carrying quorgi's own `User-Agent` is refused with `403` and a licence message. quorgi does not borrow the vendor's name: this mode answers only once the vendor licenses a third-party client. `.scratch/antigravity-provider/issues/01-ask-agy-for-a-license.md` records that request, and CLI mode is the mode that works today.
 - **Discovery.** Reports one `none` candidate, already in CLI mode, when `~/.gemini/antigravity-cli` exists.
 - **Validation.** `options.mode` is the switch and nothing infers it from the credential (the same rule `newapi` follows). `settings apply` refuses a spelling that is neither `cli` nor `api`, and `doctor` reports the mode as `account.antigravity_mode`, including an `api` account that names no credential.

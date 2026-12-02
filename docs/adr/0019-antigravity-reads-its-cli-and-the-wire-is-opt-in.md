@@ -82,3 +82,7 @@ seconds of starting a language server.
   program `options.binary` names, and has no host to point anywhere.
 - ADR-0018's decision is superseded for the transport; its finding that the numbers live
   in the AI Code service, and that the credential is read-only, still stands.
+
+Later note (ADR-0020): API mode no longer sends the CLI's `User-Agent`. It sends the build's
+own `quorgi/<version>` and is refused with `403` until the vendor licenses a third-party
+client; CLI mode remains the mode that answers. The rest of this ADR stands.

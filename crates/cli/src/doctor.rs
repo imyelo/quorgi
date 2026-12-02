@@ -1061,7 +1061,9 @@ fn antigravity_mode_check(account: &Account) -> Option<Check> {
             } else {
                 Check::ok(
                     "account.antigravity_mode",
-                    format!("{selector}: asks the service with the stored token"),
+                    format!(
+                        "{selector}: asks the service with the stored token; the service refuses a client that does not name itself the CLI, so CLI mode is the mode that answers until a licence exists"
+                    ),
                 )
             }
         }

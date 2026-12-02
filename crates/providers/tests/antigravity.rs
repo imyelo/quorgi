@@ -285,6 +285,13 @@ fn the_recorded_capture_becomes_four_windows_and_a_plan() {
         requests[0].header_value("Authorization"),
         Some(format!("Bearer {TOKEN}").as_str())
     );
+    assert!(
+        requests[0]
+            .header_value("User-Agent")
+            .is_some_and(|value| value.starts_with("quorgi/")),
+        "API mode names this client, never the CLI: {:?}",
+        requests[0].header_value("User-Agent")
+    );
     assert_eq!(requests[1].method, HttpMethod::Get);
     assert_eq!(
         requests[1].url,
