@@ -53,9 +53,10 @@
 //! Remaining`, so the name is built from the provider's own id prefix and the span:
 //! `Gemini · 7d` and `3P · 5h`. `3P` is the provider's word for its third-party models
 //! (Claude and GPT), kept rather than expanded to a label the data does not state. The
-//! span comes from the `window` label (`weekly` is seven days, `5h` is five hours)
-//! through the shared duration name; a label this build does not know keeps its own text
-//! rather than a guessed length.
+//! span comes from the `window` label through the shared duration name: `weekly` is
+//! seven days, and a number with a unit (`5h`, `90m`, `2d`) states its own length. A
+//! label that does neither — `monthly`, whose length is a calendar fact — keeps its own
+//! text rather than a guessed one, sorts last in its family, and is never promoted.
 //!
 //! A third-party bucket may state no reset. Command mode reports that as the zero
 //! instant, which is how a person would read `1970-01-01T00:00:00Z` in a countdown;
@@ -156,6 +157,9 @@ const FIVE_HOURS_SECS: u64 = 18_000;
 
 /// The weekly bucket's span, in seconds.
 const WEEK_SECS: u64 = 604_800;
+
+/// The daily bucket's span, in seconds, for a label this build has not seen yet.
+const DAY_SECS: u64 = 86_400;
 
 /// The project the consumer service meters. The CLI asks under this one name, and any
 /// other value reads a different scope.
@@ -559,16 +563,49 @@ fn group_token(key: &str) -> Option<String> {
     Some(token)
 }
 
-/// The span a provider label names, when this build knows it.
+/// The span a provider label names, when the label states one.
 ///
-/// The two labels the panel uses are `weekly` and `5h`; anything else states no length
-/// rather than a guessed one.
+/// The wire states a label, never a length, so the label has to be read. Two forms are
+/// understood, and the second is the one that keeps this from being a closed list:
+///
+/// - the panel's own words: `weekly`, and the spellings the five-hour window has been
+///   seen under;
+/// - a number with a unit — `5h`, `90m`, `2d`, `3w` — which states its own length, so a
+///   provider that moves from a five-hour to a three-hour window is read without this
+///   build changing.
+///
+/// A label in neither form states no length, and none is invented. `monthly` is the case
+/// that matters: a calendar month has no fixed number of seconds, and a guess would put a
+/// wrong countdown on the ledger. Such a window keeps its label as its name, sorts last
+/// in its family, and never becomes the primary — all of which say "unknown", rather than
+/// saying something false.
 fn duration_of(label: &str) -> Option<u64> {
-    match label.trim().to_ascii_lowercase().as_str() {
-        "weekly" | "week" => Some(WEEK_SECS),
-        "5h" | "five-hour" | "five hour" => Some(FIVE_HOURS_SECS),
-        _ => None,
+    let label = label.trim().to_ascii_lowercase();
+
+    match label.as_str() {
+        "weekly" | "week" => return Some(WEEK_SECS),
+        "daily" | "day" => return Some(DAY_SECS),
+        "five-hour" | "five hour" | "5-hour" => return Some(FIVE_HOURS_SECS),
+        _ => {}
     }
+
+    // Units go longest-first so a suffix cannot be read as a shorter one by accident.
+    for (unit, seconds) in [
+        ("w", WEEK_SECS),
+        ("d", DAY_SECS),
+        ("h", 3_600),
+        ("m", 60),
+        ("s", 1),
+    ] {
+        if let Some(count) = label.strip_suffix(unit) {
+            let Ok(count) = count.trim().parse::<u64>() else {
+                return None;
+            };
+            return count.checked_mul(seconds).filter(|span| *span > 0);
+        }
+    }
+
+    None
 }
 
 /// The plan the account is on, or `None` when there is no token or the call did not
@@ -743,10 +780,26 @@ mod tests {
     }
 
     #[test]
-    fn only_the_stated_spans_become_seconds() {
+    fn a_label_states_its_own_length_when_it_can() {
+        // The panel's words.
         assert_eq!(duration_of("weekly"), Some(604_800));
+        assert_eq!(duration_of(" Daily "), Some(86_400));
+        assert_eq!(duration_of("five-hour"), Some(18_000));
+
+        // A number with a unit: the form that keeps an unseen window readable.
         assert_eq!(duration_of("5h"), Some(18_000));
+        assert_eq!(duration_of("3h"), Some(10_800), "a new short window");
+        assert_eq!(duration_of("90m"), Some(5_400));
+        assert_eq!(duration_of("2d"), Some(172_800));
+        assert_eq!(duration_of("3w"), Some(1_814_400));
+
+        // Nothing a person could not call a length. `monthly` is a calendar fact, and
+        // an empty, misspelt or overflowed count invents nothing.
         assert_eq!(duration_of("monthly"), None);
+        assert_eq!(duration_of("h"), None);
+        assert_eq!(duration_of("5 hours"), None);
+        assert_eq!(duration_of("99999999999999999999h"), None);
+        assert_eq!(duration_of("0h"), None);
     }
 
     #[test]

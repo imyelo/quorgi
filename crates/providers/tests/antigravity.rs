@@ -583,13 +583,14 @@ fn an_unknown_span_keeps_its_own_text_and_states_no_length() {
 // ANT-17b
 #[test]
 fn a_family_reads_shortest_first_and_an_unknown_span_sorts_last() {
-    /// Synthetic: one family whose weekly bucket arrives above its five-hour one, with a
-    /// span this build cannot name in between.
+    /// Synthetic: one family whose weekly bucket arrives above a new three-hour one, with
+    /// a span that is a calendar fact rather than a length in between.
     const ORDERED: &str = r#"{
         "groups": [
             {"displayName":"Gemini Models","buckets":[
                 {"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.9},
                 {"bucketId":"gemini-monthly","window":"monthly","remainingFraction":0.5},
+                {"bucketId":"gemini-3h","window":"3h","remainingFraction":0.7},
                 {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.8}
             ]}
         ]
@@ -602,8 +603,24 @@ fn a_family_reads_shortest_first_and_an_unknown_span_sorts_last() {
 
     assert_eq!(
         ids(&snapshot),
-        ["gemini-5h", "gemini-weekly", "gemini-monthly"],
-        "the short window leads, and an unknown span does not pretend to be short"
+        ["gemini-3h", "gemini-5h", "gemini-weekly", "gemini-monthly"],
+        "a numeric label states its own length; a calendar one states none and sorts last"
+    );
+
+    let names: Vec<&str> = snapshot
+        .windows
+        .iter()
+        .map(|window| window.name.as_str())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Gemini · 3h",
+            "Gemini · 5h",
+            "Gemini · 7d",
+            "Gemini · monthly"
+        ],
+        "a window this build cannot measure keeps the provider's own word"
     );
 }
 
