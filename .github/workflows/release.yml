@@ -169,8 +169,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    outputs:
-      dmg-sha256: ${{ steps.checksums.outputs.dmg-sha256 }}
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -185,7 +183,6 @@ jobs:
           path: linux
 
       - name: Collect release files and compute checksums
-        id: checksums
         shell: bash
         run: |
           dmg="quorgi-${GITHUB_REF_NAME#v}.dmg"
@@ -199,7 +196,6 @@ jobs:
           cp -- "${linux_files[@]}" dist-release/
           cd dist-release
           sha256sum -- * > SHA256SUMS.txt
-          awk -v f="$dmg" '$2 == f { print "dmg-sha256=" $1 }' SHA256SUMS.txt >> "$GITHUB_OUTPUT"
 
       - name: Upload to GitHub Release
         env:
@@ -211,59 +207,3 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" dist-release/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
           fi
-
-  update-tap:
-    name: update Homebrew tap
-    needs: publish
-    runs-on: ubuntu-latest
-    permissions: {}
-    environment: homebrew-tap
-    steps:
-      - name: Bump the cask in imyelo/homebrew-quorgi
-        env:
-          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          DMG_SHA256: ${{ needs.publish.outputs.dmg-sha256 }}
-        shell: bash
-        run: |
-          export -n TAP_TOKEN
-          if [ -z "$TAP_TOKEN" ]; then
-            echo "HOMEBREW_TAP_TOKEN is not set; skipping the cask update." >&2
-            exit 0
-          fi
-          version="${GITHUB_REF_NAME#v}"
-          if [[ ! "$DMG_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
-            echo "Missing or invalid checksum for the published disk image." >&2
-            exit 1
-          fi
-
-          # Askpass reads the token from the environment without saving it in Git.
-          umask 077
-          credentials_dir="$(mktemp -d "$RUNNER_TEMP/tap-credentials.XXXXXX")"
-          trap 'rm -rf "$credentials_dir"' EXIT
-          cat > "$credentials_dir/askpass" <<'ASKPASS'
-          #!/bin/sh
-          case "$1" in
-            "Username for 'https://github.com': ") printf '%s\n' x-access-token ;;
-            "Password for 'https://x-access-token@github.com': ") printf '%s\n' "$TAP_TOKEN" ;;
-            *) exit 1 ;;
-          esac
-          ASKPASS
-          chmod 700 "$credentials_dir/askpass"
-          tap_git() {
-            LC_ALL=C GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="$credentials_dir/askpass" TAP_TOKEN="$TAP_TOKEN" \
-              git -c credential.helper= -c credential.useHttpPath=false "$@"
-          }
-          tap_git clone --depth 1 https://github.com/imyelo/homebrew-quorgi.git tap
-          sed -i -E \
-            -e "s/^  version \".*\"/  version \"${version}\"/" \
-            -e "s/^  sha256 \".*\"/  sha256 \"${DMG_SHA256}\"/" \
-            tap/Casks/quorgi.rb
-          cd tap
-          if git diff --quiet; then
-            echo "cask is already at ${version}"
-            exit 0
-          fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "quorgi ${version}"
-          tap_git push

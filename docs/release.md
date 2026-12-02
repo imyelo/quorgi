@@ -13,7 +13,7 @@ quorgi publishes one synchronized version across four distribution targets: five
 | `quorgi-cli` | crates.io | `quorgi` CLI binary |
 | `quorgi` | npm | Typed ESM wrapper spawning the CLI binary |
 | `Quorgi` | GitHub Releases (`packages/desktop`) | Native MyGo desktop app and menu bar widget bundling `quorgi` |
-| `quorgi` | Homebrew cask (`imyelo/homebrew-quorgi`) | Installs the macOS `Quorgi.app` from Releases and links its bundled CLI |
+| `quorgi` | Homebrew cask (`imyelo/homebrew-tap`) | Installs the macOS `Quorgi.app` from Releases and links its bundled CLI |
 
 `quorgi` names the Rust library crate so it matches the npm wrapper package name. Install the CLI binary as `quorgi-cli`.
 
@@ -44,7 +44,7 @@ When `mise run release --push` pushes a protected `vX.Y.Z` tag, [.github/workflo
 Before enabling CI releases, configure these controls in the GitHub repository settings.
 
 1. Under **Rules → Rulesets**, create an active tag ruleset for `v*`. Restrict tag creation, updates and deletion. Grant bypass only to the people or automation authorized to release reviewed commits.
-2. Under **Environments**, create `macos-signing` and `homebrew-tap`. For each environment select **Selected branches and tags** and add only a **Tag** rule for `v*`. Place the Apple credentials in `macos-signing` and the tap credential in `homebrew-tap`. Move existing credentials from your credential store and remove repository-level copies and any organization-level grants to this repository. Repository-level credentials remain available to other workflows even when an environment has a secret of the same name.
+2. Under **Environments**, create `macos-signing`. Select **Selected branches and tags** and add only a **Tag** rule for `v*`. Place the Apple signing and notarization credentials in this environment. Move existing credentials from your credential store and remove repository-level copies and any organization-level grants to this repository. Repository-level credentials remain available to other workflows even when an environment has a secret of the same name.
 3. For a manual run select the existing protected tag as the workflow ref, for example `gh workflow run release.yml --ref v0.2.2`. The tag selects both the commit to build and the release to update. Verification stops on a branch, an unprotected tag or a version mismatch.
 
 Both build jobs run with read-only repository access. A separate macOS runner downloads the ad-hoc disk image from that run, signs the bundled CLI and app, then packages and signs the final image. When notarization is configured, it staples tickets to both the app and the image. Only the GitHub Release upload job receives repository write access.
@@ -53,31 +53,18 @@ Pass `--upload-desktop` only when you want to build and attach packages from you
 
 ### Homebrew tap
 
-macOS users install the app from a tap, [`imyelo/homebrew-quorgi`](https://github.com/imyelo/homebrew-quorgi):
+The shared tap lives in a separate repository, `imyelo/homebrew-tap`. Use one file per macOS app under `Casks/`, starting with `Casks/quorgi.rb`.
+
+After each Quorgi release, update the cask by hand in the tap repository:
+
+1. Open the published Quorgi release and download `SHA256SUMS.txt`. Find the entry for the final universal disk image, `quorgi-<version>.dmg`.
+2. In `Casks/quorgi.rb`, set `version` to the tag without the leading `v` and `sha256` to that image's checksum. The cask URL should resolve to the DMG on the same release.
+3. Check the updated cask from the tap checkout with `brew style Casks/quorgi.rb` and `brew audit --cask --strict imyelo/tap/quorgi`, then commit the update in the tap.
+
+Once the cask is published, users can install it with:
 
 ```bash
-brew install --cask imyelo/quorgi/quorgi
-```
-
-The tap is a separate repository holding one cask, `Casks/quorgi.rb`. One-time setup:
-
-1. Create the public repository `imyelo/homebrew-quorgi` with `Casks/quorgi.rb` and a README.
-2. Create a fine-grained token with `Contents: write` on that repository only, and save it as the `HOMEBREW_TAP_TOKEN` environment secret in `homebrew-tap`.
-
-`mise run release` needs nothing else. After `release.yml` publishes the GitHub Release, its `update-tap` job takes the disk image checksum from the successful publish job, rewrites `version` and `sha256` in the cask, and commits straight to the tap. Without `HOMEBREW_TAP_TOKEN` the job prints a notice and skips, so a release never fails on a missing tap.
-
-To bump the cask by hand:
-
-```bash
-brew bump-cask-pr --version 0.2.3 quorgi
-```
-
-Check the cask before committing:
-
-```bash
-brew style imyelo/quorgi
-brew audit --cask --strict imyelo/quorgi/quorgi
-brew livecheck imyelo/quorgi/quorgi
+brew install --cask imyelo/tap/quorgi
 ```
 
 Gatekeeper can block the first launch of ad-hoc builds. Configure Developer ID signing and notarization before distributing the cask to users.
