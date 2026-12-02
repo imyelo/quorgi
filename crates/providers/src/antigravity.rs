@@ -62,6 +62,10 @@
 //! HTTP mode omits the field. Both become `resets_at: None`, and the Gemini clock is
 //! never copied onto them.
 //!
+//! Within a family the short window comes first, which is what the rest of the ledger
+//! does: both wires list the weekly bucket above the five-hour one, and the numbers are
+//! read top-down.
+//!
 //! No window is marked primary: both families have a five-hour and a weekly window, and
 //! the coordinator promotes the shortest (C30).
 //!
@@ -433,17 +437,28 @@ fn command_refusal(message: &str, redactor: &Redactor) -> Failure {
     )
 }
 
-/// Every group's buckets, as one window per bucket.
+/// Every group's buckets, as one window per bucket, shortest span first.
+///
+/// The wire lists a family's weekly limit above its five-hour one, and the ledger is read
+/// top-down: a weekly figure above the five-hour figure reads as the headline, when the
+/// five-hour one is the number that moves today. Every other adapter here states the
+/// short window first, so the family is ordered the same way. Families keep the order the
+/// provider put them in, and a bucket whose span this build does not know sorts last
+/// rather than being guessed at.
 fn windows_of(groups: &[Group]) -> Vec<Window> {
     let mut used_ids = HashSet::new();
     let mut windows = Vec::new();
 
     for group in groups {
+        let first = windows.len();
         for bucket in &group.buckets {
             if let Some(window) = window_of(bucket, &mut used_ids) {
                 windows.push(window);
             }
         }
+
+        // Stable, so two buckets of the same span keep the provider's order.
+        windows[first..].sort_by_key(|window| window.duration_secs.unwrap_or(u64::MAX));
     }
 
     windows

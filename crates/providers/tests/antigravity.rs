@@ -227,6 +227,16 @@ fn ids(snapshot: &Snapshot) -> Vec<&str> {
         .collect()
 }
 
+/// One window by its provider id: the report's order is normalised, so a case reads the
+/// window it means instead of counting positions.
+fn window<'a>(snapshot: &'a Snapshot, id: &str) -> &'a quorgi_core::domain::Window {
+    snapshot
+        .windows
+        .iter()
+        .find(|window| window.id == id)
+        .unwrap_or_else(|| panic!("no window \"{id}\" in {:?}", ids(snapshot)))
+}
+
 // ANT-01
 #[test]
 fn the_recorded_capture_becomes_four_windows_and_a_plan() {
@@ -245,8 +255,8 @@ fn the_recorded_capture_becomes_four_windows_and_a_plan() {
 
     assert_eq!(
         ids(&snapshot),
-        ["gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"],
-        "the provider's own bucket ids, in report order"
+        ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"],
+        "each family shortest first, the families in the provider's order"
     );
 
     let names: Vec<&str> = snapshot
@@ -256,7 +266,7 @@ fn the_recorded_capture_becomes_four_windows_and_a_plan() {
         .collect();
     assert_eq!(
         names,
-        ["Gemini · 7d", "Gemini · 5h", "3P · 7d", "3P · 5h"],
+        ["Gemini · 5h", "Gemini · 7d", "3P · 5h", "3P · 7d"],
         "the family from the id prefix, the span from the label"
     );
 
@@ -287,7 +297,7 @@ fn the_recorded_capture_becomes_four_windows_and_a_plan() {
 fn a_fraction_becomes_percentages_and_nothing_else() {
     let (snapshot, _) = captured();
 
-    let weekly = &snapshot.windows[0];
+    let weekly = window(&snapshot, "gemini-weekly");
     assert_eq!(weekly.duration_secs, Some(604_800));
     assert!(
         (weekly.remaining_percent.expect("a remaining percentage") - 92.0).abs() < 0.000_1,
@@ -307,7 +317,7 @@ fn a_fraction_becomes_percentages_and_nothing_else() {
     assert_eq!(weekly.limit, None);
     assert_eq!(weekly.remaining, None);
 
-    let five_hour = &snapshot.windows[1];
+    let five_hour = window(&snapshot, "gemini-5h");
     assert_eq!(five_hour.duration_secs, Some(18_000));
     assert_eq!(
         five_hour.resets_at,
@@ -316,8 +326,9 @@ fn a_fraction_becomes_percentages_and_nothing_else() {
 
     // The third-party five-hour bucket states no reset; the Gemini clock is not copied
     // onto it.
-    assert_eq!(snapshot.windows[3].resets_at, None);
-    assert_eq!(snapshot.windows[3].remaining_percent, Some(100.0));
+    let third_party_five_hour = window(&snapshot, "3p-5h");
+    assert_eq!(third_party_five_hour.resets_at, None);
+    assert_eq!(third_party_five_hour.remaining_percent, Some(100.0));
 }
 
 // ANT-03
@@ -332,11 +343,11 @@ fn the_cli_report_is_the_same_four_windows() {
     );
     assert_eq!(
         ids(&snapshot),
-        ["gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"]
+        ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"]
     );
 
     // The report's own keys, not the wire's: the same facts, one normalisation.
-    let weekly = &snapshot.windows[0];
+    let weekly = window(&snapshot, "gemini-weekly");
     assert!(
         (weekly.remaining_percent.expect("a remaining percentage") - 92.0).abs() < 0.000_1,
         "{:?}",
@@ -347,8 +358,9 @@ fn the_cli_report_is_the_same_four_windows() {
         Some("2026-11-26T12:00:00Z".parse().expect("timestamp"))
     );
     // The CLI says 1970 for a bucket with no reset; that is an absence, not a clock.
-    assert_eq!(snapshot.windows[3].resets_at, None);
-    assert_eq!(snapshot.windows[3].duration_secs, Some(18_000));
+    let third_party_five_hour = window(&snapshot, "3p-5h");
+    assert_eq!(third_party_five_hour.resets_at, None);
+    assert_eq!(third_party_five_hour.duration_secs, Some(18_000));
 
     let invocation = &stub.invocations()[0];
     assert_eq!(invocation.program, "agy");
@@ -568,6 +580,33 @@ fn an_unknown_span_keeps_its_own_text_and_states_no_length() {
     );
 }
 
+// ANT-17b
+#[test]
+fn a_family_reads_shortest_first_and_an_unknown_span_sorts_last() {
+    /// Synthetic: one family whose weekly bucket arrives above its five-hour one, with a
+    /// span this build cannot name in between.
+    const ORDERED: &str = r#"{
+        "groups": [
+            {"displayName":"Gemini Models","buckets":[
+                {"bucketId":"gemini-weekly","window":"weekly","remainingFraction":0.9},
+                {"bucketId":"gemini-monthly","window":"monthly","remainingFraction":0.5},
+                {"bucketId":"gemini-5h","window":"5h","remainingFraction":0.8}
+            ]}
+        ]
+    }"#;
+
+    let (snapshot, _) = http_refresh(
+        Ok(HttpResponse::new(200, ORDERED)),
+        Ok(HttpResponse::new(404, "no")),
+    );
+
+    assert_eq!(
+        ids(&snapshot),
+        ["gemini-5h", "gemini-weekly", "gemini-monthly"],
+        "the short window leads, and an unknown span does not pretend to be short"
+    );
+}
+
 // ANT-18
 #[test]
 fn a_bucket_id_seen_twice_is_made_unique() {
@@ -602,11 +641,11 @@ fn an_absent_fraction_is_an_exhausted_window_not_a_missing_one() {
     assert_eq!(snapshot.status, Status::Ok);
     assert_eq!(
         ids(&snapshot),
-        ["3p-weekly", "3p-5h"],
-        "the exhausted bucket keeps its window"
+        ["3p-5h", "3p-weekly"],
+        "the exhausted bucket keeps its window, still shortest first"
     );
 
-    let exhausted = &snapshot.windows[1];
+    let exhausted = window(&snapshot, "3p-5h");
     assert_eq!(exhausted.remaining_percent, Some(0.0));
     assert_eq!(exhausted.used_percent, Some(100.0));
     assert_eq!(exhausted.duration_secs, Some(18_000));
