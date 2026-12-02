@@ -92,7 +92,7 @@ Open **Settings** from the settings icon beside **Refresh** on **All accounts**,
 
 - **Accounts** reorders accounts by dragging row handles within **Monitoring** or **Paused**, edits labels, monitoring state, credentials, and provider options, and removes accounts from `config.toml` while leaving external credential files and keychain items intact.
 - **Add account** runs `quorgi accounts discover --json` under **On this device**, lists all 10 supported providers under **Choose a provider**, and checks OS keychain access for `qianwen` with **Check access**.
-- **Antigravity** asks **Read from** inside **Quota source**: **Ask agy** (the default) runs the CLI, with an optional **Program** path, and **Ask Google directly** reads the **OS Keychain** entry agy writes. Only the field the chosen mode uses is drawn.
+- **Antigravity** puts its **Connection** under **Advanced settings**, where it picks a **Mode**: **CLI** (the default) runs agy, with an optional **Program** path, and **API** reads the **OS Keychain** entry agy writes. Only the field the chosen mode uses is drawn.
 - **Misc** edits display currency and conversion rates (`[display]`), per-provider `min_interval_secs` and `ttl_secs` (`[providers.<id>]`), and public IP preconditions (`[precondition.public_ip]`).
 
 Settings reads `config.toml` with `quorgi settings read` and saves edits atomically with `quorgi settings apply` under the same configuration lock and revision check as `quorgi accounts add`.

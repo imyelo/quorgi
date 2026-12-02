@@ -313,7 +313,7 @@ fn validate_account(account: &AccountInput, config: &Config) -> Result<(), ExitC
         && let Some(mode) = account.options.get("mode")
         && providers::antigravity::Mode::resolve(Some(mode)).is_err()
     {
-        return Err(fail("Antigravity options.mode must be command or http"));
+        return Err(fail("Antigravity options.mode must be cli or api"));
     }
     if account.provider == "magpie"
         && !account

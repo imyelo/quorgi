@@ -9,7 +9,8 @@
 //! `options.mode` chooses where the numbers come from (ADR-0019). Nothing inspects the
 //! credential to guess it, so a mode is a decision a person wrote down.
 //!
-//! - **Command mode**, the default: quorgi runs the CLI and reads its answer.
+//! - **CLI mode** (`options.mode = "cli"`), the default: quorgi runs the CLI and
+//!   reads its answer.
 //!
 //!   ```text
 //!   agy -p /quota --output-format json --log-file <null>
@@ -20,7 +21,7 @@
 //!   nothing to Google. The answer carries `command.data.groups[].buckets[]`, each
 //!   bucket with an `id`, a `window`, a `remaining_fraction` and a `reset_time`.
 //!
-//! - **HTTP mode** (`options.mode = "http"`): quorgi reads the OAuth token the CLI keeps
+//! - **API mode** (`options.mode = "api"`): quorgi reads the OAuth token the CLI keeps
 //!   in the OS keychain as `gemini/antigravity` and asks the AI Code service itself:
 //!
 //!   ```text
@@ -58,9 +59,9 @@
 //! label that does neither — `monthly`, whose length is a calendar fact — keeps its own
 //! text rather than a guessed one, sorts last in its family, and is never promoted.
 //!
-//! A third-party bucket may state no reset. Command mode reports that as the zero
+//! A third-party bucket may state no reset. CLI mode reports that as the zero
 //! instant, which is how a person would read `1970-01-01T00:00:00Z` in a countdown;
-//! HTTP mode omits the field. Both become `resets_at: None`, and the Gemini clock is
+//! API mode omits the field. Both become `resets_at: None`, and the Gemini clock is
 //! never copied onto them.
 //!
 //! Within a family the short window comes first, which is what the rest of the ledger
@@ -79,12 +80,12 @@
 //!
 //! # Failures
 //!
-//! HTTP mode: 401 is `unauthenticated`; 429 is `rate_limited`; 403 stays ungrouped,
+//! API mode: 401 is `unauthenticated`; 429 is `rate_limited`; 403 stays ungrouped,
 //! because the service answers it for a refused token, a missing licence and a client it
 //! does not know. Everything else — a transport error, a malformed body, a body with no
 //! `groups` — is `unavailable`.
 //!
-//! Command mode: a missing binary and an unreadable `options.binary` are `misconfigured`;
+//! CLI mode: a missing binary and an unreadable `options.binary` are `misconfigured`;
 //! a child that outlives its deadline, exits non-zero, or prints something that is not a
 //! report is `unavailable`; a report whose `status` is not `SUCCESS` is `unauthenticated`
 //! when its own error says so and `unavailable` otherwise. The CLI exits 0 when it is
@@ -165,10 +166,10 @@ const DAY_SECS: u64 = 86_400;
 /// other value reads a different scope.
 const QUOTA_PROJECT: &str = "aicode-consumers";
 
-/// The program command mode runs when `options.binary` says nothing.
+/// The program CLI mode runs when `options.binary` says nothing.
 const DEFAULT_COMMAND: &str = "agy";
 
-/// The command mode asks for the same panel a person sees, in a shape a parser reads.
+/// CLI mode asks for the same panel a person sees, in a shape a parser reads.
 ///
 /// `--log-file` matters: every run otherwise leaves a fresh log in the CLI's own data
 /// directory, which at a five-minute refresh is a few hundred files a day.
@@ -182,7 +183,7 @@ const DISABLE_AUTO_UPDATE: (&str, &str) = ("AGY_CLI_DISABLE_AUTO_UPDATE", "true"
 /// minute its own signed-out wait would take.
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
-/// The name this client sends in HTTP mode.
+/// The name this client sends in API mode.
 ///
 /// The service routes on it: the CLI's own product name opens the consumer report, and
 /// anything else is refused. Borrowed, not owned — see the module note.
@@ -203,9 +204,9 @@ const AUTH_MARKERS: &[&str] = &["authentication", "not logged in", "sign in", "s
 pub enum Mode {
     /// Run the CLI and read its report. The default, and the only mode that needs no
     /// credential.
-    Command,
+    Cli,
     /// Ask the AI Code service with the CLI's stored token.
-    Http,
+    Api,
 }
 
 impl Mode {
@@ -213,16 +214,16 @@ impl Mode {
     ///
     /// A value that is neither spelling is `misconfigured` and names both, because a typo
     /// must be fixable from the message rather than silently resolving to a default.
-    /// With no `options.mode`, an account resolves to command mode: the CLI owns the
+    /// With no `options.mode`, an account resolves to CLI mode: the CLI owns the
     /// login, so that is the mode that works for a fresh account with no credential.
     pub fn resolve(mode: Option<&str>) -> Result<Self, Failure> {
         match mode.map(str::trim).filter(|value| !value.is_empty()) {
-            None => Ok(Self::Command),
+            None => Ok(Self::Cli),
             Some(value) => match value.to_ascii_lowercase().as_str() {
-                "command" => Ok(Self::Command),
-                "http" => Ok(Self::Http),
+                "cli" => Ok(Self::Cli),
+                "api" => Ok(Self::Api),
                 _ => Err(Failure::misconfigured(format!(
-                    "the antigravity provider's options.mode must be \"command\" or \"http\", and this account declares \"{value}\""
+                    "the antigravity provider's options.mode must be \"cli\" or \"api\", and this account declares \"{value}\""
                 ))),
             },
         }
@@ -238,15 +239,15 @@ pub fn fetch(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, F
 /// The same refresh, with the child-process seam passed in.
 ///
 /// The registry calls [`fetch`], which uses the real runner. Tests call this one with a
-/// stub, so command mode is exercised without the vendor's binary installed.
+/// stub, so CLI mode is exercised without the vendor's binary installed.
 pub fn fetch_with(
     account: &Account,
     ctx: &FetchContext<'_>,
     runner: &dyn Runner,
 ) -> Result<Observation, Failure> {
     match Mode::resolve(account.option_text("mode").as_deref())? {
-        Mode::Command => from_command(account, ctx, runner),
-        Mode::Http => from_http(account, ctx),
+        Mode::Cli => from_command(account, ctx, runner),
+        Mode::Api => from_http(account, ctx),
     }
 }
 
@@ -330,7 +331,7 @@ fn from_command(
 fn from_http(account: &Account, ctx: &FetchContext<'_>) -> Result<Observation, Failure> {
     let Some(token) = ctx.credential.access_token.as_deref() else {
         return Err(Failure::misconfigured(
-            "the antigravity provider in http mode needs the CLI's OAuth token; use credential = { kind = \"keychain\", name = \"gemini/antigravity\" }, or leave options.mode unset to ask the CLI instead",
+            "the antigravity provider in API mode needs the CLI's OAuth token; use credential = { kind = \"keychain\", name = \"gemini/antigravity\" }, or leave options.mode unset to ask the CLI instead",
         ));
     };
 
@@ -529,9 +530,9 @@ fn window_of(bucket: &Bucket, used_ids: &mut HashSet<String>) -> Option<Window> 
 
 /// The bucket's reset, or `None` when it states no clock.
 ///
-/// Command mode writes the zero instant for a bucket the service gave no reset — the
+/// CLI mode writes the zero instant for a bucket the service gave no reset — the
 /// third-party five-hour window. Read as a moment it is 1970, which is not a countdown
-/// anyone means; read as "no reset" it matches HTTP mode, where the field is absent.
+/// anyone means; read as "no reset" it matches API mode, where the field is absent.
 fn reset_of(bucket: &Bucket) -> Option<jiff::Timestamp> {
     bucket
         .reset_time
@@ -821,12 +822,12 @@ mod tests {
 
     #[test]
     fn the_mode_is_configured_and_never_guessed() {
-        assert_eq!(Mode::resolve(None), Ok(Mode::Command));
-        assert_eq!(Mode::resolve(Some("  HTTP ")), Ok(Mode::Http));
-        assert_eq!(Mode::resolve(Some("command")), Ok(Mode::Command));
+        assert_eq!(Mode::resolve(None), Ok(Mode::Cli));
+        assert_eq!(Mode::resolve(Some("  API ")), Ok(Mode::Api));
+        assert_eq!(Mode::resolve(Some("cli")), Ok(Mode::Cli));
 
         let error = Mode::resolve(Some("curl")).expect_err("a typo is not a mode");
         assert!(error.message.contains("\"curl\""), "{}", error.message);
-        assert!(error.message.contains("command"), "{}", error.message);
+        assert!(error.message.contains("cli"), "{}", error.message);
     }
 }

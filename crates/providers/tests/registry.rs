@@ -132,12 +132,12 @@ fn antigravity_discovery_offers_the_cli_in_command_mode_without_a_credential() {
     assert_eq!(
         candidate.credential_kind,
         quorgi_core::domain::CredentialKind::None,
-        "command mode asks the CLI, which owns its own login"
+        "CLI mode asks the CLI, which owns its own login"
     );
     assert_eq!(candidate.credential_name, None);
     assert_eq!(
         candidate.options,
-        [("mode".to_string(), "command".to_string())],
+        [("mode".to_string(), "cli".to_string())],
         "the mode is written down rather than inferred from a credential"
     );
     assert!(replay.requests().is_empty(), "discovery reads no secret");

@@ -23,7 +23,7 @@
 //!   files are offered: a developer key is unproven against the endpoint this adapter
 //!   reads, and a candidate that cannot answer is worse than none.
 //! - **antigravity** reports one candidate when the `agy` CLI's
-//!   `~/.gemini/antigravity-cli` directory exists: command mode, whose login the CLI
+//!   `~/.gemini/antigravity-cli` directory exists: CLI mode, whose login the CLI
 //!   owns, so no credential is named. The keychain entry is never read, here or by the
 //!   default mode.
 //!
@@ -271,9 +271,9 @@ fn qianwen_cli(ctx: &Context<'_>) -> Report {
 /// One candidate when the `agy` CLI has a config directory.
 ///
 /// The CLI owns its own login and refreshes its own token, so the candidate names no
-/// credential: command mode never reads the keychain, and a candidate that pointed at it
+/// credential: CLI mode never reads the keychain, and a candidate that pointed at it
 /// would fail an otherwise working account the moment the token expired. A person who
-/// wants the wire instead writes `options.mode = "http"` and the keychain credential
+/// wants the API instead writes `options.mode = "api"` and the keychain credential
 /// themselves; discovery never proposes a credential the default mode would not use.
 fn antigravity_cli(ctx: &Context<'_>) -> Report {
     let Some(home) = ctx.home else {
@@ -292,7 +292,7 @@ fn antigravity_cli(ctx: &Context<'_>) -> Report {
             suggested_id: antigravity::ID.to_string(),
             credential_kind: CredentialKind::None,
             credential_name: None,
-            options: vec![("mode".to_string(), "command".to_string())],
+            options: vec![("mode".to_string(), "cli".to_string())],
         }],
     )
 }

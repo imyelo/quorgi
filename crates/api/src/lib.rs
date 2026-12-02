@@ -493,7 +493,7 @@ impl App {
 /// data; the coordinator turns it into a snapshot without erasing the last one.
 ///
 /// A provider whose source owns its own login says so in the registry, and then a
-/// credential that cannot be resolved is no failure at all: Antigravity in command mode
+/// credential that cannot be resolved is no failure at all: Antigravity in CLI mode
 /// asks its own CLI, which refreshes the token itself, so an hourly expiry must not stop
 /// the refresh that would renew it. The adapter still decides what a missing token means
 /// for the mode it was configured with.

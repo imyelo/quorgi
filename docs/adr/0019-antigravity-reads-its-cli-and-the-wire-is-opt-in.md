@@ -25,18 +25,19 @@ route is closed". It was closed to us, not to the CLI.
 
 ## Decision
 
-Two modes, chosen by `options.mode`, and never inferred from the credential.
+Two modes, chosen by `options.mode`, and never inferred from the credential: `"cli"`
+runs the program, `"api"` asks the service.
 
 The switch is `options.mode`, the same key NewAPI uses for its two endpoints. A
 credential says where a secret comes from and never how a provider is asked: qianwen's
 three credential kinds all read one wire, and no adapter here picks a transport by looking
-at a token. Reusing the credential as the switch would have made "command mode with the
+at a token. Reusing the credential as the switch would have made "CLI mode with the
 keychain entry, so the plan name still shows" — a legitimate account — silently turn into
 the impersonating mode, which is the implicit behaviour this ADR exists to avoid. The
 program itself is `options.binary`; an unknown `mode` is refused by `settings apply` and
 reported by `doctor` as `account.antigravity_mode` before a refresh ever runs.
 
-**Command mode is the default.** quorgi runs the CLI and reads its own answer:
+**CLI mode is the default** (`options.mode = "cli"`). quorgi runs the CLI and reads its own answer:
 `agy -p /quota --output-format json --log-file /dev/null`, bounded at 45 seconds because a
 signed-out CLI waits a minute for a code nobody can type. The CLI owns the login, so the
 account needs no credential at all, and quorgi makes no request of its own. The registry
@@ -44,7 +45,7 @@ says as much: a provider may declare `[no_credential]`, and then a credential th
 be resolved is not a failed refresh — repairing an expired token is exactly what the
 command does.
 
-**HTTP mode is opt-in and borrows the client's name.** `options.mode = "http"` reads the
+**API mode is opt-in and borrows the client's name** (`options.mode = "api"`). It reads the
 keychain token and asks the service directly, sending the CLI's own `User-Agent`. This is
 the one thing in quorgi that impersonates another client, and it is opt-in for that
 reason: a person who writes the mode has decided the trade, and nobody gets it by
@@ -58,7 +59,7 @@ costs nothing but the label.
 `.scratch/antigravity-provider/issues/01-ask-agy-for-a-license.md` records the request to
 be sent upstream: a client id, an API key, or a published usage endpoint that answers a
 third-party reader without being mistaken for the vendor's own binary. Until that exists,
-HTTP mode carries the borrowed name and command mode carries the twelve-to-twenty-five
+API mode carries the borrowed name and CLI mode carries the twelve-to-twenty-five
 seconds of starting a language server.
 
 ## Consequences
@@ -73,11 +74,11 @@ seconds of starting a language server.
   data directory, so the invocation names `/dev/null`; at a five-minute interval the
   alternative is a few hundred files a day.
 - An account without a credential shows no plan name. Discovery now proposes exactly
-  that — command mode, `credential = { kind = "none" }` — because a candidate that points
+  that — CLI mode, `credential = { kind = "none" }` — because a candidate that points
   at a keychain entry the default mode never reads would fail an hour after the CLI last
   ran. A person who wants the label keeps the keychain credential, and the plan call
   degrades to nothing when the token is stale.
-- The `base_url` override now means HTTP mode's host only. Command mode asks whatever
+- The `base_url` override now means API mode's host only. CLI mode asks whatever
   program `options.binary` names, and has no host to point anywhere.
 - ADR-0018's decision is superseded for the transport; its finding that the numbers live
   in the AI Code service, and that the credential is read-only, still stands.

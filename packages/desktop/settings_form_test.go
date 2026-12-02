@@ -305,30 +305,30 @@ func TestSettingsAntigravityDefaultsToTheCLIAndKeepsTheWireOptIn(t *testing.T) {
 	if form.sourceKind != "none" {
 		t.Fatalf("Antigravity should default to no credential, got %q", form.sourceKind)
 	}
-	if form.mode != "command" {
-		t.Fatalf("Antigravity should default to command mode, got %q", form.mode)
+	if form.mode != "cli" {
+		t.Fatalf("Antigravity should default to CLI mode, got %q", form.mode)
 	}
 
 	fresh := form.currentAccount()
-	if fresh.Options["mode"] != "command" {
-		t.Fatalf("command mode was not written down: %+v", fresh.Options)
+	if fresh.Options["mode"] != "cli" {
+		t.Fatalf("CLI mode was not written down: %+v", fresh.Options)
 	}
 	if _, pinned := fresh.Options["binary"]; pinned {
 		t.Fatal("an untouched account must not pin a binary path")
 	}
 	if problems := validateSettingsAccount(fresh, "", nil); len(problems) != 0 {
-		t.Fatalf("a fresh command-mode account is valid: %v", problems)
+		t.Fatalf("a fresh CLI-mode account is valid: %v", problems)
 	}
 
 	// The wire is opt-in, and it reads the Keychain token: without one the form says so
 	// before the CLI has to.
-	form.mode = "http"
+	form.mode = "api"
 	wire := form.currentAccount()
-	if wire.Options["mode"] != "http" {
-		t.Fatalf("HTTP mode was not written down: %+v", wire.Options)
+	if wire.Options["mode"] != "api" {
+		t.Fatalf("API mode was not written down: %+v", wire.Options)
 	}
 	if problems := validateSettingsAccount(wire, "", nil); problems["credential"] == "" {
-		t.Fatal("HTTP mode without a credential must be refused in the form")
+		t.Fatal("API mode without a credential must be refused in the form")
 	}
 
 	form.sourceKind = "keychain"
@@ -343,28 +343,40 @@ func TestSettingsAntigravityDefaultsToTheCLIAndKeepsTheWireOptIn(t *testing.T) {
 	}
 
 	// Back to the CLI: the host stays out of the account, because nothing would read it.
-	form.mode = "command"
+	form.mode = "cli"
 	back := form.currentAccount()
 	if _, kept := back.Options["base_url"]; kept {
-		t.Fatalf("command mode kept a host it never asks: %+v", back.Options)
+		t.Fatalf("CLI mode kept a host it never asks: %+v", back.Options)
 	}
 }
 
 func TestSettingsAntigravityDrawsOnlyTheFieldItsModeUses(t *testing.T) {
 	d := &desktop{}
 	d.startAccountForm(settingsAccount{Provider: "antigravity"}, false)
-	command := ui.NewTesterWith(func(c *ui.Context) { applyNight(c); d.drawSettingsForm(c) }, 1090, 760, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
-	if _, found := command.AccessByRole(ui.RoleTextField, "Program"); !found {
-		t.Fatal("command mode does not offer the program path")
+	render := func() *ui.Tester {
+		view := ui.NewTesterWith(func(c *ui.Context) { applyNight(c); d.drawSettingsForm(c) }, 1090, 760, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
+		if err := view.Click("Advanced settings"); err != nil {
+			t.Fatal(err)
+		}
+		return view
 	}
 
-	d.prefs.form.mode = "http"
-	view := ui.NewTesterWith(func(c *ui.Context) { applyNight(c); d.drawSettingsForm(c) }, 1090, 760, ui.TesterOptions{Preferences: ui.Preferences{ReduceMotion: true}})
-	if _, found := view.AccessByRole(ui.RoleTextField, "Service URL"); !found {
-		t.Fatal("HTTP mode does not offer its host")
+	command := render()
+	if _, found := command.AccessByRole(ui.RoleTextField, "Program"); !found {
+		t.Fatal("CLI mode does not offer the program path")
+	}
+	if _, found := command.AccessByRole(ui.RoleTextField, "Base URL"); found {
+		t.Fatal("CLI mode still offers a host, which it never asks")
+	}
+
+	d.prefs.form.mode = "api"
+	d.prefs.form.advancedOpen = false
+	view := render()
+	if _, found := view.AccessByRole(ui.RoleTextField, "Base URL"); !found {
+		t.Fatal("API mode does not offer its host")
 	}
 	if _, found := view.AccessByRole(ui.RoleTextField, "Program"); found {
-		t.Fatal("HTTP mode still offers the program path, which it never runs")
+		t.Fatal("API mode still offers the program path, which it never runs")
 	}
 }
 
@@ -378,7 +390,7 @@ func TestEditingALegacyAntigravityAccountStaysCommandMode(t *testing.T) {
 	if d.accountFormDirty() {
 		t.Fatal("opening an account with no mode wrote one")
 	}
-	if d.prefs.form.mode != "command" {
+	if d.prefs.form.mode != "cli" {
 		t.Fatalf("the default mode should be the one shown, got %q", d.prefs.form.mode)
 	}
 	if _, stated := d.prefs.form.currentAccount().Options["mode"]; stated {
@@ -407,8 +419,8 @@ func TestSettingsAdvancedSettingsPreservesOriginalSectionsAndFooter(t *testing.T
 					field = "Service URL"
 				}
 				_, visible := view.AccessByRole(ui.RoleTextField, field)
-				// NewAPI requires its host. Antigravity draws one only in HTTP mode, and a
-				// form opened without a mode is command mode.
+				// NewAPI requires its host. Antigravity draws one only in API mode, and a
+				// form opened without a mode is CLI mode.
 				if visible != (provider.id == "newapi") {
 					t.Fatal("incorrect default Connection visibility")
 				}
@@ -421,8 +433,8 @@ func TestSettingsAdvancedSettingsPreservesOriginalSectionsAndFooter(t *testing.T
 					t.Fatal("Remove is exposed before opening Advanced settings")
 				}
 				// A provider whose connection is always on screen has no Advanced panel of
-				// its own to open: NewAPI's host, Antigravity's mode.
-				hasAdvanced := (provider.id != "newapi" && provider.id != "antigravity") || editing
+				// its own to open: NewAPI's host is required, so it never hides.
+				hasAdvanced := provider.id != "newapi" || editing
 				_, found := view.AccessByRole(ui.RoleDisclosure, "Advanced settings")
 				if found != hasAdvanced {
 					t.Fatal("empty or missing Advanced settings disclosure")

@@ -1014,8 +1014,8 @@ fn gateway_root(provider: &str, path: &str) -> bool {
 /// in token mode. Only NewAPI accounts get the row.
 /// Which of Antigravity's two modes an account will run in, and whether it can.
 ///
-/// The modes need different things. Command mode asks the `agy` CLI, which owns its own
-/// login, so no credential is needed and a binary has to exist. HTTP mode asks the
+/// The modes need different things. CLI mode asks the `agy` CLI, which owns its own
+/// login, so no credential is needed and a binary has to exist. API mode asks the
 /// service with the stored token, so an account with `kind = "none"` cannot work.
 /// `options.mode` decides, exactly as it does for NewAPI: nothing reads the credential
 /// to pick a transport, and an unknown spelling is named rather than defaulted.
@@ -1042,20 +1042,20 @@ fn antigravity_mode_check(account: &Account) -> Option<Check> {
 
     let selector = match configured.as_deref() {
         Some(value) => format!("options.mode = \"{value}\""),
-        None => "no options.mode, so command mode".to_string(),
+        None => "no options.mode, so CLI mode".to_string(),
     };
 
     Some(match mode {
-        providers::antigravity::Mode::Command => Check::ok(
+        providers::antigravity::Mode::Cli => Check::ok(
             "account.antigravity_mode",
             format!("{selector}: asks the agy CLI, which owns the login"),
         ),
-        providers::antigravity::Mode::Http => {
+        providers::antigravity::Mode::Api => {
             if account.credential.kind == CredentialKind::None {
                 Check::fail(
                     "account.antigravity_mode",
                     format!(
-                        "{selector}, but the account names no credential; HTTP mode needs credential = {{ kind = \"keychain\", name = \"gemini/antigravity\" }}, or remove options.mode"
+                        "{selector}, but the account names no credential; API mode needs credential = {{ kind = \"keychain\", name = \"gemini/antigravity\" }}, or remove options.mode"
                     ),
                 )
             } else {

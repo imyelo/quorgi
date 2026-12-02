@@ -105,8 +105,8 @@ fn recorded_report() -> Stub {
     Stub::printing(recorded("command-quota.json"))
 }
 
-/// An Antigravity account: `UNSET` mode is command mode, and the optional host is the
-/// one HTTP mode asks.
+/// An Antigravity account: `UNSET` mode is CLI mode, and the optional host is the one
+/// API mode asks.
 const UNSET: Option<&str> = None;
 
 fn account(mode: Option<&str>, base: Option<&str>) -> Account {
@@ -190,7 +190,7 @@ fn http_refresh(
 ) -> (Snapshot, Replay) {
     let replay = Replay::new(vec![quota, plan]);
     let stub = Stub::new(Vec::new());
-    let snapshot = merged(&account(Some("http"), None), &replay, &stub, &with_token());
+    let snapshot = merged(&account(Some("api"), None), &replay, &stub, &with_token());
     (snapshot, replay)
 }
 
@@ -212,7 +212,7 @@ fn captured() -> (Snapshot, Replay) {
 fn refused(status: u16, body: impl Into<Vec<u8>>) -> Snapshot {
     let replay = Replay::new(vec![Ok(HttpResponse::new(status, body))]);
     let stub = Stub::new(Vec::new());
-    merged(&account(Some("http"), None), &replay, &stub, &with_token())
+    merged(&account(Some("api"), None), &replay, &stub, &with_token())
 }
 
 fn error_message(snapshot: &Snapshot) -> &str {
@@ -474,7 +474,7 @@ fn http_mode_needs_a_credential_and_naming_none_makes_no_request() {
     let replay = Replay::new(Vec::new());
     let stub = Stub::new(Vec::new());
     let failure = attempt(
-        &account(Some("http"), None),
+        &account(Some("api"), None),
         &replay,
         &stub,
         &without_token(),
@@ -539,7 +539,7 @@ fn a_body_without_groups_or_with_broken_json_is_unavailable() {
 fn a_transport_error_is_unavailable() {
     let replay = Replay::new(vec![Err(HttpError::Timeout)]);
     let stub = Stub::new(Vec::new());
-    let snapshot = merged(&account(Some("http"), None), &replay, &stub, &with_token());
+    let snapshot = merged(&account(Some("api"), None), &replay, &stub, &with_token());
 
     assert_eq!(snapshot.status, Status::Unavailable);
     assert!(error_message(&snapshot).contains("timed out"));
@@ -678,7 +678,7 @@ fn a_configured_host_replaces_the_default_one() {
     let replay = Replay::new(vec![recorded_quota(), recorded_plan()]);
     let stub = Stub::new(Vec::new());
     let snapshot = merged(
-        &account(Some("http"), Some("https://example.test/")),
+        &account(Some("api"), Some("https://example.test/")),
         &replay,
         &stub,
         &with_token(),

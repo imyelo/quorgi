@@ -441,7 +441,7 @@ fn an_expired_token_is_a_warning_for_a_provider_that_renews_it_itself() {
     assert_eq!(
         status(&value, "account.token"),
         "warn",
-        "command mode runs the CLI, which renews this token on the way"
+        "CLI mode runs the CLI, which renews this token on the way"
     );
     let detail = detail(&value, "account.token");
     assert!(detail.contains("expired at"), "{detail}");
@@ -462,7 +462,7 @@ fn an_http_mode_account_without_a_credential_is_named_before_any_request() {
             "id = \"antigravity\"\n",
             "provider = \"antigravity\"\n",
             "credential = { kind = \"none\" }\n",
-            "options = { mode = \"http\" }\n",
+            "options = { mode = \"api\" }\n",
         ),
     );
     snapshot(home.path(), "antigravity", "antigravity", "ok", None, None);
@@ -489,7 +489,7 @@ fn a_command_mode_account_is_not_asked_for_a_credential() {
             "id = \"antigravity\"\n",
             "provider = \"antigravity\"\n",
             "credential = { kind = \"none\" }\n",
-            "options = { mode = \"command\" }\n",
+            "options = { mode = \"cli\" }\n",
         ),
     );
     snapshot(home.path(), "antigravity", "antigravity", "ok", None, None);
