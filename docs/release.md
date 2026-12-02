@@ -128,8 +128,41 @@ QUORGI_DESKTOP_PLATFORMS=darwin/universal go -C packages/desktop tool mygo build
 
 Outputs are written under `target/desktop/<os>-<arch>/`:
 
-- **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`, or `quorgi-<version>.dmg` for `darwin/universal`. Pass `-sign "<identity>"`, or set `MYGO_SIGN` with `mise run release`, to sign with a Developer ID instead of ad-hoc `-`.
+- **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`, or `quorgi-<version>.dmg` for `darwin/universal`. `macos.signingIdentity` in `mygo.json` signs with the Developer ID; pass `-sign -` for an ad-hoc build and `-skip-notarize` when no notarization profile exists.
 - **Linux**: `quorgi` executable, `quorgi.desktop`, `quorgi.png`, `quorgi-<version>-linux-<arch>.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`.
+
+### Signing and notarization
+
+`packages/desktop/mygo.json` carries the macOS signing configuration:
+
+```json
+"macos": {
+  "signingIdentity": "Developer ID Application: huang zeyu (SW8763W42X)",
+  "notarize": { "keychainProfile": "quorgi-notary" }
+}
+```
+
+A local `mygo build` then signs the app, the bundled `bin/quorgi`, and the DMG with the Developer ID, submits the app and the image to Apple's notary service, and staples both tickets. It needs two things on the machine:
+
+1. The **Developer ID Application** certificate in the login keychain (`security find-identity -v -p codesigning` lists it).
+2. Notarization credentials stored once per machine:
+
+```bash
+xcrun notarytool store-credentials quorgi-notary \
+  --apple-id "<apple-id>" --team-id SW8763W42X
+```
+
+The difference is visible in Gatekeeper's verdict: `spctl -a -vv -t exec Quorgi.app` reports `source=Unnotarized Developer ID` until the ticket is stapled, and `accepted` after.
+
+CI signs only when these secrets are set, and otherwise builds ad-hoc exactly as before:
+
+| Secret | Contents |
+| --- | --- |
+| `MACOS_SIGNING_CERTIFICATE` | base64 of the exported `.p12` Developer ID certificate |
+| `MACOS_SIGNING_PASSWORD` | password of that `.p12` |
+| `MACOS_SIGNING_IDENTITY` | `Developer ID Application: <name> (<team>)` |
+| `MACOS_NOTARY_APPLE_ID` | Apple ID that owns the team |
+| `MACOS_NOTARY_PASSWORD` | app-specific password for notarization |
 
 ## Verify the release
 

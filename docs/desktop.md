@@ -23,6 +23,12 @@ Building from source requires Rust 1.99 or newer and Go 1.27.3 or newer:
 go -C packages/desktop tool mygo build
 ```
 
+`mygo.json` signs macOS builds with the project's Developer ID and notarizes them, so without that certificate in your keychain the build stops at signing. Build ad-hoc instead:
+
+```bash
+go -C packages/desktop tool mygo build -sign - -skip-notarize
+```
+
 The `mygo build` command runs `packages/desktop/bundle-cli.sh` to compile `quorgi-cli` in release mode. It copies the binary to `packages/desktop/resources/<os>-<arch>/bin/quorgi` and writes packaged outputs under `target/desktop/<os>-<arch>/`:
 
 - **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`. Pass `-skip-dmg` to skip building the disk image.

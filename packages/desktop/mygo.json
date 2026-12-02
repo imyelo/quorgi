@@ -5,6 +5,12 @@
   "license": "Apache-2.0",
   "out": "../../target/desktop",
   "buildCommand": "sh bundle-cli.sh",
+  "macos": {
+    "signingIdentity": "Developer ID Application: huang zeyu (SW8763W42X)",
+    "notarize": {
+      "keychainProfile": "quorgi-notary"
+    }
+  },
   "linux": {
     "webview": false,
     "comment": "Local-first observer for AI subscription quotas and balances",

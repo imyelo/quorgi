@@ -73,7 +73,37 @@ jobs:
       - name: Build macOS desktop package
         env:
           QUORGI_DESKTOP_PLATFORMS: darwin/universal
-        run: go -C packages/desktop tool mygo build -platform darwin/universal
+          SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+          SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+          SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+        run: |
+          # Without the signing secrets the build stays ad-hoc signed, as it was
+          # before Developer ID support, so a fork can still run this workflow.
+          args=(-platform darwin/universal)
+          if [ -n "$SIGNING_CERTIFICATE" ]; then
+            keychain="$RUNNER_TEMP/signing.keychain-db"
+            echo "$SIGNING_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+            security create-keychain -p actions "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p actions "$keychain"
+            security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$SIGNING_PASSWORD" \
+              -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k actions "$keychain" >/dev/null
+            security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+            args+=(-sign "$SIGNING_IDENTITY")
+          else
+            args+=(-sign -)
+          fi
+          if [ -n "$SIGNING_CERTIFICATE" ] && [ -n "$NOTARY_PASSWORD" ]; then
+            team="$(printf '%s' "$SIGNING_IDENTITY" | sed -E 's/.*\(([A-Z0-9]+)\)$/\1/')"
+            xcrun notarytool store-credentials quorgi-notary \
+              --apple-id "$NOTARY_APPLE_ID" --team-id "$team" --password "$NOTARY_PASSWORD"
+          else
+            args+=(-skip-notarize)
+          fi
+          go -C packages/desktop tool mygo build "${args[@]}"
 
       - name: Collect macOS artifacts
         run: |
