@@ -1,9 +1,13 @@
-//! The Antigravity adapter, exercised through the same refresh path the CLI uses.
+//! The Antigravity adapter, in both modes, exercised through the same refresh path the
+//! CLI uses.
 //!
-//! `tests/fixtures/recorded/antigravity-2026-11-25/` holds the two bodies captured from
-//! this machine on 2026-11-25 on a Google AI Pro account: `fetchQuotaStatus`, whose
-//! summary the CLI's `/usage` panel draws, and `fetchLicenses`, which names the plan.
-//! Every other body here is written in the case.
+//! `tests/fixtures/recorded/antigravity-2026-12-02/` holds bodies captured from this
+//! machine: `command-quota.json`, what the CLI itself printed for `/quota`, and
+//! `quota.json`, the same account's answer from the internal service the panel is built
+//! from. Fractions and instants were replaced with one nominal set before committing, so
+//! the two bodies still have to agree on four windows without either of them carrying an
+//! account's live state. `licenses.json` names the plan. Every other body here is written
+//! in the case.
 //!
 //! Each case composes a refresh the way the CLI does: the credential is already
 //! resolved, the adapter makes its calls and normalises what came back, and the
@@ -25,68 +29,64 @@ use quorgi_core::domain::{
 use quorgi_core::redact::TOKEN_PLACEHOLDER;
 use quorgi_providers::FetchContext;
 use quorgi_providers::antigravity;
+use quorgi_providers::command::{CommandError, Output};
 use quorgi_providers::http::{HttpClient, HttpError, HttpMethod, HttpResponse};
-use support::Replay;
+use support::{Replay, Stub};
 
-const RECORDED: &str = "recorded/antigravity-2026-11-25";
+const RECORDED: &str = "recorded/antigravity-2026-12-02";
 
 /// An OAuth token this test invented. The capture's refusals do not echo a token, so
 /// the redaction case puts this where a body would echo what was sent.
 const TOKEN: &str = "antigravity-test-oauth-token";
 
-/// Synthetic: the recorded summary with the Gemini five-hour window at a quarter left.
+/// Synthetic: the wire answer, with the Gemini five-hour window at a quarter left.
 const QUARTER_LEFT: &str = r#"{
-    "quotaSummary": {
-        "groups": [
-            {"displayName":"Gemini Models","buckets":[
-                {"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","refreshWindowLabel":"5h","remainingFraction":0.25,"resetTime":"2026-11-26T01:26:27Z"}
-            ]}
-        ]
-    }
+    "groups": [
+        {"displayName":"Gemini Models","buckets":[
+            {"bucketId":"gemini-5h","displayName":"Five Hour Limit Remaining","window":"5h","remainingFraction":0.25,"resetTime":"2026-11-20T04:00:00Z"}
+        ]}
+    ]
 }"#;
 
 /// Synthetic: a span label this build does not know, and a bucket with no reset.
 const UNKNOWN_SPAN: &str = r#"{
-    "quotaSummary": {
-        "groups": [
-            {"displayName":"Gemini Models","buckets":[
-                {"bucketId":"gemini-monthly","displayName":"Monthly Limit Remaining","refreshWindowLabel":"monthly","remainingFraction":"0.5"}
-            ]}
-        ]
-    }
+    "groups": [
+        {"displayName":"Gemini Models","buckets":[
+            {"bucketId":"gemini-monthly","displayName":"Monthly Limit Remaining","window":"monthly","remainingFraction":"0.5"}
+        ]}
+    ]
 }"#;
 
 /// Synthetic: two buckets keyed the same way, which only a body written here produces.
 const SAME_KEY_TWICE: &str = r#"{
-    "quotaSummary": {
-        "groups": [
-            {"displayName":"Gemini Models","buckets":[
-                {"bucketId":"x","refreshWindowLabel":"5h","remainingFraction":1},
-                {"bucketId":"x","refreshWindowLabel":"weekly","remainingFraction":1}
-            ]}
-        ]
-    }
+    "groups": [
+        {"displayName":"Gemini Models","buckets":[
+            {"bucketId":"x","window":"5h","remainingFraction":1},
+            {"bucketId":"x","window":"weekly","remainingFraction":1}
+        ]}
+    ]
 }"#;
 
-/// Synthetic: a summary with no groups, which is an account that reports nothing.
-const EMPTY_SUMMARY: &str = r#"{"quotaSummary":{"groups":[]}}"#;
+/// Synthetic: a report with no groups, which is an account that reports nothing.
+const EMPTY_REPORT: &str = r#"{"groups":[]}"#;
 
 /// Synthetic: an exhausted third-party five-hour bucket. The body is proto3 JSON, so a
 /// `remainingFraction` of zero is absent rather than `0.0` — the shape the service sent
-/// on 2026-11-26 while the CLI's `/usage` drew that bucket as `0%`.
+/// on 2026-11-26 while the CLI's panel drew that bucket as `0%`.
 const EXHAUSTED: &str = r#"{
-    "quotaSummary": {
-        "groups": [
-            {"displayName":"Claude and GPT models","buckets":[
-                {"bucketId":"3p-weekly","displayName":"Weekly Limit Remaining","refreshWindowLabel":"weekly","remainingFraction":0.5,"resetTime":"2026-12-03T06:24:34Z"},
-                {"bucketId":"3p-5h","displayName":"Five Hour Limit Remaining","refreshWindowLabel":"5h","resetTime":"2026-11-26T11:24:34Z"}
-            ]}
-        ]
-    }
+    "groups": [
+        {"displayName":"Claude and GPT models","buckets":[
+            {"bucketId":"3p-weekly","displayName":"Weekly Limit Remaining","window":"weekly","remainingFraction":0.5,"resetTime":"2026-11-21T00:00:00Z"},
+            {"bucketId":"3p-5h","displayName":"Five Hour Limit Remaining","window":"5h","resetTime":"2026-11-20T09:00:00Z"}
+        ]}
+    ]
 }"#;
 
+/// Synthetic: what a signed-out CLI prints. It still exits 0.
+const SIGNED_OUT: &str = r#"{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out","num_turns":0}"#;
+
 fn now() -> Timestamp {
-    "2026-11-25T21:00:00Z".parse().expect("timestamp")
+    "2026-11-20T00:00:00Z".parse().expect("timestamp")
 }
 
 fn recorded(file: &str) -> Vec<u8> {
@@ -101,8 +101,15 @@ fn recorded_plan() -> Result<HttpResponse, HttpError> {
     Ok(HttpResponse::new(200, recorded("licenses.json")))
 }
 
-/// An Antigravity account, optionally naming its own host.
-fn account(base: Option<&str>) -> Account {
+fn recorded_report() -> Stub {
+    Stub::printing(recorded("command-quota.json"))
+}
+
+/// An Antigravity account: `UNSET` mode is command mode, and the optional host is the
+/// one HTTP mode asks.
+const UNSET: Option<&str> = None;
+
+fn account(mode: Option<&str>, base: Option<&str>) -> Account {
     let mut account = Account {
         id: AccountId::new("antigravity"),
         provider: ProviderId::new("antigravity"),
@@ -115,6 +122,11 @@ fn account(base: Option<&str>) -> Account {
         enabled: true,
     };
 
+    if let Some(mode) = mode {
+        account
+            .options
+            .insert("mode", toml_edit::value(mode.to_string()));
+    }
     if let Some(base) = base {
         account
             .options
@@ -143,52 +155,76 @@ fn without_token() -> ResolvedCredential {
 fn attempt(
     account: &Account,
     http: &dyn HttpClient,
+    runner: &dyn quorgi_providers::command::Runner,
     credential: &ResolvedCredential,
 ) -> Result<Observation, Failure> {
-    antigravity::fetch(
+    antigravity::fetch_with(
         account,
         &FetchContext {
             http,
             now: now(),
             credential,
         },
+        runner,
     )
 }
 
-/// The snapshot the coordinator would store for one attempt with a token.
-fn merged(account: &Account, http: &dyn HttpClient) -> Snapshot {
+/// The snapshot the coordinator would store for one attempt.
+fn merged(
+    account: &Account,
+    http: &dyn HttpClient,
+    runner: &dyn quorgi_providers::command::Runner,
+    credential: &ResolvedCredential,
+) -> Snapshot {
     let previous = Snapshot::unrefreshed(account);
-    match attempt(account, http, &with_token()) {
+    match attempt(account, http, runner, credential) {
         Ok(observation) => Snapshot::observed(account, now(), observation),
         Err(failure) => Snapshot::failed(&previous, failure),
     }
 }
 
-/// One refresh against the two calls the adapter makes: quota, then licenses.
-fn refresh(
+/// One HTTP-mode refresh against the two calls that mode makes: quota, then licenses.
+fn http_refresh(
     quota: Result<HttpResponse, HttpError>,
     plan: Result<HttpResponse, HttpError>,
 ) -> (Snapshot, Replay) {
     let replay = Replay::new(vec![quota, plan]);
-    let snapshot = merged(&account(None), &replay);
+    let stub = Stub::new(Vec::new());
+    let snapshot = merged(&account(Some("http"), None), &replay, &stub, &with_token());
     (snapshot, replay)
 }
 
-/// The recorded capture, which every happy case starts from.
+/// One command-mode refresh: the CLI's report, and no wire call when no token is named.
+fn command_refresh(report: Stub) -> (Snapshot, Stub) {
+    let replay = Replay::new(Vec::new());
+    let snapshot = merged(&account(UNSET, None), &replay, &report, &without_token());
+    (snapshot, report)
+}
+
+/// The wire capture, which every HTTP-mode happy case starts from.
 fn captured() -> (Snapshot, Replay) {
-    let (snapshot, replay) = refresh(recorded_quota(), recorded_plan());
+    let (snapshot, replay) = http_refresh(recorded_quota(), recorded_plan());
     assert_eq!(snapshot.status, Status::Ok, "{:?}", snapshot.error);
     (snapshot, replay)
 }
 
-/// One refresh the quota call refuses, with no license answer queued behind it.
+/// One HTTP-mode refresh whose quota call refuses, with no license answer queued behind.
 fn refused(status: u16, body: impl Into<Vec<u8>>) -> Snapshot {
     let replay = Replay::new(vec![Ok(HttpResponse::new(status, body))]);
-    merged(&account(None), &replay)
+    let stub = Stub::new(Vec::new());
+    merged(&account(Some("http"), None), &replay, &stub, &with_token())
 }
 
 fn error_message(snapshot: &Snapshot) -> &str {
     &snapshot.error.as_ref().expect("an error").message
+}
+
+fn ids(snapshot: &Snapshot) -> Vec<&str> {
+    snapshot
+        .windows
+        .iter()
+        .map(|window| window.id.as_str())
+        .collect()
 }
 
 // ANT-01
@@ -207,15 +243,10 @@ fn the_recorded_capture_becomes_four_windows_and_a_plan() {
         "the body states reset moments, not when it was observed"
     );
 
-    let ids: Vec<&str> = snapshot
-        .windows
-        .iter()
-        .map(|window| window.id.as_str())
-        .collect();
     assert_eq!(
-        ids,
+        ids(&snapshot),
         ["gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"],
-        "the provider's own bucket ids, in summary order"
+        "the provider's own bucket ids, in report order"
     );
 
     let names: Vec<&str> = snapshot
@@ -231,12 +262,15 @@ fn the_recorded_capture_becomes_four_windows_and_a_plan() {
 
     let requests = replay.requests();
     assert_eq!(requests.len(), 2, "quota, then licenses");
-    assert_eq!(requests[0].method, HttpMethod::Get);
+    assert_eq!(requests[0].method, HttpMethod::Post);
     assert_eq!(
         requests[0].url,
-        "https://aicode.googleapis.com/v1alpha:fetchQuotaStatus"
+        "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
     );
-    assert_eq!(requests[0].body, None);
+    assert_eq!(
+        requests[0].body.as_deref(),
+        Some(br#"{"project":"aicode-consumers"}"#.as_slice())
+    );
     assert_eq!(
         requests[0].header_value("Authorization"),
         Some(format!("Bearer {TOKEN}").as_str())
@@ -256,18 +290,18 @@ fn a_fraction_becomes_percentages_and_nothing_else() {
     let weekly = &snapshot.windows[0];
     assert_eq!(weekly.duration_secs, Some(604_800));
     assert!(
-        (weekly.remaining_percent.expect("a remaining percentage") - 98.998_33).abs() < 0.000_01,
+        (weekly.remaining_percent.expect("a remaining percentage") - 92.0).abs() < 0.000_1,
         "{:?}",
         weekly.remaining_percent
     );
     assert!(
-        (weekly.used_percent.expect("a used percentage") - 1.001_67).abs() < 0.000_01,
+        (weekly.used_percent.expect("a used percentage") - 8.0).abs() < 0.000_1,
         "{:?}",
         weekly.used_percent
     );
     assert_eq!(
         weekly.resets_at,
-        Some("2026-12-02T20:26:27Z".parse().expect("timestamp"))
+        Some("2026-11-26T12:00:00Z".parse().expect("timestamp"))
     );
     assert_eq!(weekly.used, None, "a fraction is not a used count");
     assert_eq!(weekly.limit, None);
@@ -277,20 +311,232 @@ fn a_fraction_becomes_percentages_and_nothing_else() {
     assert_eq!(five_hour.duration_secs, Some(18_000));
     assert_eq!(
         five_hour.resets_at,
-        Some("2026-11-26T01:26:27Z".parse().expect("timestamp"))
+        Some("2026-11-20T04:00:00Z".parse().expect("timestamp"))
     );
 
-    // The third-party buckets state no reset; the Gemini weekly clock is not copied onto
-    // them.
-    assert_eq!(snapshot.windows[2].resets_at, None);
+    // The third-party five-hour bucket states no reset; the Gemini clock is not copied
+    // onto it.
     assert_eq!(snapshot.windows[3].resets_at, None);
     assert_eq!(snapshot.windows[3].remaining_percent, Some(100.0));
 }
 
 // ANT-03
 #[test]
+fn the_cli_report_is_the_same_four_windows() {
+    let (snapshot, stub) = command_refresh(recorded_report());
+
+    assert_eq!(snapshot.status, Status::Ok, "{:?}", snapshot.error);
+    assert_eq!(
+        snapshot.plan, None,
+        "no credential is named, so there is no tier to name"
+    );
+    assert_eq!(
+        ids(&snapshot),
+        ["gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"]
+    );
+
+    // The report's own keys, not the wire's: the same facts, one normalisation.
+    let weekly = &snapshot.windows[0];
+    assert!(
+        (weekly.remaining_percent.expect("a remaining percentage") - 92.0).abs() < 0.000_1,
+        "{:?}",
+        weekly.remaining_percent
+    );
+    assert_eq!(
+        weekly.resets_at,
+        Some("2026-11-26T12:00:00Z".parse().expect("timestamp"))
+    );
+    // The CLI says 1970 for a bucket with no reset; that is an absence, not a clock.
+    assert_eq!(snapshot.windows[3].resets_at, None);
+    assert_eq!(snapshot.windows[3].duration_secs, Some(18_000));
+
+    let invocation = &stub.invocations()[0];
+    assert_eq!(invocation.program, "agy");
+    assert_eq!(
+        invocation.args,
+        [
+            "-p",
+            "/quota",
+            "--output-format",
+            "json",
+            "--log-file",
+            "/dev/null"
+        ]
+    );
+    assert_eq!(
+        invocation.timeout.as_secs(),
+        45,
+        "a refresh must not inherit the CLI's minute-long login wait"
+    );
+    assert!(
+        invocation
+            .env
+            .iter()
+            .any(|(name, value)| name == "AGY_CLI_DISABLE_AUTO_UPDATE" && value == "true"),
+        "{:?}",
+        invocation.env
+    );
+}
+
+// ANT-04
+#[test]
+fn a_command_account_with_a_token_still_gets_the_plan() {
+    let replay = Replay::new(vec![recorded_plan()]);
+    let stub = recorded_report();
+    let snapshot = merged(&account(UNSET, None), &replay, &stub, &with_token());
+
+    assert_eq!(snapshot.status, Status::Ok, "{:?}", snapshot.error);
+    assert_eq!(snapshot.plan.as_deref(), Some("Google AI Pro"));
+    assert_eq!(
+        replay.requests().len(),
+        1,
+        "the label is the only wire call this mode makes"
+    );
+}
+
+// ANT-05
+#[test]
+fn a_signed_out_cli_is_unauthenticated_even_though_it_exited_zero() {
+    let (snapshot, _) = command_refresh(Stub::printing(SIGNED_OUT));
+
+    assert_eq!(snapshot.status, Status::Unauthenticated);
+    let message = error_message(&snapshot);
+    assert!(message.contains("not signed in"), "{message}");
+    assert!(message.contains("authentication failed"), "{message}");
+    assert!(snapshot.windows.is_empty(), "a failure keeps no numbers");
+}
+
+// ANT-06
+#[test]
+fn a_cli_that_never_started_is_misconfigured() {
+    let stub = Stub::failing(CommandError::Missing(
+        "No such file or directory".to_string(),
+    ));
+    let (snapshot, _) = command_refresh(stub);
+
+    assert_eq!(snapshot.status, Status::Misconfigured);
+    assert!(error_message(&snapshot).contains("options.binary"));
+}
+
+// ANT-07
+#[test]
+fn a_cli_that_outlives_its_deadline_is_unavailable() {
+    let (snapshot, _) = command_refresh(Stub::failing(CommandError::Timeout));
+
+    assert_eq!(snapshot.status, Status::Unavailable);
+    assert!(error_message(&snapshot).contains("45 seconds"));
+}
+
+// ANT-08
+#[test]
+fn a_cli_that_exits_non_zero_is_unavailable_and_quotes_itself() {
+    let stub = Stub::new(vec![Ok(Output {
+        status: Some(2),
+        stdout: Vec::new(),
+        stderr: b"cannot read the account".to_vec(),
+    })]);
+    let (snapshot, _) = command_refresh(stub);
+
+    assert_eq!(snapshot.status, Status::Unavailable);
+    assert!(error_message(&snapshot).contains("exited with 2"));
+    assert!(error_message(&snapshot).contains("cannot read the account"));
+}
+
+// ANT-09
+#[test]
+fn a_report_that_is_not_a_report_is_unavailable() {
+    for stdout in [br#"not json"#.to_vec(), br#"{"status":"SUCCESS"}"#.to_vec()] {
+        let (snapshot, _) = command_refresh(Stub::printing(stdout.clone()));
+        assert_eq!(
+            snapshot.status,
+            Status::Unavailable,
+            "{}",
+            String::from_utf8_lossy(&stdout)
+        );
+    }
+}
+
+// ANT-10
+#[test]
+fn http_mode_needs_a_credential_and_naming_none_makes_no_request() {
+    let replay = Replay::new(Vec::new());
+    let stub = Stub::new(Vec::new());
+    let failure = attempt(
+        &account(Some("http"), None),
+        &replay,
+        &stub,
+        &without_token(),
+    )
+    .expect_err("no credential");
+
+    assert_eq!(failure.status, Status::Misconfigured);
+    assert!(failure.message.contains("gemini/antigravity"));
+    assert!(replay.requests().is_empty());
+}
+
+// ANT-11
+#[test]
+fn a_refused_token_is_unauthenticated_and_quotes_the_service() {
+    for body in [
+        r#"{"error":{"message":"Request had invalid authentication credentials."}}"#,
+        "",
+    ] {
+        let snapshot = refused(401, body);
+
+        assert_eq!(snapshot.status, Status::Unauthenticated);
+        assert!(error_message(&snapshot).contains("HTTP 401"));
+        assert!(snapshot.windows.is_empty(), "a failure keeps no numbers");
+    }
+}
+
+// ANT-12
+#[test]
+fn the_service_message_is_carried_but_never_the_token() {
+    let body = format!(r#"{{"error":{{"message":"token {TOKEN} was rejected"}}}}"#);
+    let snapshot = refused(401, body);
+
+    assert_eq!(snapshot.status, Status::Unauthenticated);
+    let message = error_message(&snapshot);
+    assert!(message.contains("token"), "{message}");
+    assert!(!message.contains(TOKEN), "the token is redacted: {message}");
+    assert!(message.contains(TOKEN_PLACEHOLDER), "{message}");
+}
+
+// ANT-13
+#[test]
+fn a_rate_limit_and_a_server_error_are_told_apart() {
+    assert_eq!(refused(429, "slow down").status, Status::RateLimited);
+    assert_eq!(refused(500, "boom").status, Status::Unavailable);
+    assert_eq!(refused(403, "no license").status, Status::Unavailable);
+}
+
+// ANT-14
+#[test]
+fn a_body_without_groups_or_with_broken_json_is_unavailable() {
+    let no_report = refused(200, r#"{"buckets":[{"remainingFraction":1}]}"#);
+    assert_eq!(no_report.status, Status::Unavailable);
+    assert!(error_message(&no_report).contains("quota report"));
+
+    let broken = refused(200, "{");
+    assert_eq!(broken.status, Status::Unavailable);
+    assert!(error_message(&broken).contains("malformed JSON"));
+}
+
+// ANT-15
+#[test]
+fn a_transport_error_is_unavailable() {
+    let replay = Replay::new(vec![Err(HttpError::Timeout)]);
+    let stub = Stub::new(Vec::new());
+    let snapshot = merged(&account(Some("http"), None), &replay, &stub, &with_token());
+
+    assert_eq!(snapshot.status, Status::Unavailable);
+    assert!(error_message(&snapshot).contains("timed out"));
+}
+
+// ANT-16
+#[test]
 fn a_quarter_left_is_reported_as_used_three_quarters() {
-    let (snapshot, _) = refresh(
+    let (snapshot, _) = http_refresh(
         Ok(HttpResponse::new(200, QUARTER_LEFT)),
         Ok(HttpResponse::new(404, "no")),
     );
@@ -302,10 +548,10 @@ fn a_quarter_left_is_reported_as_used_three_quarters() {
     assert_eq!(snapshot.plan, None, "a failed label costs the label only");
 }
 
-// ANT-04
+// ANT-17
 #[test]
 fn an_unknown_span_keeps_its_own_text_and_states_no_length() {
-    let (snapshot, _) = refresh(
+    let (snapshot, _) = http_refresh(
         Ok(HttpResponse::new(200, UNKNOWN_SPAN)),
         Ok(HttpResponse::new(404, "no")),
     );
@@ -322,27 +568,22 @@ fn an_unknown_span_keeps_its_own_text_and_states_no_length() {
     );
 }
 
-// ANT-05
+// ANT-18
 #[test]
 fn a_bucket_id_seen_twice_is_made_unique() {
-    let (snapshot, _) = refresh(
+    let (snapshot, _) = http_refresh(
         Ok(HttpResponse::new(200, SAME_KEY_TWICE)),
         Ok(HttpResponse::new(404, "no")),
     );
 
-    let ids: Vec<&str> = snapshot
-        .windows
-        .iter()
-        .map(|window| window.id.as_str())
-        .collect();
-    assert_eq!(ids, ["x", "x-2"]);
+    assert_eq!(ids(&snapshot), ["x", "x-2"]);
 }
 
-// ANT-06
+// ANT-19
 #[test]
-fn an_empty_summary_is_an_ok_account_with_no_windows() {
-    let (snapshot, _) = refresh(
-        Ok(HttpResponse::new(200, EMPTY_SUMMARY)),
+fn an_empty_report_is_an_ok_account_with_no_windows() {
+    let (snapshot, _) = http_refresh(
+        Ok(HttpResponse::new(200, EMPTY_REPORT)),
         Ok(HttpResponse::new(404, "no")),
     );
 
@@ -350,104 +591,17 @@ fn an_empty_summary_is_an_ok_account_with_no_windows() {
     assert!(snapshot.windows.is_empty());
 }
 
-// ANT-07
-#[test]
-fn a_refused_token_is_unauthenticated_and_quotes_the_service() {
-    for body in [
-        r#"{"error":{"message":"Request had invalid authentication credentials."}}"#,
-        "",
-    ] {
-        let snapshot = refused(401, body);
-
-        assert_eq!(snapshot.status, Status::Unauthenticated);
-        assert!(error_message(&snapshot).contains("HTTP 401"));
-        assert!(snapshot.windows.is_empty(), "a failure keeps no numbers");
-    }
-}
-
-// ANT-08
-#[test]
-fn the_service_message_is_carried_but_never_the_token() {
-    let body = format!(r#"{{"error":{{"message":"token {TOKEN} was rejected"}}}}"#);
-    let snapshot = refused(401, body);
-
-    assert_eq!(snapshot.status, Status::Unauthenticated);
-    let message = error_message(&snapshot);
-    assert!(message.contains("token"), "{message}");
-    assert!(!message.contains(TOKEN), "the token is redacted: {message}");
-    assert!(message.contains(TOKEN_PLACEHOLDER), "{message}");
-}
-
-// ANT-09
-#[test]
-fn a_rate_limit_and_a_server_error_are_told_apart() {
-    assert_eq!(refused(429, "slow down").status, Status::RateLimited);
-    assert_eq!(refused(500, "boom").status, Status::Unavailable);
-    assert_eq!(refused(403, "no license").status, Status::Unavailable);
-}
-
-// ANT-10
-#[test]
-fn a_body_without_a_summary_or_with_broken_json_is_unavailable() {
-    let no_summary = refused(200, r#"{"buckets":[{"remainingFraction":1}]}"#);
-    assert_eq!(no_summary.status, Status::Unavailable);
-    assert!(error_message(&no_summary).contains("quota summary"));
-
-    let broken = refused(200, "{");
-    assert_eq!(broken.status, Status::Unavailable);
-    assert!(error_message(&broken).contains("malformed JSON"));
-}
-
-// ANT-11
-#[test]
-fn a_transport_error_is_unavailable() {
-    let replay = Replay::new(vec![Err(HttpError::Timeout)]);
-    let snapshot = merged(&account(None), &replay);
-
-    assert_eq!(snapshot.status, Status::Unavailable);
-    assert!(error_message(&snapshot).contains("timed out"));
-}
-
-// ANT-12
-#[test]
-fn a_token_is_required_and_naming_none_makes_no_request() {
-    let replay = Replay::new(Vec::new());
-    let failure = attempt(&account(None), &replay, &without_token()).expect_err("no credential");
-
-    assert_eq!(failure.status, Status::Misconfigured);
-    assert!(failure.message.contains("needs a credential"));
-    assert!(replay.requests().is_empty());
-}
-
-// ANT-13
-#[test]
-fn a_configured_host_replaces_the_default_one() {
-    let replay = Replay::new(vec![recorded_quota(), recorded_plan()]);
-    let snapshot = merged(&account(Some("https://example.test/")), &replay);
-
-    assert_eq!(snapshot.status, Status::Ok);
-    assert_eq!(
-        replay.requests()[0].url,
-        "https://example.test/v1alpha:fetchQuotaStatus"
-    );
-}
-
-// ANT-14
+// ANT-20
 #[test]
 fn an_absent_fraction_is_an_exhausted_window_not_a_missing_one() {
-    let (snapshot, _) = refresh(
+    let (snapshot, _) = http_refresh(
         Ok(HttpResponse::new(200, EXHAUSTED)),
         Ok(HttpResponse::new(404, "no")),
     );
 
     assert_eq!(snapshot.status, Status::Ok);
-    let ids: Vec<&str> = snapshot
-        .windows
-        .iter()
-        .map(|window| window.id.as_str())
-        .collect();
     assert_eq!(
-        ids,
+        ids(&snapshot),
         ["3p-weekly", "3p-5h"],
         "the exhausted bucket keeps its window"
     );
@@ -458,6 +612,25 @@ fn an_absent_fraction_is_an_exhausted_window_not_a_missing_one() {
     assert_eq!(exhausted.duration_secs, Some(18_000));
     assert_eq!(
         exhausted.resets_at,
-        Some("2026-11-26T11:24:34Z".parse().expect("timestamp"))
+        Some("2026-11-20T09:00:00Z".parse().expect("timestamp"))
+    );
+}
+
+// ANT-21
+#[test]
+fn a_configured_host_replaces_the_default_one() {
+    let replay = Replay::new(vec![recorded_quota(), recorded_plan()]);
+    let stub = Stub::new(Vec::new());
+    let snapshot = merged(
+        &account(Some("http"), Some("https://example.test/")),
+        &replay,
+        &stub,
+        &with_token(),
+    );
+
+    assert_eq!(snapshot.status, Status::Ok);
+    assert_eq!(
+        replay.requests()[0].url,
+        "https://example.test/v1internal:retrieveUserQuotaSummary"
     );
 }

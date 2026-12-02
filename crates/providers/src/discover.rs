@@ -22,9 +22,10 @@
 //!   environment variable is a third source the documentation names, but only the two
 //!   files are offered: a developer key is unproven against the endpoint this adapter
 //!   reads, and a candidate that cannot answer is worse than none.
-//! - **antigravity** reports one keychain candidate when the `agy` CLI's
-//!   `~/.gemini/antigravity-cli` directory exists. Like qianwen, it does not read the
-//!   keychain entry: the candidate names `gemini/antigravity` for the user to confirm.
+//! - **antigravity** reports one candidate when the `agy` CLI's
+//!   `~/.gemini/antigravity-cli` directory exists: command mode, whose login the CLI
+//!   owns, so no credential is named. The keychain entry is never read, here or by the
+//!   default mode.
 //!
 //! Every other registered provider answers [`Availability::Unsupported`], so the
 //! command says "not in this build" instead of staying silent.
@@ -267,21 +268,14 @@ fn qianwen_cli(ctx: &Context<'_>) -> Report {
 
 // --- antigravity --------------------------------------------------------------
 
-/// One keychain candidate when the `agy` CLI has a config directory.
+/// One candidate when the `agy` CLI has a config directory.
 ///
-/// The CLI writes its OAuth token to `gemini/antigravity`; its config directory is the
-/// evidence that it has run and logged in. Discovery names the item and does not read
-/// it, so an account is never created by looking.
+/// The CLI owns its own login and refreshes its own token, so the candidate names no
+/// credential: command mode never reads the keychain, and a candidate that pointed at it
+/// would fail an otherwise working account the moment the token expired. A person who
+/// wants the wire instead writes `options.mode = "http"` and the keychain credential
+/// themselves; discovery never proposes a credential the default mode would not use.
 fn antigravity_cli(ctx: &Context<'_>) -> Report {
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = ctx;
-        return unavailable(
-            antigravity::ID,
-            "keychain credentials are not supported on this platform".to_string(),
-        );
-    }
-
     let Some(home) = ctx.home else {
         return report(antigravity::ID, Vec::new());
     };
@@ -294,11 +288,11 @@ fn antigravity_cli(ctx: &Context<'_>) -> Report {
         antigravity::ID,
         vec![Candidate {
             provider: antigravity::ID,
-            source: format!("{} (keychain gemini/antigravity)", directory.display()),
+            source: format!("{} (agy CLI)", directory.display()),
             suggested_id: antigravity::ID.to_string(),
-            credential_kind: CredentialKind::Keychain,
-            credential_name: Some("gemini/antigravity".to_string()),
-            options: Vec::new(),
+            credential_kind: CredentialKind::None,
+            credential_name: None,
+            options: vec![("mode".to_string(), "command".to_string())],
         }],
     )
 }

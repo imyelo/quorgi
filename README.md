@@ -171,7 +171,7 @@ quorgi setup --apply  # write Herdr config, plugin manifest, and keybinding
 | `qianwen` | Token plan windows and pay-as-you-go balance | `keychain`, `file`, or `managed` | `~/.qianwen` |
 | `deepseek` | Prepaid balance per currency | API key | No |
 | `pen` | Plan name and period allowances | `file` (session JSON) | `~/.pencil` |
-| `antigravity` | Gemini and third-party windows, plan name | `keychain` (`gemini/antigravity`) | `~/.gemini/antigravity-cli` |
+| `antigravity` | Gemini and third-party windows, plan name | `none` (the `agy` CLI's own login), or `keychain` (`gemini/antigravity`) for the wire mode | `~/.gemini/antigravity-cli` |
 
 See [the provider reference](docs/providers.md) for options, defaults, and endpoint behavior.
 

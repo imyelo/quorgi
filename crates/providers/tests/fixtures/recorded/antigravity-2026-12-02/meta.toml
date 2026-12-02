@@ -1,0 +1,9 @@
+# Two real captures, scrubbed, from this machine and one account, on 2026-12-02.
+synthetic = false
+recorded = true
+recorded_on = "2026-12-02"
+source = "command-quota.json is what `agy -p /quota --output-format json --log-file /dev/null` printed for this account; quota.json is the same account's answer to POST https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary; licenses.json is the 2026-11-25 capture of GET https://aicode.googleapis.com/v1alpha:fetchLicenses, carried over because the tier does not move"
+request_header = "quota.json: Authorization: Bearer <the CLI's OAuth token>, User-Agent: antigravity/cli/…; licenses.json: Authorization: Bearer <the same token>, User-Agent: quorgi/…"
+http_status = 200
+redaction = "both quota bodies had their fractions and every instant replaced with one nominal set, as if captured at 2026-11-20T00:00:00Z (weekly reset 6d12h ahead, five-hour 4h, third-party weekly 1d); the descriptions and the printed `response` lines were rewritten to agree. Key order, bucket ids, labels, group descriptions and the zero instant are as captured, because the shape is what the fixture is for. The licence body holds a tier name and an upgrade pitch and no account data, and is unchanged"
+note = "Both quota bodies name the same two families and now carry the same nominal numbers, which is what the two modes must agree on. They differ on the third-party five-hour bucket: the command report states 1970-01-01T00:00:00Z, its way of saying that bucket has no reset, and the wire omits the field."

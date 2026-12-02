@@ -309,6 +309,12 @@ fn validate_account(account: &AccountInput, config: &Config) -> Result<(), ExitC
             return Err(fail("New API options.mode must be account or token"));
         }
     }
+    if account.provider == "antigravity"
+        && let Some(mode) = account.options.get("mode")
+        && providers::antigravity::Mode::resolve(Some(mode)).is_err()
+    {
+        return Err(fail("Antigravity options.mode must be command or http"));
+    }
     if account.provider == "magpie"
         && !account
             .options

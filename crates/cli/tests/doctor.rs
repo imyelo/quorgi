@@ -417,6 +417,95 @@ fn an_expired_jwt_is_reported_with_its_expiry_moment() {
     assert!(!output.stdout.contains(&expired), "the token leaked");
 }
 
+// DOC-04b
+#[test]
+fn an_expired_token_is_a_warning_for_a_provider_that_renews_it_itself() {
+    let home = temp_home();
+    let expired = synthetic_jwt(Timestamp::now().as_second() - 120);
+    write(
+        home.path(),
+        "config.toml",
+        concat!(
+            "[[accounts]]\n",
+            "id = \"antigravity\"\n",
+            "provider = \"antigravity\"\n",
+            "credential = { kind = \"secret\", name = \"antigravity\" }\n",
+        ),
+    );
+    write_secrets(home.path(), &format!("antigravity = \"{expired}\"\n"));
+    snapshot(home.path(), "antigravity", "antigravity", "ok", None, None);
+
+    let output = run(home.path(), &["doctor", "--json"]);
+    let value = envelope(&output);
+
+    assert_eq!(
+        status(&value, "account.token"),
+        "warn",
+        "command mode runs the CLI, which renews this token on the way"
+    );
+    let detail = detail(&value, "account.token");
+    assert!(detail.contains("expired at"), "{detail}");
+    assert!(detail.contains("renews it itself"), "{detail}");
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+    assert!(!output.stdout.contains(&expired), "the token leaked");
+}
+
+// DOC-04c
+#[test]
+fn an_http_mode_account_without_a_credential_is_named_before_any_request() {
+    let home = temp_home();
+    write(
+        home.path(),
+        "config.toml",
+        concat!(
+            "[[accounts]]\n",
+            "id = \"antigravity\"\n",
+            "provider = \"antigravity\"\n",
+            "credential = { kind = \"none\" }\n",
+            "options = { mode = \"http\" }\n",
+        ),
+    );
+    snapshot(home.path(), "antigravity", "antigravity", "ok", None, None);
+
+    let output = run(home.path(), &["doctor", "--json"]);
+    let value = envelope(&output);
+
+    assert_eq!(status(&value, "account.antigravity_mode"), "fail");
+    let detail = detail(&value, "account.antigravity_mode");
+    assert!(detail.contains("keychain"), "{detail}");
+    assert!(detail.contains("gemini/antigravity"), "{detail}");
+    assert_eq!(output.code, 1);
+}
+
+// DOC-04d
+#[test]
+fn a_command_mode_account_is_not_asked_for_a_credential() {
+    let home = temp_home();
+    write(
+        home.path(),
+        "config.toml",
+        concat!(
+            "[[accounts]]\n",
+            "id = \"antigravity\"\n",
+            "provider = \"antigravity\"\n",
+            "credential = { kind = \"none\" }\n",
+            "options = { mode = \"command\" }\n",
+        ),
+    );
+    snapshot(home.path(), "antigravity", "antigravity", "ok", None, None);
+
+    let output = run(home.path(), &["doctor", "--json"]);
+    let value = envelope(&output);
+
+    assert_eq!(status(&value, "account.antigravity_mode"), "ok");
+    assert!(
+        detail(&value, "account.antigravity_mode").contains("owns the login"),
+        "{}",
+        detail(&value, "account.antigravity_mode")
+    );
+    assert_eq!(output.code, 0, "stderr: {}", output.stderr);
+}
+
 // DOC-05
 #[test]
 fn the_three_ways_to_be_unauthenticated_read_differently() {

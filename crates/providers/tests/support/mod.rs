@@ -10,6 +10,7 @@
 //! report comes third, so its body is queued only behind a reset answer.
 
 use quorgi_core::domain::{Account, AccountId, CredentialKind, CredentialRef, ProviderId};
+use quorgi_providers::command::{self, Invocation, Output, Runner};
 use quorgi_providers::http::{HttpClient, HttpError, HttpRequest, HttpResponse};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -142,5 +143,61 @@ impl HttpClient for Replay {
             .expect("responses lock")
             .pop_front()
             .unwrap_or_else(|| Err(HttpError::Transport("no response queued".to_string())))
+    }
+}
+
+/// A scripted child-process runner: one queued answer per run.
+///
+/// The adapter under test builds the invocation it would really run, so a case can
+/// assert the program, its arguments and its deadline as well as the answer. Nothing
+/// here starts a process.
+pub struct Stub {
+    outputs: Mutex<VecDeque<Result<Output, command::CommandError>>>,
+    invocations: Mutex<Vec<Invocation>>,
+}
+
+impl Stub {
+    pub fn new(outputs: Vec<Result<Output, command::CommandError>>) -> Self {
+        Self {
+            outputs: Mutex::new(outputs.into()),
+            invocations: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// One successful run that printed `stdout`.
+    pub fn printing(stdout: impl Into<Vec<u8>>) -> Self {
+        Self::new(vec![Ok(Output {
+            status: Some(0),
+            stdout: stdout.into(),
+            stderr: Vec::new(),
+        })])
+    }
+
+    /// One run that never produced an answer.
+    pub fn failing(error: command::CommandError) -> Self {
+        Self::new(vec![Err(error)])
+    }
+
+    pub fn invocations(&self) -> Vec<Invocation> {
+        self.invocations.lock().expect("invocations lock").clone()
+    }
+}
+
+impl Runner for Stub {
+    fn run(&self, invocation: &Invocation) -> Result<Output, command::CommandError> {
+        self.invocations
+            .lock()
+            .expect("invocations lock")
+            .push(invocation.clone());
+
+        self.outputs
+            .lock()
+            .expect("outputs lock")
+            .pop_front()
+            .unwrap_or_else(|| {
+                Err(command::CommandError::Failed(
+                    "no output queued".to_string(),
+                ))
+            })
     }
 }

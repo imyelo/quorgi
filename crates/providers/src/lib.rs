@@ -39,6 +39,16 @@ pub struct FetchContext<'a> {
     pub credential: &'a ResolvedCredential,
 }
 
+/// Whether one refresh needs a resolved credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialNeed {
+    /// The adapter sends a token; an account without one is `misconfigured`.
+    Required,
+    /// The adapter can work without one, because the source owns its own login. A token,
+    /// when the account names one, still decorates what it returns.
+    Optional,
+}
+
 /// One registered provider: what it is called, when it should be refreshed, and how.
 struct Registration {
     id: &'static str,
@@ -49,6 +59,7 @@ struct Registration {
     default_ttl_secs: u64,
     options: &'static [&'static str],
     endpoint_paths: &'static [&'static str],
+    credential: CredentialNeed,
     fetch: fn(&Account, &FetchContext<'_>) -> Result<Observation, Failure>,
 }
 
@@ -66,7 +77,14 @@ macro_rules! registry {
         Some($short)
     };
 
-    ($($module:ident $(=> $short:literal)?),* $(,)?) => {
+    (@credential) => {
+        CredentialNeed::Required
+    };
+    (@credential [no_credential]) => {
+        CredentialNeed::Optional
+    };
+
+    ($( $([$needs:ident])? $module:ident $(=> $short:literal)? ),* $(,)?) => {
         /// Provider ids this build can validate and query, in registry order.
         pub const PROVIDER_IDS: &[&str] = &[$($module::ID),*];
 
@@ -79,6 +97,7 @@ macro_rules! registry {
                 default_ttl_secs: $module::DEFAULT_TTL_SECS,
                 options: $module::OPTIONS,
                 endpoint_paths: $module::ENDPOINT_PATHS,
+                credential: registry!(@credential $([$needs])?),
                 fetch: $module::fetch,
             }),*
         ];
@@ -95,7 +114,9 @@ registry!(
     qianwen,
     deepseek => "DS",
     pen => "PEN",
-    antigravity => "AGY"
+    // The default mode asks the CLI, which owns its own login; a token only names the
+    // plan. An expired keychain entry must not fail a refresh it is not used for.
+    [no_credential] antigravity => "AGY"
 );
 
 /// The registry entry for one id, if this build registers it.
@@ -143,6 +164,14 @@ pub fn endpoint_paths(id: &str) -> &'static [&'static str] {
     registration(id).map_or(&[], |entry| entry.endpoint_paths)
 }
 
+/// Whether a refresh of this provider needs a credential at all.
+///
+/// An unregistered id answers [`CredentialNeed::Required`], the stricter of the two: no
+/// adapter is there to use a missing token.
+pub fn credential_need(id: &str) -> CredentialNeed {
+    registration(id).map_or(CredentialNeed::Required, |entry| entry.credential)
+}
+
 /// Adapter defaults, minus any `[providers.<id>]` override of either value.
 ///
 /// One implementation for every adapter, so a provider cannot interpret the two
@@ -181,6 +210,7 @@ mod common;
 
 pub mod antigravity;
 pub mod codex;
+pub mod command;
 pub mod deepseek;
 pub mod discover;
 pub mod http;

@@ -601,7 +601,7 @@ fn block(
     checks.push(expiry_check(
         token,
         read.as_ref().ok().and_then(|stored| stored.expires_at),
-        account.credential.kind,
+        account,
         now,
     ));
     checks.push(status_check(&stored, &redactor));
@@ -615,6 +615,9 @@ fn block(
         checks.push(check);
     }
     if let Some(check) = newapi_mode_check(account, token, credential_id) {
+        checks.push(check);
+    }
+    if let Some(check) = antigravity_mode_check(account) {
         checks.push(check);
     }
     if let Some(check) = newapi_unlimited_check(account, credential_id, &stored) {
@@ -689,12 +692,19 @@ fn source(account: &Account, secrets: &Path) -> String {
 ///
 /// A token that is not a JWT cannot be judged: it is `skip`, not `ok`, so a reader
 /// knows the question was not answered rather than answered well.
+///
+/// A provider whose source owns its own login never fails this check. Its refresh runs
+/// that login and renews the token on the way, so an expired entry costs the plan name
+/// and nothing else — the failure belongs to the credential, not to the account.
 fn expiry_check(
     token: Option<&str>,
     stated: Option<Timestamp>,
-    kind: CredentialKind,
+    account: &Account,
     now: Timestamp,
 ) -> Check {
+    let kind = account.credential.kind;
+    let self_renewing = providers::credential_need(account.provider.as_str())
+        == providers::CredentialNeed::Optional;
     let stated_expiry = stated;
     let expiry = stated_expiry.or_else(|| token.and_then(credential::expiry));
     let Some(expiry) = expiry else {
@@ -709,7 +719,15 @@ fn expiry_check(
     };
 
     let remaining = expiry.as_second() - now.as_second();
-    if remaining <= 0 {
+    if remaining <= 0 && self_renewing {
+        Check::warn(
+            "account.token",
+            format!(
+                "expired at {expiry} ({} ago); this provider renews it itself, so only the plan name is missing until then",
+                duration(-remaining)
+            ),
+        )
+    } else if remaining <= 0 {
         Check::fail(
             "account.token",
             format!(
@@ -730,7 +748,11 @@ fn expiry_check(
             format!(
                 "expires at {expiry} (in {}); {}",
                 duration(remaining),
-                renew_hint(kind)
+                if self_renewing {
+                    "this provider renews it itself; only the plan name would lapse"
+                } else {
+                    renew_hint(kind)
+                }
             ),
         )
     } else {
@@ -990,6 +1012,62 @@ fn gateway_root(provider: &str, path: &str) -> bool {
 /// hit. Two mismatches earn a sentence, because each one is a 401 that blames the
 /// credential: an `sk-` key in account mode, and a credential that is not an `sk-` key
 /// in token mode. Only NewAPI accounts get the row.
+/// Which of Antigravity's two modes an account will run in, and whether it can.
+///
+/// The modes need different things. Command mode asks the `agy` CLI, which owns its own
+/// login, so no credential is needed and a binary has to exist. HTTP mode asks the
+/// service with the stored token, so an account with `kind = "none"` cannot work.
+/// `options.mode` decides, exactly as it does for NewAPI: nothing reads the credential
+/// to pick a transport, and an unknown spelling is named rather than defaulted.
+///
+/// The row leaves the binary's existence to the refresh. Doctor reads files and makes no
+/// requests; whether `agy` answers is the live check's question, not this one's.
+fn antigravity_mode_check(account: &Account) -> Option<Check> {
+    const PROVIDER: &str = "antigravity";
+
+    if account.provider.as_str() != PROVIDER {
+        return None;
+    }
+
+    let configured = account.option_text("mode");
+    let mode = match providers::antigravity::Mode::resolve(configured.as_deref()) {
+        Ok(mode) => mode,
+        Err(failure) => {
+            return Some(Check::fail(
+                "account.antigravity_mode",
+                redact(&failure.message),
+            ));
+        }
+    };
+
+    let selector = match configured.as_deref() {
+        Some(value) => format!("options.mode = \"{value}\""),
+        None => "no options.mode, so command mode".to_string(),
+    };
+
+    Some(match mode {
+        providers::antigravity::Mode::Command => Check::ok(
+            "account.antigravity_mode",
+            format!("{selector}: asks the agy CLI, which owns the login"),
+        ),
+        providers::antigravity::Mode::Http => {
+            if account.credential.kind == CredentialKind::None {
+                Check::fail(
+                    "account.antigravity_mode",
+                    format!(
+                        "{selector}, but the account names no credential; HTTP mode needs credential = {{ kind = \"keychain\", name = \"gemini/antigravity\" }}, or remove options.mode"
+                    ),
+                )
+            } else {
+                Check::ok(
+                    "account.antigravity_mode",
+                    format!("{selector}: asks the service with the stored token"),
+                )
+            }
+        }
+    })
+}
+
 fn newapi_mode_check(
     account: &Account,
     token: Option<&str>,

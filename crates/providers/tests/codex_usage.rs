@@ -8,6 +8,8 @@
 //! it: resolve the credential, then merge the answer with the previous snapshot. That
 //! merge is tested where it lives, in `crates/core/tests/coordination.rs`.
 
+// The shared replay harness serves every adapter's cases; this file uses part of it.
+#[allow(dead_code)]
 mod support;
 
 use std::path::Path;

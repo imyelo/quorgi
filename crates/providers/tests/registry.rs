@@ -107,7 +107,7 @@ fn an_unregistered_account_is_refused_by_the_registry_without_a_request() {
 }
 
 #[test]
-fn antigravity_discovery_offers_the_cli_keychain_without_reading_it() {
+fn antigravity_discovery_offers_the_cli_in_command_mode_without_a_credential() {
     let home = tempfile::TempDir::new().expect("temp home");
     std::fs::create_dir_all(home.path().join(".gemini").join("antigravity-cli"))
         .expect("the agy config directory");
@@ -131,12 +131,14 @@ fn antigravity_discovery_offers_the_cli_keychain_without_reading_it() {
     assert_eq!(candidate.suggested_id, "antigravity");
     assert_eq!(
         candidate.credential_kind,
-        quorgi_core::domain::CredentialKind::Keychain
+        quorgi_core::domain::CredentialKind::None,
+        "command mode asks the CLI, which owns its own login"
     );
+    assert_eq!(candidate.credential_name, None);
     assert_eq!(
-        candidate.credential_name.as_deref(),
-        Some("gemini/antigravity"),
-        "the entry the agy CLI writes"
+        candidate.options,
+        [("mode".to_string(), "command".to_string())],
+        "the mode is written down rather than inferred from a credential"
     );
     assert!(replay.requests().is_empty(), "discovery reads no secret");
 }

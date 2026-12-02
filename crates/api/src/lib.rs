@@ -26,7 +26,7 @@ use quorgi_core::clock::{Clock, SystemClock};
 use quorgi_core::config::{self, Config};
 pub use quorgi_core::coordinator::Trigger;
 use quorgi_core::coordinator::{Coordinator, Outcome, REFRESH_TIMEOUT, RefreshPolicy};
-use quorgi_core::credential;
+use quorgi_core::credential::{self, ResolvedCredential};
 pub use quorgi_core::domain::{Account, Status};
 use quorgi_core::domain::{ErrorInfo, Failure, Observation, Snapshot};
 use quorgi_core::envelope;
@@ -38,7 +38,7 @@ use quorgi_core::state::StateStore;
 use quorgi_core::store::SnapshotStore;
 use quorgi_core::trigger;
 pub use quorgi_providers::http::{HttpClient, ReqwestClient};
-use quorgi_providers::{FetchContext, PROVIDER_IDS, fetch, pubip};
+use quorgi_providers::{CredentialNeed, FetchContext, PROVIDER_IDS, credential_need, fetch, pubip};
 
 pub use quorgi_core::accounts::{AccountView, render_list_json};
 pub use startup::StartupProblem;
@@ -491,13 +491,29 @@ impl App {
 /// The credential is resolved in core, so the adapter is handed a token and never
 /// learns where it came from. A resolution failure is an attempt that produced no
 /// data; the coordinator turns it into a snapshot without erasing the last one.
+///
+/// A provider whose source owns its own login says so in the registry, and then a
+/// credential that cannot be resolved is no failure at all: Antigravity in command mode
+/// asks its own CLI, which refreshes the token itself, so an hourly expiry must not stop
+/// the refresh that would renew it. The adapter still decides what a missing token means
+/// for the mode it was configured with.
 fn attempt(
     account: &Account,
     http: &dyn HttpClient,
     secrets: &Path,
     now: Timestamp,
 ) -> Result<Observation, Failure> {
-    let credential = credential::resolve(&account.credential, secrets, now)?;
+    let credential = match credential::resolve(&account.credential, secrets, now) {
+        Ok(credential) => credential,
+        Err(_) if credential_need(account.provider.as_str()) == CredentialNeed::Optional => {
+            ResolvedCredential {
+                access_token: None,
+                account_id: None,
+                expires_at: None,
+            }
+        }
+        Err(failure) => return Err(failure),
+    };
     let context = FetchContext {
         http,
         now,

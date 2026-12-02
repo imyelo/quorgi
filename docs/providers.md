@@ -100,6 +100,14 @@ Reads pen.dev plan name and period allowances (agent days, image generations, an
 
 Reads Google Antigravity (`agy` CLI) 5-hour and weekly quota windows for Gemini and third-party model families, plus the plan tier name.
 
-- **Credential.** Use `keychain` (`gemini/antigravity`) holding the `agy` CLI OAuth token.
-- **Options.** Accepts `base_url` (default `https://aicode.googleapis.com`).
-- **Discovery.** Reports a `keychain` candidate when `~/.gemini/antigravity-cli` exists on macOS or Linux.
+Two modes, chosen by `options.mode`. Nothing is inferred from the credential.
+
+- **Command mode** (default, `options.mode = "command"`). Runs `agy -p /quota --output-format json` and reads its answer. The CLI owns its login and refreshes its own token, so no credential is needed and quorgi sends nothing to Google. Takes 12–25 seconds per refresh, because the CLI starts a language server first.
+  - **Options.** `binary` names the program (default `agy`, found on `PATH`).
+  - **Credential.** Usually `none`. A token, when the account names one, only buys the plan label.
+- **HTTP mode** (`options.mode = "http"`). Asks the AI Code service directly with the CLI's stored OAuth token.
+  - **Credential.** `keychain` with name `gemini/antigravity`.
+  - **Options.** Accepts `base_url` (default `https://daily-cloudcode-pa.googleapis.com`).
+  - **Caveat.** The service only answers a client that names itself the CLI, so this mode sends `agy`'s `User-Agent`. That impersonation is an opt-in trade, and `.scratch/antigravity-provider/issues/01-ask-agy-for-a-license.md` records the upstream request for a licence that would remove it.
+- **Discovery.** Reports one `none` candidate, already in command mode, when `~/.gemini/antigravity-cli` exists.
+- **Validation.** `options.mode` is the switch and nothing infers it from the credential (the same rule `newapi` follows). `settings apply` refuses a spelling that is neither `command` nor `http`, and `doctor` reports the mode as `account.antigravity_mode`, including an `http` account that names no credential.

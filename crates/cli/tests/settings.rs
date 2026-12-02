@@ -282,6 +282,38 @@ fn invalid_input_does_not_modify_config_and_old_mode_inference_remains_editable(
 }
 
 #[test]
+fn an_antigravity_mode_is_checked_by_name_and_kept_as_written() {
+    let home = temp_home();
+    let original = "[[accounts]]\nid='agy'\nprovider='antigravity'\ncredential={kind='none'}\n[accounts.options]\nmode=' HTTP '\n";
+    fs::write(home.path().join("config.toml"), original).expect("config");
+    let current = read(home.path());
+    let mut account = current["accounts"][0].clone();
+    account["label"] = json!("Renamed agy");
+    let edited = apply(
+        home.path(),
+        json!({"revision":current["revision"],"op":"edit_account","account":account}),
+    );
+    assert_eq!(edited.code, 0, "{}", edited.stderr);
+    assert_eq!(
+        envelope(&edited)["accounts"][0]["options"]["mode"],
+        " HTTP "
+    );
+
+    let current = read(home.path());
+    let before = fs::read_to_string(home.path().join("config.toml")).expect("config");
+    let typo = apply(
+        home.path(),
+        json!({"revision":current["revision"],"op":"add_account","account":{"id":"agy-typo","provider":"antigravity","label":"Typo","enabled":true,"credential":{"kind":"none"},"options":{"mode":"curl"}}}),
+    );
+    assert_eq!(typo.code, 2);
+    assert!(typo.stderr.contains("command or http"), "{}", typo.stderr);
+    assert_eq!(
+        fs::read_to_string(home.path().join("config.toml")).expect("config"),
+        before
+    );
+}
+
+#[test]
 fn editing_a_newapi_account_preserves_a_valid_handwritten_mode() {
     let home = temp_home();
     let original = "[[accounts]]\nid='relay'\nprovider='newapi'\ncredential={kind='env',name='RELAY_KEY'}\n[accounts.options]\nbase_url='https://relay.example'\nmode=' Token '\n";
