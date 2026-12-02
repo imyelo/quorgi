@@ -1,0 +1,32 @@
+#!/bin/bash
+#MISE description="Sign and notarize an existing Quorgi DMG using the local macOS keychain"
+#USAGE arg "<input>" help="Path to the existing Quorgi DMG"
+#USAGE arg "[output]" help="New DMG path (default: signed/<input filename> next to the input)"
+#USAGE flag "--skip-notarize" help="Sign without submitting to Apple's notary service"
+set -euo pipefail
+
+project_root=$MISE_PROJECT_ROOT
+cd "$MISE_ORIGINAL_CWD"
+input=$usage_input
+if [[ ! -f "$input" || -L "$input" || "$input" != *.dmg ]]; then
+  printf 'Expected an existing .dmg file: %s\n' "$input" >&2
+  exit 1
+fi
+
+config="$project_root/packages/desktop/mygo.json"
+identity=${MYGO_SIGN:-$(/usr/bin/plutil -extract macos.signingIdentity raw -o - "$config")}
+profile=""
+if [[ ${usage_skip_notarize:-false} != true ]]; then
+  profile=$(/usr/bin/plutil -extract macos.notarize.keychainProfile raw -o - "$config")
+  [[ -n "$profile" ]] || { echo 'Set a notary keychain profile or use --skip-notarize.' >&2; exit 1; }
+fi
+
+output=${usage_output:-}
+if [[ -z "$output" ]]; then
+  signed_dir="$(dirname -- "$input")/signed"
+  mkdir -p -- "$signed_dir"
+  output="$signed_dir/${input##*/}"
+fi
+
+/bin/bash "$project_root/scripts/sign-macos.sh" "$input" "$output" "$identity" "$profile"
+printf 'Signed disk image: %s\n' "$output"

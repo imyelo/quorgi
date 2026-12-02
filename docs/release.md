@@ -151,6 +151,20 @@ An API key (team key, `Developer` role) is revocable on its own, unlike the app-
 
 The difference is visible in Gatekeeper's verdict: `spctl -a -vv -t exec Quorgi.app` reports `source=Unnotarized Developer ID` until the ticket is stapled, and `accepted` after.
 
+#### Sign an existing disk image on your Mac
+
+With the Developer ID identity and notary profile set up as above, run:
+
+```sh
+mise run sign-macos target/desktop/darwin-universal/quorgi-0.2.2.dmg
+```
+
+The task uses the identity and profile from `packages/desktop/mygo.json` and your local keychain. It signs the bundled CLI and app, notarizes and staples the app, then signs, notarizes and staples the new DMG. It saves the result in `signed/` beside the input, with the original filename. An existing output file stops the task. To select another destination, pass its path as the second argument. Use `--skip-notarize` for a signing-only run or `MYGO_SIGN` to select another signing identity.
+
+For a manual release, upload the finished DMG under its release filename. Run `shasum -a 256` on that DMG and update its entry in the release's `SHA256SUMS.txt` before updating the Homebrew cask.
+
+#### CI signing credentials
+
 Configure all three `MACOS_SIGNING_*` secrets in the `macos-signing` environment for Developer ID signing. Add all three `MACOS_NOTARY_*` secrets for notarization. With all six absent, CI publishes the original ad-hoc image. An incomplete credential group fails the release.
 
 | Secret | Contents |
