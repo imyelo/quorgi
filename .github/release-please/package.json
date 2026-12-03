@@ -1,0 +1,10 @@
+{
+  "name": "quorgi-release-automation",
+  "private": true,
+  "scripts": {
+    "test": "node --test planning.test.cjs"
+  },
+  "dependencies": {
+    "release-please": "17.11.2"
+  }
+}

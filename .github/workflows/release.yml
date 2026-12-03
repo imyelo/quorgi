@@ -1,16 +1,20 @@
-name: Release Desktop
+name: Desktop release delivery
 
 on:
-  push:
-    tags:
-      - "v*"
-  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release-tag:
+        required: true
+        type: string
+      release-sha:
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-release-${{ github.ref }}
+  group: desktop-delivery-${{ inputs.release-tag }}
   cancel-in-progress: false
 
 env:
@@ -18,62 +22,50 @@ env:
 
 jobs:
   verify:
-    name: verify manifests
+    if: github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
     outputs:
+      version: ${{ steps.verify.outputs.version }}
       signing-identity: ${{ steps.signing-config.outputs.signing-identity }}
       notary-profile: ${{ steps.signing-config.outputs.notary-profile }}
     steps:
-      - name: Require a protected version tag
-        shell: bash
-        run: |
-          if [[ "$GITHUB_REF_TYPE" != tag || "$GITHUB_REF_PROTECTED" != true ||
-                ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
-            echo "Select a protected release tag (vX.Y.Z) to run this workflow." >&2
-            exit 1
-          fi
-
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
-
-      - name: Verify manifest versions against the tag
-        shell: python
-        run: |
-          import json
-          import os
-          import tomllib
-          from pathlib import Path
-
-          version = os.environ["GITHUB_REF_NAME"][1:]
-          cargo = tomllib.loads(Path("Cargo.toml").read_text())["workspace"]["package"]
-          esm = json.loads(Path("packages/esm/package.json").read_text())
-          desktop = json.loads(Path("packages/desktop/mygo.json").read_text())
-          if any(manifest["version"] != version for manifest in (cargo, esm, desktop)):
-              raise SystemExit("The release tag must match all three manifest versions.")
-
-      - name: Read public signing configuration
+          path: delivery
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.release-sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - name: Verify the approved desktop release and source
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_SHA: ${{ inputs.release-sha }}
+        run: python3 delivery/.github/scripts/deliver-release.py verify-desktop source
+      - name: Read released public signing settings
         id: signing-config
         shell: python
         run: |
           import os
           import tomllib
           from pathlib import Path
-
-          config = tomllib.loads(Path("mise.release.toml").read_text())["env"]
+          config = tomllib.loads(Path('source/mise.release.toml').read_text())['env']
           names = {
-              "signing-identity": "QUORGI_MACOS_SIGNING_IDENTITY",
-              "notary-profile": "QUORGI_MACOS_NOTARY_PROFILE",
+              'signing-identity': 'QUORGI_MACOS_SIGNING_IDENTITY',
+              'notary-profile': 'QUORGI_MACOS_NOTARY_PROFILE',
           }
-          outputs = {}
-          for output, name in names.items():
-              value = config.get(name)
-              if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
-                  raise SystemExit(f"{name} must be a single-line literal string.")
-              outputs[output] = value
-          with open(os.environ["GITHUB_OUTPUT"], "a") as destination:
-              for output, value in outputs.items():
-                  destination.write(f"{output}={value}\n")
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as destination:
+              for output, name in names.items():
+                  value = config.get(name)
+                  if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
+                      raise SystemExit(f'{name} must be a single-line literal string.')
+                  destination.write(f'{output}={value}\n')
 
   build-macos:
     name: build desktop (macOS universal)
@@ -84,6 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ inputs.release-sha }}
           persist-credentials: false
 
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
@@ -122,6 +115,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
             /.github/scripts/sign-macos.sh
@@ -136,6 +130,7 @@ jobs:
 
       - name: Sign the prebuilt app and disk image
         env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
           SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
           SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
           QUORGI_MACOS_SIGNING_IDENTITY: ${{ needs.verify.outputs.signing-identity }}
@@ -144,7 +139,7 @@ jobs:
           NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
           NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
         run: |
-          name="quorgi-${GITHUB_REF_NAME#v}.dmg"
+          name="quorgi-${RELEASE_VERSION}.dmg"
           mkdir -p "$RUNNER_TEMP/signing-output"
           /bin/bash .github/scripts/sign-macos.sh "$RUNNER_TEMP/signing-input/$name" "$RUNNER_TEMP/signing-output/$name"
 
@@ -164,6 +159,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ inputs.release-sha }}
           persist-credentials: false
 
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
@@ -194,7 +190,7 @@ jobs:
 
   publish:
     name: publish GitHub release
-    needs: [sign-macos, build-linux]
+    needs: [verify, sign-macos, build-linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -212,9 +208,11 @@ jobs:
           path: linux
 
       - name: Collect release files and compute checksums
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
         shell: bash
         run: |
-          dmg="quorgi-${GITHUB_REF_NAME#v}.dmg"
+          dmg="quorgi-${RELEASE_VERSION}.dmg"
           mkdir dist-release
           cp "macos/$dmg" dist-release/
           shopt -s nullglob
@@ -226,13 +224,11 @@ jobs:
           cd dist-release
           sha256sum -- * > SHA256SUMS.txt
 
-      - name: Upload to GitHub Release
+      - name: Attach assets to the approved release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist-release/* --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" dist-release/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
-          fi
+          test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = false
+          gh release upload "$RELEASE_TAG" dist-release/* --clobber

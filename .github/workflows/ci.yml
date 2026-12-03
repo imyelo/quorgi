@@ -67,3 +67,10 @@ jobs:
           npm --prefix packages/esm test
           npm --prefix packages/esm run build
           node -e 'import("./packages/esm/dist/index.js").then((module) => { const ok = typeof module.getUsage === "function" && typeof module.listAccounts === "function"; if (!ok) { console.error("dist smoke check failed: getUsage and listAccounts must be exported functions"); process.exit(1); } }).catch((error) => { console.error(error); process.exit(1); })'
+
+      - name: Test component release planning
+        if: runner.os == 'Linux'
+        working-directory: .github/release-please
+        run: |
+          npm ci --ignore-scripts
+          npm test

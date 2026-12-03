@@ -1,7 +1,7 @@
 [package]
 name = "quorgi-cli"
 description = "The quorgi command line surface"
-version.workspace = true
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -18,10 +18,10 @@ path = "src/main.rs"
 [dependencies]
 crossterm.workspace = true
 jiff = { workspace = true, features = ["serde"] }
-quorgi.workspace = true
-quorgi-core.workspace = true
-quorgi-mcp.workspace = true
-quorgi-providers.workspace = true
+quorgi = { version = "0.2.1", path = "../api" }
+quorgi-core = { version = "0.2.1", path = "../core" }
+quorgi-mcp = { version = "0.2.1", path = "../mcp" }
+quorgi-providers = { version = "0.2.1", path = "../providers" }
 ratatui.workspace = true
 serde_json.workspace = true
 unicode-width.workspace = true

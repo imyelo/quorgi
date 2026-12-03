@@ -1,7 +1,7 @@
 [package]
 name = "quorgi-providers"
 description = "Provider adapters for quorgi"
-version.workspace = true
+version = "0.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -15,7 +15,7 @@ categories = ["development-tools", "web-programming::http-client"]
 jiff = { workspace = true, features = ["serde"] }
 getrandom = "0.3"
 sha2 = "0.10"
-quorgi-core.workspace = true
+quorgi-core = { version = "0.2.1", path = "../core" }
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "rustls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

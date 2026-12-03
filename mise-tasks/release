@@ -1,57 +1,25 @@
 #!/usr/bin/env bash
-#MISE description="Publish crates and npm, build desktop packages, and tag the release"
-#USAGE flag "--check" help="Verify the state and print the plan; nothing is uploaded or built"
-#USAGE flag "--bump <level>" help="Bump before publishing: patch, minor, major or X.Y.Z"
+#MISE description="Build desktop packages locally and sign macOS disk images"
+#USAGE flag "--check" help="Print the local desktop build plan without building or contacting a service"
 #USAGE flag "--yes" help="Do not ask for confirmation"
-#USAGE flag "--skip-crates" help="Skip publishing crates to crates.io"
-#USAGE flag "--skip-npm" help="Skip publishing the npm wrapper"
-#USAGE flag "--skip-desktop" help="Skip building desktop release packages"
-#USAGE flag "--desktop-only" help="Build desktop packages without publishing crates or npm"
+#USAGE flag "--desktop-only" help="Build desktop packages (accepted for compatibility)"
 #USAGE flag "--desktop-platform <targets>" help="Comma-separated MyGo desktop targets (default: host platform)"
-#USAGE flag "--push" help="Push the bookmark and the tag when the release is done"
 #
-# Release one version across crates.io, npm, and the desktop app.
+# Release Please owns version changes and release tags. This task builds the
+# desktop manifest's version locally. macOS signing uses the release mise profile.
 #
-# The order below is a dependency, not a preference: the registry drops every
-# `path` in a manifest, so `quorgi-core` has to be live before `quorgi-providers`
-# can be packaged, and the npm wrapper and desktop app wrap the CLI that
-# `quorgi-cli` ships.
-#
-# Every step is safe to re-run. A version already on a registry is skipped, so a
-# release that stopped halfway continues from where it stopped instead of failing
-# on its own history.
-#
-#   mise run release --check        verify the state and print the plan, no upload
-#   mise run release                publish manifests and build the desktop app
-#   mise run release --bump minor   bump, commit, then publish
-#   mise run release --yes          no confirmation prompt
-#   mise run release --skip-npm     crates.io and desktop only
-#   mise run release --skip-desktop crates.io and npm only
-#   mise run release --desktop-only build desktop packages without publishing registries
+#   mise run release --check
 #   mise run release --desktop-platform darwin/universal
-#   mise run release --push         push the bookmark and the tag at the end
-#
+#   mise run release --desktop-platform darwin/arm64,linux/amd64 --yes
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 root=$(pwd)
-
-crates="quorgi-core quorgi-providers quorgi quorgi-mcp quorgi-cli"
-npm_dir="packages/esm"
-npm_name="quorgi"
-desktop_dir="packages/desktop"
-desktop_manifest="$desktop_dir/mygo.json"
-desktop_out="target/desktop"
-bookmark="main"
-
+desktop_dir=packages/desktop
+desktop_out=target/desktop
 check_only=0
 assume_yes=0
-skip_crates=0
-skip_npm=0
-skip_desktop=0
 desktop_platform=""
-push=0
-bump=""
 
 usage() {
   sed -n '2,/^set -euo/p' "$0" |
@@ -73,22 +41,11 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --check) check_only=1 ;;
     --yes | -y) assume_yes=1 ;;
-    --skip-crates) skip_crates=1 ;;
-    --skip-npm) skip_npm=1 ;;
-    --skip-desktop) skip_desktop=1 ;;
-    --desktop-only)
-      skip_crates=1
-      skip_npm=1
-      ;;
+    --desktop-only) ;;
     --desktop-platform)
       [ $# -ge 2 ] || die "--desktop-platform takes comma-separated GOOS/GOARCH targets"
       desktop_platform="$2"
-      shift
-      ;;
-    --push) push=1 ;;
-    --bump)
-      [ $# -ge 2 ] || die "--bump takes patch, minor, major or X.Y.Z"
-      bump="$2"
+      [ -n "$desktop_platform" ] || die "--desktop-platform needs at least one target"
       shift
       ;;
     -h | --help)
@@ -104,420 +61,55 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-# --- the repository -------------------------------------------------------
-
-vcs() {
-  if [ -d .jj ]; then echo jj; else echo git; fi
-}
-
-# An empty working copy is the precondition for everything below: `cargo publish`
-# refuses a dirty tree, and a dirty tree would also mean the tag names a commit
-# that is not what was uploaded.
-is_clean() {
-  if [ "$(vcs)" = jj ]; then
-    [ -z "$(jj diff --summary)" ]
-  else
-    [ -z "$(git status --porcelain)" ]
-  fi
-}
-
-# --- the version ----------------------------------------------------------
-
-read_version() {
-  awk '
-    /^\[/ { section = $0 }
-    section == "[workspace.package]" && /^version = / { gsub(/"/, "", $3); print $3; exit }
-  ' Cargo.toml
-}
-
-# The four siblings in [workspace.dependencies] must carry the same number: the
-# published crate has no path, so a stale one here publishes a dependency on the
-# previous release.
-read_dep_versions() {
-  grep -E '^quorgi[a-z-]* = \{ version = "' Cargo.toml |
-    sed 's/.*version = "\([^"]*\)".*/\1/' |
-    sort -u
-}
-
-read_npm_version() {
-  node -p 'require("./'"$npm_dir"'/package.json").version'
-}
-
-read_lock_version() {
-  node -p 'const j = require("./'"$npm_dir"'/package-lock.json"); j.version + " " + j.packages[""].version'
-}
-
-read_desktop_version() {
-  node -p 'require("./'"$desktop_manifest"'").version'
-}
-
-verify_versions() {
-  local expected="$1" seen
-
-  [ "$(read_version)" = "$expected" ] ||
-    die "Cargo.toml says $(read_version) under [workspace.package], not $expected"
-
-  seen=$(read_dep_versions)
-  [ "$seen" = "$expected" ] ||
-    die "[workspace.dependencies] says ${seen//$'\n'/, }, not $expected; a published crate resolves its siblings from the registry"
-
-  [ "$(read_npm_version)" = "$expected" ] ||
-    die "$npm_dir/package.json says $(read_npm_version), not $expected"
-
-  [ "$(read_lock_version)" = "$expected $expected" ] ||
-    die "$npm_dir/package-lock.json says $(read_lock_version), not $expected"
-
-  [ "$(read_desktop_version)" = "$expected" ] ||
-    die "$desktop_manifest says $(read_desktop_version), not $expected"
-}
-
-bump_semver() {
-  local current="$1" kind="$2" major minor patch
-  IFS=. read -r major minor patch <<<"$current"
-  case "$kind" in
-    major) echo "$((major + 1)).0.0" ;;
-    minor) echo "$major.$((minor + 1)).0" ;;
-    patch) echo "$major.$minor.$((patch + 1))" ;;
+if [ -z "$desktop_platform" ]; then
+  case "$(uname -s)" in
+    Darwin) host_os=darwin ;;
+    Linux) host_os=linux ;;
+    *) die "unsupported host OS; pass --desktop-platform" ;;
   esac
-}
-
-write_version() {
-  local new="$1"
-
-  perl -0pi -e "s/(\[workspace\.package\]\n(?:[^\[\n][^\n]*\n)*?version = )\"[^\"]*\"/\${1}\"$new\"/" Cargo.toml
-  perl -pi -e "s/^(quorgi[a-z-]* = \{ version = )\"[^\"]*\"/\${1}\"$new\"/" Cargo.toml
-
-  # package.json and mygo.json are hand-formatted; change only the version line
-  # so a bump does not arrive as a reformatting commit.
-  perl -pi -e "s/^  \"version\": \"[^\"]*\",\$/  \"version\": \"$new\",/" "$npm_dir/package.json"
-  perl -pi -e "s/^  \"version\": \"[^\"]*\",\$/  \"version\": \"$new\",/" "$desktop_manifest"
-
-  # package-lock.json is generated, and rewriting it as JSON matches npm's own
-  # output. It carries the version twice: at the top and under packages[""].
-  node -e '
-    const fs = require("fs");
-    const path = process.argv[2];
-    const json = JSON.parse(fs.readFileSync(path, "utf8"));
-    json.version = process.argv[1];
-    if (json.packages && json.packages[""]) json.packages[""].version = process.argv[1];
-    fs.writeFileSync(path, JSON.stringify(json, null, 2) + "\n");
-  ' "$new" "$npm_dir/package-lock.json"
-
-  # The lockfile records the workspace members' versions; leaving it stale makes
-  # `cargo publish` refuse with a lock that needs updating.
-  cargo metadata --format-version 1 >/dev/null
-
-  verify_versions "$new"
-}
-
-# --- desktop targets ------------------------------------------------------
-
-default_desktop_platform() {
-  if command -v go >/dev/null 2>&1; then
-    printf '%s/%s\n' "$(go -C "$desktop_dir" env GOHOSTOS)" "$(go -C "$desktop_dir" env GOHOSTARCH)"
-  else
-    local os arch
-    case "$(uname -s)" in
-      Darwin) os="darwin" ;;
-      Linux) os="linux" ;;
-      *) os="unknown" ;;
-    esac
-    case "$(uname -m)" in
-      arm64 | aarch64) arch="arm64" ;;
-      x86_64 | amd64) arch="amd64" ;;
-      *) arch="unknown" ;;
-    esac
-    printf '%s/%s\n' "$os" "$arch"
-  fi
-}
-
-validate_desktop_platforms() {
-  local raw target
-  IFS=',' read -ra raw <<<"$1"
-  [ "${#raw[@]}" -gt 0 ] || return 1
-  for target in "${raw[@]}"; do
-    target="${target//[[:space:]]/}"
-    case "$target" in
-      darwin/arm64 | darwin/amd64 | darwin/universal | linux/amd64 | linux/arm64) ;;
-      *)
-        note "unsupported desktop target '$target' (expected darwin/arm64, darwin/amd64, darwin/universal, linux/amd64, or linux/arm64)"
-        return 1
-        ;;
-    esac
-  done
-}
-
-# --- the registries -------------------------------------------------------
-
-# absent | published | yanked
-crate_state() {
-  local name="$1" version="$2" json
-  if json=$(curl -fsS -H 'User-Agent: quorgi-release' "https://crates.io/api/v1/crates/$name" 2>/dev/null); then
-    printf '%s' "$json" | node -e '
-      let body = "";
-      process.stdin.on("data", (chunk) => (body += chunk)).on("end", () => {
-        const version = process.argv[1];
-        const found = JSON.parse(body).versions.find((v) => v.num === version);
-        console.log(!found ? "absent" : found.yanked ? "yanked" : "published");
-      });
-    ' "$version"
-  else
-    echo absent
-  fi
-}
-
-npm_published() {
-  npm view "$npm_name@$1" version >/dev/null 2>&1
-}
-
-# --- the release ----------------------------------------------------------
-
-preflight() {
-  local version="$1" blocking=0 name state
-
-  if ! is_clean; then
-    note "the working copy has changes; commit them, or shelf them with 'jj squash'/'git stash'"
-    blocking=1
-  fi
-
-  if [ "$skip_crates" = 0 ]; then
-    if [ ! -f "$HOME/.cargo/credentials.toml" ] && [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
-      note "no crates.io token; run 'cargo login'"
-      blocking=1
-    fi
-  fi
-
-  if [ "$skip_npm" = 0 ]; then
-    if ! npm whoami >/dev/null 2>&1; then
-      note "not logged in to npm; run 'npm login'"
-      blocking=1
-    fi
-  fi
-
-  if [ "$skip_desktop" = 0 ]; then
-    if ! command -v go >/dev/null 2>&1; then
-      note "go not found; install Go or pass --skip-desktop"
-      blocking=1
-    fi
-    if ! validate_desktop_platforms "$desktop_platform"; then
-      blocking=1
-    fi
-  fi
-
-  if ! verify_versions "$version"; then
-    blocking=1
-  fi
-
-  if [ "$skip_crates" = 0 ]; then
-    for name in $crates; do
-      state=$(crate_state "$name" "$version")
-      if [ "$state" = yanked ]; then
-        note "$name $version was yanked; a number is never released twice, pick the next one"
-        blocking=1
-      fi
-    done
-  fi
-
-  [ "$blocking" = 0 ]
-}
-
-print_plan() {
-  local version="$1" name state
-
-  note "version $version"
-  for name in $crates; do
-    if [ "$skip_crates" = 1 ]; then
-      printf 'release:   %-20s skip: --skip-crates\n' "$name"
-      continue
-    fi
-    state=$(crate_state "$name" "$version")
-    case "$state" in
-      published) printf 'release:   %-20s skip: already on crates.io\n' "$name" ;;
-      yanked) printf 'release:   %-20s BLOCKED: %s is yanked\n' "$name" "$version" ;;
-      *) printf 'release:   %-20s publish\n' "$name" ;;
-    esac
-  done
-
-  if [ "$skip_npm" = 1 ]; then
-    printf 'release:   %-20s skip: --skip-npm\n' "$npm_name (npm)"
-  elif npm_published "$version"; then
-    printf 'release:   %-20s skip: already on npm\n' "$npm_name (npm)"
-  else
-    printf 'release:   %-20s publish\n' "$npm_name (npm)"
-  fi
-
-  if [ "$skip_desktop" = 1 ]; then
-    printf 'release:   %-20s skip: --skip-desktop\n' "Quorgi (desktop)"
-  else
-    printf 'release:   %-20s build (%s)\n' "Quorgi (desktop)" "$desktop_platform"
-  fi
-}
-
-publish_crates() {
-  local version="$1" name state
-
-  for name in $crates; do
-    state=$(crate_state "$name" "$version")
-    case "$state" in
-      published) note "skip $name $version: already on crates.io" ;;
-      yanked) die "$name $version is yanked; publishing it again is impossible, bump the version" ;;
-      *)
-        note "publishing $name $version"
-        cargo publish -p "$name"
-        ;;
-    esac
-  done
-}
-
-publish_npm() {
-  local version="$1"
-
-  if npm_published "$version"; then
-    note "skip $npm_name $version: already on npm"
-    return 0
-  fi
-
-  note "publishing $npm_name $version to npm"
-  # No --prefix: npm 11 looks for package.json in the invoker's directory, so the
-  # only reliable way is to stand in it.
-  if ! (cd "$npm_dir" && npm publish); then
-    note "npm publish failed. If it reported EOTP, npm wants a one-time code in a browser; finish it by hand:"
-    note "  cd $npm_dir && npm publish"
-    return 1
-  fi
-}
-
-desktop_dmg() {
-  local target="$1" version="$2" suffix=""
-  if [ "$target" != darwin/universal ]; then
-    suffix="-${target#darwin/}"
-  fi
-  printf '%s/%s/quorgi-%s%s.dmg\n' "$desktop_out" "${target/\//-}" "$version" "$suffix"
-}
-
-has_linux_package() {
-  local dir="$1" file
-  for file in "$dir"/*.tar.gz "$dir"/*.deb "$dir"/*.rpm "$dir/install.sh" "$dir/PKGBUILD"; do
-    if [ -f "$file" ]; then return 0; fi
-  done
-  return 1
-}
-
-build_desktop() (
-  local version="$1" raw target dmg sign_dir=""
-  note "building desktop packages for $desktop_platform"
-  # MyGo replaces each target directory with a fresh staging directory after a
-  # successful build. Signing starts after all requested targets have built.
-  QUORGI_DESKTOP_PLATFORMS="$desktop_platform" go -C "$desktop_dir" tool mygo build \
-    -platform "$desktop_platform" -sign - -skip-notarize || exit 1
-
-  trap '[ -z "$sign_dir" ] || rm -rf "$sign_dir"' EXIT
-  IFS=',' read -ra raw <<<"$desktop_platform"
-  for target in "${raw[@]}"; do
-    target="${target//[[:space:]]/}"
-    case "$target" in
-      darwin/*)
-        dmg=$(desktop_dmg "$target" "$version")
-        [ -f "$dmg" ] || die "missing desktop release artifact $dmg"
-        if [ -z "$sign_dir" ]; then
-          sign_dir=$(mktemp -d "$root/$desktop_out/.signing.XXXXXX")
-        fi
-        mise -E release run sign-macos "$root/$dmg" "$sign_dir/$(basename "$dmg")" || exit 1
-        mv "$sign_dir/$(basename "$dmg")" "$dmg" || exit 1
-        ;;
-      linux/*)
-        has_linux_package "$desktop_out/${target/\//-}" || die "missing desktop package for $target"
-        ;;
-    esac
-  done
-  note "desktop artifacts written under $desktop_out/"
-)
-
-# The tag names the commit whose tree was uploaded. `@` is the empty working-copy
-# commit, so that commit is `@-`; tagging it instead of `@` keeps the tag off an
-# empty commit.
-tag_release() {
-  local version="$1" tag="v$version" current
-
-  if [ "$(vcs)" = jj ]; then
-    jj tag set "$tag" -r @-
-    jj bookmark set "$bookmark" -r @-
-  else
-    if git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1; then
-      if [ "$(git rev-parse "refs/tags/$tag^{commit}")" != "$(git rev-parse HEAD)" ]; then
-        die "tag $tag already exists on a different commit"
-      fi
-    else
-      git tag "$tag"
-    fi
-    current=$(git symbolic-ref --short -q HEAD || true)
-    if [ "$current" != "$bookmark" ]; then
-      git branch -f "$bookmark" HEAD
-    fi
-  fi
-  note "tagged $tag and moved $bookmark to it"
-}
-
-push_release() {
-  local tag="v$1"
-
-  if [ "$(vcs)" = jj ]; then
-    jj git push --bookmark "$bookmark" --tag "$tag"
-  else
-    git push origin "$bookmark" "$tag"
-  fi
-}
-
-# --- main -----------------------------------------------------------------
-
-if [ -z "$desktop_platform" ] && [ "$skip_desktop" = 0 ]; then
-  desktop_platform=$(default_desktop_platform)
+  case "$(uname -m)" in
+    arm64 | aarch64) host_arch=arm64 ;;
+    x86_64 | amd64) host_arch=amd64 ;;
+    *) die "unsupported host architecture; pass --desktop-platform" ;;
+  esac
+  desktop_platform="$host_os/$host_arch"
 fi
 
-version=$(read_version)
-[ -n "$version" ] || die "cannot read the version from Cargo.toml"
-
-if [ -n "$bump" ]; then
-  [ "$check_only" = 0 ] || die "--bump writes; drop it with --check"
-  is_clean || die "the working copy has changes; --bump commits, and that needs a clean start"
-
-  case "$bump" in
-    patch | minor | major) version=$(bump_semver "$version" "$bump") ;;
-    [0-9]*.[0-9]*.[0-9]*) version="$bump" ;;
-    *) die "--bump takes patch, minor, major or X.Y.Z" ;;
+# Normalize once so MyGo, the CLI bundler, and artifact selection share targets.
+IFS=',' read -ra raw_targets <<<"$desktop_platform"
+targets=()
+for target in "${raw_targets[@]}"; do
+  target="${target//[[:space:]]/}"
+  case "$target" in
+    darwin/arm64 | darwin/amd64 | darwin/universal | linux/amd64 | linux/arm64) ;;
+    *) die "unsupported desktop target '$target'" ;;
   esac
+  targets+=("$target")
+done
+# read drops a trailing empty field, so reject it explicitly.
+[[ "$desktop_platform" != *, ]] || die "desktop targets must not end with a comma"
+[ "${#targets[@]}" -gt 0 ] || die "at least one desktop target is required"
+desktop_platform=$(IFS=,; printf '%s' "${targets[*]}")
 
-  note "bumping to $version"
-  write_version "$version"
-  if [ "$(vcs)" = jj ]; then
-    jj describe -m "chore(release): v$version"
-    jj new
-  else
-    git add -A
-    git commit -m "chore(release): v$version"
-  fi
-fi
-
-preflight "$version" || die "the release cannot start; fix what is listed above"
-print_plan "$version"
+version=$(node -p 'require("./packages/desktop/mygo.json").version')
+[[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || die "invalid desktop manifest version '$version'"
+note "build desktop $version for $desktop_platform"
+for target in "${targets[@]}"; do
+  case "$target" in
+    darwin/*) note "sign $target disk image with mise -E release run sign-macos" ;;
+  esac
+done
+note "output directory $desktop_out/"
 
 if [ "$check_only" = 1 ]; then
-  note "check only, nothing uploaded or built"
+  note "check only"
   exit 0
 fi
 
+command -v go >/dev/null 2>&1 || die "go not found; install Go before building"
+command -v mise >/dev/null 2>&1 || die "mise not found; install mise before building"
 if [ "$assume_yes" = 0 ]; then
-  targets_summary=""
-  [ "$skip_crates" = 0 ] && targets_summary="crates.io"
-  if [ "$skip_npm" = 0 ]; then
-    targets_summary="${targets_summary:+$targets_summary, }npm"
-  fi
-  if [ "$skip_desktop" = 0 ]; then
-    targets_summary="${targets_summary:+$targets_summary, }desktop ($desktop_platform)"
-  fi
-  [ -n "$targets_summary" ] || die "all release targets were skipped; nothing to do"
-
-  printf 'release: publish/build %s (%s)? [y/N] ' "$version" "$targets_summary"
+  printf 'release: build desktop %s (%s)? [y/N] ' "$version" "$desktop_platform"
   read -r answer
   case "$answer" in
     y | Y | yes) ;;
@@ -525,22 +117,35 @@ if [ "$assume_yes" = 0 ]; then
   esac
 fi
 
-if [ "$skip_crates" = 0 ]; then
-  publish_crates "$version"
-fi
+# MyGo atomically installs a fresh target directory after each successful build.
+QUORGI_DESKTOP_PLATFORMS="$desktop_platform" go -C "$desktop_dir" tool mygo build \
+  -platform "$desktop_platform" -sign - -skip-notarize
 
-if [ "$skip_npm" = 0 ]; then
-  publish_npm "$version" || die "the crates are live; finish npm, then re-run to tag"
-fi
-
-if [ "$skip_desktop" = 0 ]; then
-  build_desktop "$version"
-fi
-
-tag_release "$version"
-
-if [ "$push" = 1 ]; then
-  push_release "$version"
-else
-  note "not pushed; 'mise run release --push' or 'jj git push --bookmark $bookmark --tag v$version' when ready"
-fi
+sign_dir=""
+cleanup() {
+  [ -z "$sign_dir" ] || rm -rf "$sign_dir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+for target in "${targets[@]}"; do
+  case "$target" in
+    darwin/*)
+      suffix="-${target#darwin/}"
+      [ "$target" != darwin/universal ] || suffix=""
+      dmg="$desktop_out/${target/\//-}/quorgi-$version$suffix.dmg"
+      [ -f "$dmg" ] && [ ! -L "$dmg" ] || die "missing desktop disk image $dmg"
+      if [ -z "$sign_dir" ]; then
+        sign_dir=$(mktemp -d "$root/$desktop_out/.signing.XXXXXX")
+      fi
+      signed="$sign_dir/$(basename "$dmg")"
+      mise -E release run sign-macos "$root/$dmg" "$signed"
+      mv "$signed" "$dmg"
+      ;;
+    linux/*)
+      archive="$desktop_out/${target/\//-}/quorgi-$version-linux-${target#linux/}.tar.gz"
+      [ -f "$archive" ] || die "missing desktop archive $archive"
+      ;;
+  esac
+done
+note "desktop packages built under $desktop_out/"

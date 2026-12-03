@@ -1,0 +1,53 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/v17.11.2/schemas/config.json",
+  "bootstrap-sha": "c7db82c872431f878f1496a15c4791bc38ac7757",
+  "include-component-in-tag": true,
+  "include-v-in-tag": true,
+  "tag-separator": "-",
+  "bump-minor-pre-major": true,
+  "plugins": [
+    "root-cargo",
+    {
+      "type": "cargo-workspace",
+      "merge": false
+    },
+    "desktop-bundle"
+  ],
+  "packages": {
+    "crates/core": {
+      "release-type": "rust",
+      "component": "rust-quorgi-core"
+    },
+    "crates/providers": {
+      "release-type": "rust",
+      "component": "rust-quorgi-providers"
+    },
+    "crates/api": {
+      "release-type": "rust",
+      "component": "rust-quorgi"
+    },
+    "crates/mcp": {
+      "release-type": "rust",
+      "component": "rust-quorgi-mcp"
+    },
+    "crates/cli": {
+      "release-type": "rust",
+      "component": "rust-quorgi-cli"
+    },
+    "packages/esm": {
+      "release-type": "node",
+      "component": "npm-quorgi"
+    },
+    "packages/desktop": {
+      "release-type": "go",
+      "component": "desktop",
+      "extra-files": [
+        {
+          "type": "json",
+          "path": "mygo.json",
+          "jsonpath": "$.version"
+        }
+      ]
+    }
+  }
+}

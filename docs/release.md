@@ -1,109 +1,48 @@
 # Release guide
 
-quorgi publishes one synchronized version across four distribution targets: five crates on crates.io, one package on npm, native desktop packages built from `packages/desktop`, and a Homebrew cask that installs those packages. Publish the crates first because the npm wrapper runs the `quorgi` binary installed by `cargo install quorgi-cli`. The desktop package also bundles the compiled `quorgi` binary inside its app resources.
+**Merge the Release Please PR to approve a release.** After changes land on `main`, Release Please uses Conventional Commits and file paths to prepare one PR with the affected components, their next versions and their changelogs. Review the proposed versions and dependency changes together. Merging that PR creates a Git tag and a GitHub Release for each component in the plan.
 
-## Packages
+### What ships
 
-| Name | Target | Contents |
+| Change | Components in the release PR | Delivery |
 | --- | --- | --- |
-| `quorgi-core` | crates.io | Domain model, config, credentials, coordination, snapshots |
-| `quorgi-providers` | crates.io | Provider adapters |
-| `quorgi` | crates.io | Application library crate |
-| `quorgi-mcp` | crates.io | Stdio MCP server crate |
-| `quorgi-cli` | crates.io | `quorgi` CLI binary |
-| `quorgi` | npm | Typed ESM wrapper spawning the CLI binary |
-| `Quorgi` | GitHub Releases (`packages/desktop`) | Native MyGo desktop app and menu bar widget bundling `quorgi` |
-| `quorgi` | Homebrew cask (`imyelo/homebrew-tap`) | Installs the macOS `Quorgi.app` from Releases and links its bundled CLI |
+| Desktop UI only | Desktop | Build the desktop packages and attach them to the desktop release |
+| npm wrapper only | npm `quorgi` | Publish the wrapper to npm |
+| Compatible CLI fix | `quorgi-cli` and desktop | Publish the crate and package the updated binary in the desktop app |
+| A Rust library changes | That crate and its affected dependents | Publish the selected crates in dependency order, then deliver desktop when the bundled CLI changes |
 
-`quorgi` names the Rust library crate so it matches the npm wrapper package name. Install the CLI binary as `quorgi-cli`.
+Each crate owns its version in `crates/*/Cargo.toml`. The npm package owns `packages/esm/package.json` and the desktop app owns `packages/desktop/mygo.json`. A change to the external CLI runs the npm wrapper’s contract tests in CI. Change the wrapper or its declared compatibility requirements when the CLI interface changes.
 
-## The release task
+For a release-worthy change to the root `Cargo.toml`, name the directly affected crates in the commit scope, for example `fix(quorgi-mcp): update the protocol dependency`. Separate multiple crate names with commas. With a generic scope, the planner uses the crate directories changed in the commit, or all five crates if only shared files changed. A release-worthy change to `Cargo.lock` alone rebuilds the CLI and its desktop bundle.
 
-`mise run release` runs the whole sequence: preflight, crates.io and npm publishing in dependency order, desktop packaging with `mygo build`, then the tag and the bookmark. It is a mise file task, `mise-tasks/release`, so it runs under the toolchain mise pins.
+The first plan starts the five crates and the npm wrapper at their published version, `0.2.1`. The desktop starts at `0.2.2`, the last release with desktop assets. Subsequent releases use `rust-<crate>-v<version>`, `npm-quorgi-v<version>`, and `desktop-v<version>`. For example, `rust-quorgi-v0.3.0` identifies the Rust API crate. Existing `v*` tags and downloads remain available.
 
-```bash
-mise run release --check                     # verify versions and print the plan; nothing uploaded or built
-mise run release --bump minor                # bump all manifests, commit, publish, and build desktop
-mise run release --yes                       # no confirmation prompt
-mise run release --skip-npm                  # crates.io and desktop only
-mise run release --skip-desktop              # crates.io and npm only
-mise run release --desktop-only              # build desktop packages without publishing crates or npm
+The release workflow consumes the components released in the same run. This matters because tags created with the repository’s `GITHUB_TOKEN` do not start another push workflow. A release-please PR created with that token can show **Approve workflows to run** on GitHub. Start its checks and review their results before merging. [GitHub workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow)
+
+## Configure GitHub before the first release
+
+- Protect `main`, require reviewed PRs and passing CI, and enable **Allow GitHub Actions to create and approve pull requests** in the repository’s Actions settings. The planner checks that GitHub reports `main` as protected.
+- Protect the release tags from updates and deletion. Allow the release workflow to create tags matching `rust-*-v*`, `npm-quorgi-v*`, and `desktop-v*`.
+- Restrict the `crates-io`, `npm`, `macos-signing`, and `release-recovery` environments to the `main` branch. Put `CARGO_REGISTRY_TOKEN` in `crates-io` and `NPM_TOKEN` in `npm`, scoped to publishing their respective packages. Put Apple credentials in `macos-signing` as described below. Configure required reviewers for manual recovery.
+
+To test release planning locally, run `npm ci --prefix .github/release-please --ignore-scripts`, then `npm test --prefix .github/release-please`. The tests exercise Release Please with the repository manifests and simulated GitHub history.
+
+## Local desktop packaging
+
+```sh
+mise run release --check --desktop-platform darwin/universal
 mise run release --desktop-platform darwin/universal
-mise run release --push                      # push the bookmark and the tag when done
 ```
 
-It is re-runnable. A version already on a registry is skipped, so a release that stopped halfway — npm asking for a one-time code, a dropped connection — continues from where it stopped. A version that was ever yanked is refused instead: the registry never hands a number out twice.
+The first command prints the local packaging plan. The second builds the selected desktop target and signs its DMG with the mise release environment and local keychain. The resulting file is under `target/desktop/darwin-universal/`. Use the existing-DMG task below to sign an image you have already built.
 
-The task is a script rather than a list of mise commands. It must check nine version fields across four manifest files, query both registries, build platform desktop bundles, and stop when npm prompts for a one-time code. A task runner has no conditionals for that.
+## Homebrew tap
 
-### Automated desktop releases in CI
+After the desktop release has its final assets, manually update `Casks/quorgi.rb` in `imyelo/homebrew-tap`.
 
-When `mise run release --push` pushes a protected `vX.Y.Z` tag, [.github/workflows/release.yml](../.github/workflows/release.yml) verifies that the tag matches `Cargo.toml`, `packages/esm/package.json`, and `packages/desktop/mygo.json`. The workflow builds desktop packages on `macos-latest` (`darwin/universal` `.dmg`) and `ubuntu-latest` (`linux/amd64` `.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`). It then attaches the packages and `SHA256SUMS.txt` to the GitHub Release.
-
-Before enabling CI releases, configure these controls in the GitHub repository settings.
-
-1. Under **Rules → Rulesets**, create an active tag ruleset for `v*`. Restrict tag creation, updates and deletion. Grant bypass only to the people or automation authorized to release reviewed commits.
-2. Under **Environments**, create `macos-signing`. Select **Selected branches and tags** and add only a **Tag** rule for `v*`. Place the Apple signing and notarization credentials in this environment. Move existing credentials from your credential store and remove repository-level copies and any organization-level grants to this repository. Repository-level credentials remain available to other workflows even when an environment has a secret of the same name.
-3. For a manual run select the existing protected tag as the workflow ref, for example `gh workflow run release.yml --ref v0.2.2`. The tag selects both the commit to build and the release to update. Verification stops on a branch, an unprotected tag or a version mismatch.
-
-Both build jobs run with read-only repository access. A separate macOS runner downloads the ad-hoc disk image from that run, signs the bundled CLI and app, then packages and signs the final image. When notarization is configured, it staples tickets to both the app and the image. Only the GitHub Release upload job receives repository write access.
-
-To prepare the universal macOS package locally, run `mise run release --desktop-only --desktop-platform darwin/universal`. The task signs the DMG, completes any configured notarization, and leaves the result in `target/desktop/darwin-universal/`.
-
-### Homebrew tap
-
-The shared tap lives in a separate repository, `imyelo/homebrew-tap`. Use one file per macOS app under `Casks/`, starting with `Casks/quorgi.rb`.
-
-After each Quorgi release, update the cask by hand in the tap repository:
-
-1. Open the published Quorgi release and download `SHA256SUMS.txt`. Find the entry for the final universal disk image, `quorgi-<version>.dmg`.
-2. In `Casks/quorgi.rb`, set `version` to the tag without the leading `v` and `sha256` to that image's checksum. The cask URL should resolve to the DMG on the same release.
-3. Check the updated cask from the tap checkout with `brew style Casks/quorgi.rb` and `brew audit --cask --strict imyelo/tap/quorgi`, then commit the update in the tap.
-
-Once the cask is published, users can install it with:
-
-```bash
-brew install --cask imyelo/tap/quorgi
-```
-
-Gatekeeper can block the first launch of ad-hoc builds. Configure Developer ID signing and notarization before distributing the cask to users.
-
-The sections below are the same sequence by hand, and the description of what the task does.
-
-## Authenticate once per machine
-
-```bash
-cargo login
-npm login
-```
-
-## Bump the version
-
-Update the version number in all nine fields across four files so they match:
-
-1. `[workspace.package] version` in `Cargo.toml`.
-2. All four `version = "..."` entries under `[workspace.dependencies]` in `Cargo.toml` (`quorgi-core`, `quorgi`, `quorgi-mcp`, `quorgi-providers`). crates.io strips path fields and resolves siblings from the registry.
-3. `version` in `packages/esm/package.json`.
-4. Both `version` fields (`version` and `packages[""].version`) in `packages/esm/package-lock.json`.
-5. `version` in `packages/desktop/mygo.json`.
-
-## Publish crates and npm in dependency order
-
-```bash
-cargo publish --dry-run -p quorgi-core
-cargo publish -p quorgi-core
-
-cargo publish -p quorgi-providers
-cargo publish -p quorgi
-cargo publish -p quorgi-mcp
-cargo publish -p quorgi-cli
-
-npm publish              # run inside packages/esm; npm publish ignores --prefix
-```
-
-Only `quorgi-core` passes `--dry-run` before the first release because the other crates resolve their workspace siblings from crates.io. If the next `cargo publish` reports a missing crate, wait a minute for the crates.io index to update and retry.
-
-`npm publish` runs `prepack` automatically and builds `packages/esm/dist`.
+1. Set `version` to the desktop release version and `sha256` to the `quorgi-<version>.dmg` entry in that release’s `SHA256SUMS.txt`.
+2. On the first desktop component release, change the cask’s download URL from the legacy `v<version>` tag to `desktop-v<version>`.
+3. Run `brew style Casks/quorgi.rb` and `brew audit --cask --strict imyelo/tap/quorgi` in the tap checkout. The installation command is `brew install --cask imyelo/tap/quorgi`.
 
 ## Build the desktop app
 
@@ -152,7 +91,7 @@ mise -E release run sign-macos target/desktop/darwin-universal/quorgi-0.2.2.dmg
 
 It signs the bundled CLI and app, notarizes and staples the app, then signs, notarizes and staples the new DMG. It saves the result in `signed/` beside the input, with the original filename. An existing output file stops the task. To select another destination, pass its path as the second argument. Use `--skip-notarize` to skip notarization for one run.
 
-For a manual release, upload the finished DMG under its release filename. Run `shasum -a 256` on that DMG and update its entry in the release's `SHA256SUMS.txt` before updating the Homebrew cask.
+For a manual desktop delivery, check out the approved desktop release tag before building. Attach the finished DMG under its release filename and update its entry in the same release’s `SHA256SUMS.txt` using `shasum -a 256` on that final file. Preserve the checksums of the other assets.
 
 #### CI signing credentials
 
@@ -168,37 +107,10 @@ Configure the signing certificate and password in the `macos-signing` environmen
 
 Rotate the API key from App Store Connect → Users and Access → Integrations: revoke the old key, generate a new one, replace the three `MACOS_NOTARY_*` secrets. Revoking the key invalidates nothing already notarized; only future submissions stop.
 
-## Verify the release
+## Verify delivery
 
-```bash
-cargo install quorgi-cli --force
-quorgi --version
+Check the versions listed in the approved release PR against the channels it selected. For crates, check each crate’s version on crates.io. For npm, inspect `npm view quorgi@<version> version`. For desktop, download the packages and `SHA256SUMS.txt` from its component tag, then verify the checksum of the download. The bundled CLI reports its own crate version.
 
-cd "$(mktemp -d)" && npm install quorgi
-node -e 'import("quorgi").then((m) => console.log(Object.keys(m)))'
-```
+If delivery fails after a component’s GitHub Release exists, use **Actions → Component releases → Run workflow** on `main`. Select the component directory and enter its existing tag. Retry missing Rust dependencies before their dependents. The job verifies the tagged commit and package version. Registry retries skip versions already published, and a desktop retry replaces the release assets and their checksums.
 
-On macOS, verify the bundled desktop app and its embedded CLI version:
-
-```bash
-target/desktop/darwin-universal/Quorgi.app/Contents/Resources/bin/quorgi --version
-open target/desktop/darwin-universal/Quorgi.app
-```
-
-Confirm on crates.io that each crate's README renders, repository links resolve, docs.rs builds all five crates, and GitHub Releases carries the expected desktop packages and `SHA256SUMS.txt`.
-
-## Recover from a bad release
-
-crates.io never deletes a published version or frees a crate name. Yank the broken version, fix the bug, and publish a patch release:
-
-```bash
-cargo yank --version 0.1.0 quorgi-core
-```
-
-A yanked number is burnt, not recycled: the replacement has to be a number the registry has never seen. Always `cargo yank` rather than deleting, and check that the next release number is unused before the bump.
-
-Leave broken npm versions in place and supersede them with a new patch version. For a broken desktop build on GitHub Releases, yank or mark the release broken and cut a new patch version across all manifests.
-
-## Not `np`
-
-`np` is an npm release helper: bump `package.json`, run tests, publish, tag git, push. Here that is one of several uploads and none of the ordering. It cannot publish `quorgi-core` before `quorgi-providers`, cannot read `Cargo.toml` or `mygo.json`, cannot bundle `quorgi-cli` into MyGo desktop packages, and does not know a jj bookmark from a git branch. The script keeps the same one-command ergonomics without adding a root `package.json` to a Rust repository just to hold a script alias.
+If a published crate is defective, yank that version on crates.io and release a fix under a new version. For npm, release a patched version and deprecate the affected version when appropriate. For desktop, mark the affected GitHub Release and move the Homebrew cask to the corrected desktop release after verifying its DMG.

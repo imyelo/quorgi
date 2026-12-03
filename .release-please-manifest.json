@@ -1,0 +1,9 @@
+{
+  "crates/core": "0.2.1",
+  "crates/providers": "0.2.1",
+  "crates/api": "0.2.1",
+  "crates/mcp": "0.2.1",
+  "crates/cli": "0.2.1",
+  "packages/esm": "0.2.1",
+  "packages/desktop": "0.2.2"
+}
