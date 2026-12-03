@@ -1,0 +1,79 @@
+name: Publish staging previews
+
+on:
+  workflow_run:
+    workflows: [Staging builds]
+    types: [completed]
+    branches: [staging/*]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: staging-publish-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      # workflow_run loads this workflow from the default branch. Only its
+      # trusted preparation and publishing code is checked out on this runner.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          install_args: node
+      - name: Install the pinned trusted preview planner
+        run: npm ci --prefix .github/release-please --ignore-scripts
+      - name: Verify the build run and read source manifests as git blobs
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/staging-preview.py snapshot
+      - name: Recompute preview identities from immutable source data
+        id: preview
+        env:
+          PREVIEW_ROOT: ${{ steps.source.outputs.snapshot }}
+          PREVIEW_REF: ${{ steps.source.outputs.ref }}
+          PREVIEW_NUMBER: ${{ steps.source.outputs.run-number }}
+          PREVIEW_SHA: ${{ steps.source.outputs.sha }}
+        run: node .github/release-please/prepare-preview.cjs --root "$PREVIEW_ROOT" --ref "$PREVIEW_REF" --run-number "$PREVIEW_NUMBER" --sha "$PREVIEW_SHA"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          artifact-ids: ${{ steps.source.outputs.packages-artifact }}
+          merge-multiple: true
+          path: preview/packages
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          artifact-ids: ${{ steps.source.outputs.desktop-macos-artifact }}
+          merge-multiple: true
+          path: preview/desktop-macos
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.event.workflow_run.id }}
+          artifact-ids: ${{ steps.source.outputs.desktop-linux-artifact }}
+          merge-multiple: true
+          path: preview/desktop-linux
+      - name: Publish only validated preview assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PREVIEW_COMPONENTS: ${{ steps.preview.outputs.components }}
+          PREVIEW_SHA: ${{ steps.source.outputs.sha }}
+          PREVIEW_REF: ${{ steps.source.outputs.ref }}
+          PREVIEW_RUN_NUMBER: ${{ steps.source.outputs.run-number }}
+          PREVIEW_RUN_ID: ${{ steps.source.outputs.run-id }}
+        run: python3 .github/scripts/staging-preview.py publish preview

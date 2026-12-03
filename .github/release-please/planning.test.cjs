@@ -4,6 +4,7 @@ const { resolve, posix } = require('node:path');
 const test = require('node:test');
 const { Errors, Manifest, setLogger } = require('release-please');
 const { registerPlugins, registryBootstrapSha, desktopBootstrapSha } = require('./plugins.cjs');
+const { stableHistory } = require('./stable-history.cjs');
 const { Version } = require('release-please/build/src/version');
 const { PatchVersionUpdate, MinorVersionUpdate } = require('release-please/build/src/versioning-strategy');
 const { parseCargoManifest } = require('release-please/build/src/updaters/rust/common');
@@ -55,6 +56,7 @@ async function plan(commits, olderCommits = [], options = {}) {
       return existsSync(resolve(repositoryRoot, path)) ? [path] : [];
     },
     async *releaseIterator() {
+      yield* options.previewReleases || [];
       if (options.desktopReleased) {
         yield { tagName: `desktop-v${baseline['packages/desktop']}`, sha: desktopBaseline, notes: '' };
       }
@@ -62,7 +64,7 @@ async function plan(commits, olderCommits = [], options = {}) {
         yield { tagName: `${config.packages[path].component}-v${baseline[path]}`, sha: desktopBaseline, notes: '' };
       }
     },
-    async *tagIterator() {},
+    async *tagIterator() { yield* options.previewTags || []; },
     async *pullRequestIterator() {},
     async *mergeCommitIterator() { yield* history; },
     async commitsSince(branch, stop) {
@@ -75,6 +77,7 @@ async function plan(commits, olderCommits = [], options = {}) {
       return commits;
     },
   };
+  stableHistory(scm);
   const manifest = await Manifest.fromManifest(scm, 'main');
   const pullRequests = await manifest.buildPullRequests();
   const files = {};
@@ -221,6 +224,20 @@ test('root changes respect each named component release boundary', async () => {
     releasedPaths: ['crates/mcp'],
   });
   assert.deepEqual(result.changed, []);
+});
+
+test('upstream stable planning ignores preview releases and tag backfill', async () => {
+  const records = Object.keys(baseline).map(path => ({
+    tagName: `${config.packages[path].component}-v${patch(path)}-preview.123`,
+    sha: 'f'.repeat(40),
+  }));
+  const result = await plan([commit('fix(cli): preserve terminal width', ['crates/cli/src/main.rs'])], [], {
+    previewReleases: records,
+    previewTags: records.map(record => ({ name: record.tagName, sha: record.sha })),
+  });
+  assert.deepEqual(result.changed, ['crates/cli', 'packages/desktop']);
+  assert.equal(result.versions['crates/cli'], patch('crates/cli'));
+  assert.equal(result.versions['packages/desktop'], patch('packages/desktop'));
 });
 
 test('merged upstream release PR produces exact component tags, versions and source SHA', async () => {

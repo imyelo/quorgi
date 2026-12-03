@@ -66,7 +66,11 @@ def select():
 
 def approved_release(record, source):
     record = validate_record(record)
-    release = json.loads(command("gh", "release", "view", record["tag_name"], "--json", "tagName,isDraft"))
+    if "-" in record["version"].split("+", 1)[0]:
+        raise ValueError("Stable delivery requires a version without a prerelease suffix.")
+    release = json.loads(command("gh", "release", "view", record["tag_name"], "--json", "tagName,isDraft,isPrerelease"))
+    if release["isPrerelease"]:
+        raise ValueError("Stable delivery cannot use a GitHub prerelease.")
     if release["isDraft"] or release["tagName"] != record["tag_name"]:
         raise ValueError("Delivery requires an existing published component release.")
     sha = command("git", "rev-parse", f"refs/tags/{record['tag_name']}^{{commit}}", cwd=source)
@@ -88,6 +92,37 @@ def approved_release(record, source):
     return record
 
 
+def expected_release_batch(source, sha):
+    """Read the complete release intent from a commit's manifest version diff."""
+    manifest_path = ".release-please-manifest.json"
+    parents = command("git", "rev-list", "--parents", "-n", "1", sha, cwd=source).split()
+    if len(parents) < 2:
+        return []
+    if not command("git", "ls-tree", "--name-only", parents[1], "--", manifest_path, cwd=source):
+        # Introducing the manifest records the migration baseline, not a release.
+        return []
+    before = json.loads(command("git", "show", f"{parents[1]}:{manifest_path}", cwd=source))
+    after = json.loads(command("git", "show", f"{sha}:{manifest_path}", cwd=source))
+    records = []
+    for path, version in after.items():
+        if before.get(path) == version:
+            continue
+        if path not in COMPONENTS:
+            raise ValueError(f"Unknown component in release manifest: {path}.")
+        record = validate_record({"path": path, "tag_name": COMPONENTS[path][1] + version, "sha": sha, "version": version})
+        if "-" in version.split("+", 1)[0]:
+            raise ValueError("Stable release manifest cannot select a prerelease.")
+        records.append(record)
+    return records
+
+
+def release_batch(source, sha):
+    records = expected_release_batch(source, sha)
+    for record in records:
+        approved_release(record, source)
+    return records
+
+
 def recover(source):
     path = os.environ["INPUT_COMPONENT"]
     if path not in COMPONENTS:
@@ -99,7 +134,10 @@ def recover(source):
     sha = command("git", "rev-parse", f"refs/tags/{tag}^{{commit}}", cwd=source)
     record = {"path": path, "tag_name": tag, "sha": sha, "version": tag[len(prefix):]}
     approved_release(record, source)
-    outputs([record])
+    records = release_batch(source, sha)
+    if validate_record(record) not in records:
+        raise ValueError("The selected stable release is missing from its release batch.")
+    outputs(records)
 
 
 def registry_version(url):

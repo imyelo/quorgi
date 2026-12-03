@@ -2,6 +2,8 @@
 
 Thank you for contributing to quorgi.
 
+Start feature and fix branches from `dev` and open their pull requests against `dev`. Maintainers promote release-ready changes from `dev` to `main`. After a release PR merges, merge `main` back into `dev` to carry the component versions and changelogs into the next development cycle. The [release guide](docs/release.md) covers preview builds and the `release` branch.
+
 ## Prerequisites
 
 - [mise](https://mise.jdx.dev), trusted once with `mise trust`. It installs the Rust and Node versions in `mise.toml`, which are the ones CI builds with.

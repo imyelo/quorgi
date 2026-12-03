@@ -1,5 +1,18 @@
 # Release guide
 
+## Branches and tags
+
+| Branch | Purpose |
+| --- | --- |
+| `dev` | Integrate features and fixes. Target this branch for day-to-day development. |
+| `main` | Review and merge release-ready changes from `dev`. Release Please opens its formal release PR here. |
+| `release` | Point to the most recent commit whose formal release batch has finished delivery. Only the release workflow advances this branch. |
+| `staging/<channel>` | Build downloadable prereleases of a development snapshot. For example, use `staging/preview` or `staging/beta`. |
+
+Use `<pkg>-v<semver>` for each new tag. The package ID is the `component` in [release-please-config.json](../release-please-config.json). The Rust IDs are `rust-quorgi-core`, `rust-quorgi-providers`, `rust-quorgi`, `rust-quorgi-mcp`, and `rust-quorgi-cli`. The npm wrapper uses `npm-quorgi` and the desktop app uses `desktop`. Each tag identifies that package at one source commit. Legacy tags such as `v0.2.2` continue to identify their original downloads.
+
+## Publish a formal release
+
 **Merge the Release Please PR to approve a release.** After changes land on `main`, Release Please uses Conventional Commits and file paths to prepare one PR with the affected components, their next versions and their changelogs. Review the proposed versions and dependency changes together. Merging that PR creates a Git tag and a GitHub Release for each component in the plan.
 
 ### What ships
@@ -15,14 +28,25 @@ Each crate owns its version in `crates/*/Cargo.toml`. The npm package owns `pack
 
 For a release-worthy change to the root `Cargo.toml`, name the directly affected crates in the commit scope, for example `fix(quorgi-mcp): update the protocol dependency`. Separate multiple crate names with commas. With a generic scope, the planner uses the crate directories changed in the commit, or all five crates if only shared files changed. A release-worthy change to `Cargo.lock` alone rebuilds the CLI and its desktop bundle.
 
-The first plan starts the five crates and the npm wrapper at their published version, `0.2.1`. The desktop starts at `0.2.2`, the last release with desktop assets. Subsequent releases use `rust-<crate>-v<version>`, `npm-quorgi-v<version>`, and `desktop-v<version>`. For example, `rust-quorgi-v0.3.0` identifies the Rust API crate. Existing `v*` tags and downloads remain available.
+The first plan starts the five crates and the npm wrapper at their published version, `0.2.1`. The desktop starts at `0.2.2`, the last legacy release with desktop assets. After the selected packages have shipped, CI fast-forwards `release` to their tagged commit. Merge `main` back into `dev` so the next development cycle starts with the released versions.
 
 The release workflow consumes the components released in the same run. This matters because tags created with the repository’s `GITHUB_TOKEN` do not start another push workflow. A release-please PR created with that token can show **Approve workflows to run** on GitHub. Start its checks and review their results before merging. [GitHub workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow)
 
+## Download a staging build
+
+When a snapshot is ready to share, advance a `staging/<channel>` branch to that commit. Each push builds seven packages. A successful build publishes them on GitHub Releases with the **Pre-release** badge. Choose the desktop tag for the universal macOS DMG or Linux amd64 packages, the npm tag for a `.tgz`, or a Rust tag for that crate’s `.crate` source archive. These builds use GitHub distribution only. The macOS preview is ad-hoc signed.
+
+Use a channel such as `preview` or `beta`. Each package takes the next patch above its source baseline, followed by the channel and the staging build’s run number. For example, a desktop baseline of `0.2.2` on `staging/preview` gives `desktop-v0.2.3-preview.12` on run 12. Rerunning the same build keeps the tag. The tag points to the staging commit, and the downloadable packages carry the generated version. Homebrew tracks formal desktop releases.
+
+To build Rust from source, use the GitHub source archive for the tag. It includes the entire Cargo workspace and its path dependencies. Individual `.crate` archives contain a single crate, and their preview dependencies are available as sibling release assets.
+
 ## Configure GitHub before the first release
 
+- Merge the workflow changes into `main` before the first staging push. The build reads its versioning helper from `main` and GitHub loads the preview publisher from the default branch.
 - Protect `main`, require reviewed PRs and passing CI, and enable **Allow GitHub Actions to create and approve pull requests** in the repository’s Actions settings. The planner checks that GitHub reports `main` as protected.
 - Protect the release tags from updates and deletion. Allow the release workflow to create tags matching `rust-*-v*`, `npm-quorgi-v*`, and `desktop-v*`.
+- Seed `release` from the last formal release (initially `v0.2.2`). Protect it from deletion, force pushes and direct developer updates. Permit the release workflow to fast-forward it.
+- Review changes to the staging workflows before promoting them to `main`. The preview publisher runs from the repository’s default branch. Keep the trusted publisher on that branch and limit who can update `staging/*`. [GitHub workflow events](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run)
 - Restrict the `crates-io`, `npm`, `macos-signing`, and `release-recovery` environments to the `main` branch. Put `CARGO_REGISTRY_TOKEN` in `crates-io` and `NPM_TOKEN` in `npm`, scoped to publishing their respective packages. Put Apple credentials in `macos-signing` as described below. Configure required reviewers for manual recovery.
 
 To test release planning locally, run `npm ci --prefix .github/release-please --ignore-scripts`, then `npm test --prefix .github/release-please`. The tests exercise Release Please with the repository manifests and simulated GitHub history.
@@ -111,6 +135,6 @@ Rotate the API key from App Store Connect → Users and Access → Integrations:
 
 Check the versions listed in the approved release PR against the channels it selected. For crates, check each crate’s version on crates.io. For npm, inspect `npm view quorgi@<version> version`. For desktop, download the packages and `SHA256SUMS.txt` from its component tag, then verify the checksum of the download. The bundled CLI reports its own crate version.
 
-If delivery fails after a component’s GitHub Release exists, use **Actions → Component releases → Run workflow** on `main`. Select the component directory and enter its existing tag. Retry missing Rust dependencies before their dependents. The job verifies the tagged commit and package version. Registry retries skip versions already published, and a desktop retry replaces the release assets and their checksums.
+If a formal release PR produced only some of its GitHub Releases, finish creating the approved component releases by rerunning release planning. To retry delivery, use **Actions → Component releases → Run workflow** on `main`. Select one component and enter its existing stable tag. Recovery checks the entire batch recorded by the release commit, delivers it in dependency order, and advances `release` once it succeeds. Recover older pending batches first. Registry retries skip versions already published, and a desktop retry replaces its assets and checksums.
 
 If a published crate is defective, yank that version on crates.io and release a fix under a new version. For npm, release a patched version and deprecate the affected version when appropriate. For desktop, mark the affected GitHub Release and move the Homebrew cask to the corrected desktop release after verifying its DMG.

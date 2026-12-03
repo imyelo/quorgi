@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       component:
-        description: Component whose existing release needs delivery retried
+        description: Component identifying a stable release batch to retry
         required: true
         type: choice
         options:
@@ -18,7 +18,7 @@ on:
           - packages/esm
           - packages/desktop
       tag:
-        description: Existing published component tag
+        description: Existing published stable component tag (retries all releases at its commit)
         required: true
         type: string
 
@@ -38,6 +38,7 @@ jobs:
       pull-requests: write
       issues: write
     outputs:
+      components: ${{ steps.select.outputs.components }}
       rust: ${{ steps.select.outputs.rust }}
       npm: ${{ steps.select.outputs.npm }}
       desktop: ${{ steps.select.outputs.desktop }}
@@ -68,6 +69,7 @@ jobs:
     runs-on: ubuntu-latest
     environment: release-recovery
     outputs:
+      components: ${{ steps.select.outputs.components }}
       rust: ${{ steps.select.outputs.rust }}
       npm: ${{ steps.select.outputs.npm }}
       desktop: ${{ steps.select.outputs.desktop }}
@@ -97,6 +99,7 @@ jobs:
     if: ${{ !cancelled() && (needs.release-please.result == 'success' || needs.recover.result == 'success') }}
     runs-on: ubuntu-latest
     outputs:
+      components: ${{ steps.plan.outputs.components }}
       rust: ${{ steps.plan.outputs.rust }}
       npm: ${{ steps.plan.outputs.npm }}
       desktop: ${{ steps.plan.outputs.desktop }}
@@ -104,6 +107,7 @@ jobs:
       - id: plan
         shell: python
         env:
+          COMPONENTS: ${{ needs.release-please.outputs.components || needs.recover.outputs.components }}
           RUST: ${{ needs.release-please.outputs.rust || needs.recover.outputs.rust }}
           NPM: ${{ needs.release-please.outputs.npm || needs.recover.outputs.npm }}
           DESKTOP: ${{ needs.release-please.outputs.desktop || needs.recover.outputs.desktop }}
@@ -111,7 +115,7 @@ jobs:
           import json
           import os
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              for name in ('rust', 'npm', 'desktop'):
+              for name in ('components', 'rust', 'npm', 'desktop'):
                   value = json.loads(os.environ[name.upper()])
                   output.write(f'{name}={json.dumps(value, separators=(",", ":"))}\n')
 
@@ -232,3 +236,38 @@ jobs:
     with:
       release-tag: ${{ fromJSON(needs.plan.outputs.desktop).tag_name }}
       release-sha: ${{ fromJSON(needs.plan.outputs.desktop).sha }}
+
+  advance-release:
+    name: advance stable release branch
+    needs: [plan, publish-rust, publish-npm, desktop]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && github.ref_protected &&
+          needs.plan.result == 'success' && needs.plan.outputs.components != '[]' &&
+          (needs.plan.outputs.rust == '[]' || needs.publish-rust.result == 'success') &&
+          (needs.plan.outputs.npm == 'null' || needs.publish-npm.result == 'success') &&
+          (needs.plan.outputs.desktop == 'null' || needs.desktop.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          path: delivery
+          sparse-checkout: |
+            /.github/scripts/deliver-release.py
+            /.github/scripts/stable-release.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - name: Verify complete release batches and fast-forward release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_COMPONENTS: ${{ needs.plan.outputs.components }}
+        run: python3 delivery/.github/scripts/stable-release.py source

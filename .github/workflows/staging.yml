@@ -1,0 +1,150 @@
+name: Staging builds
+
+on:
+  push:
+    branches: [staging/*]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staging-build-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tools-sha: ${{ steps.tools.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Validate the staging channel and pin trusted preparation tools
+        id: tools
+        env:
+          PREVIEW_REF: ${{ github.ref_name }}
+        run: |
+          [[ "$PREVIEW_REF" =~ ^staging/[0-9A-Za-z-]+$ ]]
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  packages:
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.tools-sha }}
+          persist-credentials: false
+          path: tools
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: source
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          working_directory: tools
+          install_args: node rust
+      - name: Prepare preview versions in the disposable source checkout
+        env:
+          PREVIEW_REF: ${{ github.ref_name }}
+        working-directory: tools
+        run: |
+          npm ci --prefix .github/release-please --ignore-scripts
+          node .github/release-please/prepare-preview.cjs --root ../source --ref "$PREVIEW_REF" --run-number "$GITHUB_RUN_NUMBER" --sha "$GITHUB_SHA"
+      - name: Package all Rust sources together
+        working-directory: source
+        run: cargo package --workspace --no-verify --locked --allow-dirty
+      - name: Build and pack the npm preview
+        working-directory: source/packages/esm
+        run: |
+          npm ci --ignore-scripts
+          npm run typecheck
+          npm run build
+          mkdir -p "$RUNNER_TEMP/preview-packages/npm-quorgi"
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/preview-packages/npm-quorgi"
+      - name: Collect the component source packages
+        shell: python
+        run: |
+          import os
+          import shutil
+          import tomllib
+          from pathlib import Path
+          packages = {'core': 'rust-quorgi-core', 'providers': 'rust-quorgi-providers', 'api': 'rust-quorgi', 'mcp': 'rust-quorgi-mcp', 'cli': 'rust-quorgi-cli'}
+          for path, component in packages.items():
+              manifest = tomllib.loads(Path(f'source/crates/{path}/Cargo.toml').read_text())['package']
+              filename = f"{manifest['name']}-{manifest['version']}.crate"
+              destination = Path(os.environ['RUNNER_TEMP']) / 'preview-packages' / component
+              destination.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(Path('source/target/package') / filename, destination / filename)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preview-packages-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/preview-packages/*/*
+          if-no-files-found: error
+
+  desktop:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            platform: darwin/universal
+            output: darwin-universal
+            artifact: desktop-macos
+          - os: ubuntu-latest
+            platform: linux/amd64
+            output: linux-amd64
+            artifact: desktop-linux
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.prepare.outputs.tools-sha }}
+          persist-credentials: false
+          path: tools
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          path: source
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          working_directory: tools
+          install_args: node rust
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: source/packages/desktop/go.mod
+          cache-dependency-path: source/packages/desktop/go.sum
+      - name: Prepare independent preview versions
+        env:
+          PREVIEW_REF: ${{ github.ref_name }}
+        working-directory: tools
+        run: |
+          npm ci --prefix .github/release-please --ignore-scripts
+          node .github/release-please/prepare-preview.cjs --root ../source --ref "$PREVIEW_REF" --run-number "$GITHUB_RUN_NUMBER" --sha "$GITHUB_SHA"
+      - name: Add universal macOS targets
+        if: runner.os == 'macOS'
+        run: |
+          toolchain="$(rustc --version --verbose | awk '/^release:/ {print $2}')"
+          rustup target add --toolchain "$toolchain" aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build preview installers without signing credentials
+        working-directory: source
+        env:
+          QUORGI_DESKTOP_PLATFORMS: ${{ matrix.platform }}
+          DESKTOP_PLATFORM: ${{ matrix.platform }}
+        run: go -C packages/desktop tool mygo build -platform "$DESKTOP_PLATFORM" -sign - -skip-notarize
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preview-${{ matrix.artifact }}-${{ github.run_attempt }}
+          path: |
+            source/target/desktop/${{ matrix.output }}/*.dmg
+            source/target/desktop/${{ matrix.output }}/*.tar.gz
+            source/target/desktop/${{ matrix.output }}/*.deb
+            source/target/desktop/${{ matrix.output }}/*.rpm
+            source/target/desktop/${{ matrix.output }}/install.sh
+            source/target/desktop/${{ matrix.output }}/PKGBUILD
+          if-no-files-found: error

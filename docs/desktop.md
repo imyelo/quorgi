@@ -6,7 +6,7 @@ Quorgi ships a native desktop client (`packages/desktop`) built with [MyGo](http
 
 ### Prebuilt releases
 
-Choose the latest `desktop-v*` release and download the package for your platform. The last desktop release under the old tag format is `v0.2.2`. [GitHub Releases](https://github.com/imyelo/quorgi/releases/)
+For a stable build, choose the latest desktop release with a tag such as `desktop-v0.3.0`. Preview builds carry a **Pre-release** badge and a version suffix such as `-preview.12`. The last desktop release under the old tag format is `v0.2.2`. [GitHub Releases](https://github.com/imyelo/quorgi/releases/)
 
 - **macOS (`darwin/universal`)**: Open `quorgi-<version>.dmg` and drag `Quorgi.app` to **Applications**.
 - **macOS via Homebrew**: Once the cask is published in the shared tap, run `brew install --cask imyelo/tap/quorgi` to install `Quorgi.app` and link its bundled CLI as `quorgi`.

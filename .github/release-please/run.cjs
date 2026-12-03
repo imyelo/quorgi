@@ -1,6 +1,7 @@
 const { appendFileSync } = require('node:fs');
 const { GitHub, Manifest } = require('release-please');
 const { registerPlugins } = require('./plugins.cjs');
+const { stableHistory, requireStableManifest } = require('./stable-history.cjs');
 
 async function main() {
   const [owner, repo] = (process.env.GITHUB_REPOSITORY || '').split('/');
@@ -8,8 +9,9 @@ async function main() {
     throw new Error('GITHUB_REPOSITORY, GH_TOKEN and GITHUB_OUTPUT are required.');
   }
   registerPlugins();
-  const github = await GitHub.create({ owner, repo, token: process.env.GH_TOKEN });
+  const github = stableHistory(await GitHub.create({ owner, repo, token: process.env.GH_TOKEN }));
   const manifest = await Manifest.fromManifest(github, 'main');
+  requireStableManifest(manifest);
   const created = await manifest.createReleases();
   const releases = created.filter(Boolean).map(release => ({
     path: release.path,

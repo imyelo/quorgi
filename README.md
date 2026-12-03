@@ -96,7 +96,7 @@ Quorgi includes a native desktop app (`packages/desktop`) for macOS and Linux (G
 
 On macOS, click the menu bar icon to toggle the widget, or double-click it to open the main window. You can pin the widget to float above other windows. On Linux, open the widget from the system tray menu. The main window and widget share saved snapshots, check for stale accounts every 30 seconds while visible, and refresh immediately when you press `⌘R` or `Ctrl+R`.
 
-Download the latest desktop release for macOS (`.dmg`) or Linux (`.deb`, `.rpm`, `PKGBUILD`, or `.tar.gz`) from [GitHub Releases](https://github.com/imyelo/quorgi/releases/).
+For macOS (`.dmg`) or Linux (`.deb`, `.rpm`, `PKGBUILD`, or `.tar.gz`), choose a desktop release. To try a preview, look for a desktop tag with a **Pre-release** badge on [GitHub Releases](https://github.com/imyelo/quorgi/releases/).
 
 To build the packaged app from source instead (requires Rust 1.99 or newer and Go 1.27.3 or newer), run:
 

@@ -74,3 +74,4 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm test
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s ../scripts -p 'test_*.py'
