@@ -6,7 +6,7 @@ Quorgi ships a native desktop client (`packages/desktop`) built with [MyGo](http
 
 ### Prebuilt releases
 
-For a stable build, choose the latest desktop release with a tag such as `desktop-v0.3.0`. Preview builds carry a **Pre-release** badge and a version suffix such as `-preview.12`. The last desktop release under the old tag format is `v0.2.2`. [GitHub Releases](https://github.com/imyelo/quorgi/releases/)
+For a stable build, download the latest `desktop-v*` release, such as `desktop-v0.3.0`, from [GitHub Releases](https://github.com/imyelo/quorgi/releases/). Staging builds carry a **Pre-release** badge and a suffix such as `-preview.12`. The last desktop release under the old tag format is `v0.2.2`.
 
 - **macOS (`darwin/universal`)**: Open `quorgi-<version>.dmg` and drag `Quorgi.app` to **Applications**.
 - **macOS via Homebrew**: Once the cask is published in the shared tap, run `brew install --cask imyelo/tap/quorgi` to install `Quorgi.app` and link its bundled CLI as `quorgi`.
@@ -27,7 +27,7 @@ A source build on macOS produces an ad-hoc signed package. To sign a finished DM
 
 The `mygo build` command runs `packages/desktop/bundle-cli.sh` to compile `quorgi-cli` in release mode. It copies the binary to `packages/desktop/resources/<os>-<arch>/bin/quorgi` and writes packaged outputs under `target/desktop/<os>-<arch>/`:
 
-- **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`. Pass `-skip-dmg` to skip building the disk image.
+- **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`, or `quorgi-<version>.dmg` for `darwin/universal`. Pass `-skip-dmg` to skip building the disk image.
 - **Linux**: `quorgi` executable, `.desktop` entry, `.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`.
 
 To build a universal macOS package (`darwin/universal`), install both Apple Rust targets first:
@@ -88,7 +88,7 @@ Open **Settings** from the settings icon beside **Refresh** on **All accounts**,
 
 - **Accounts** reorders accounts by dragging row handles within **Monitoring** or **Paused**, edits labels, monitoring state, credentials, and provider options, and removes accounts from `config.toml` while leaving external credential files and keychain items intact.
 - **Add account** runs `quorgi accounts discover --json` under **On this device**, lists all 10 supported providers under **Choose a provider**, and checks OS keychain access for `qianwen` with **Check access**.
-- **Antigravity** puts its **Connection** under **Advanced settings**, where it picks a **Mode**: **CLI** (the default) runs agy, with an optional **Program** path, and **API** reads the **OS Keychain** entry agy writes. Only the field the chosen mode uses is drawn.
+- **Antigravity** places its **Connection** section under **Advanced settings**, where you pick a **Mode**. **CLI** is the default, runs `agy`, and shows an optional **Program** field. **API** shows **Base URL** and reads the **OS Keychain** credential written by `agy`. The form displays only the field that the selected mode uses.
 - **Misc** edits display currency and conversion rates (`[display]`), per-provider `min_interval_secs` and `ttl_secs` (`[providers.<id>]`), and public IP preconditions (`[precondition.public_ip]`).
 
 Settings reads `config.toml` with `quorgi settings read` and saves edits atomically with `quorgi settings apply` under the same configuration lock and revision check as `quorgi accounts add`.

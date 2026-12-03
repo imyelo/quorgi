@@ -96,7 +96,7 @@ Quorgi includes a native desktop app (`packages/desktop`) for macOS and Linux (G
 
 On macOS, click the menu bar icon to toggle the widget, or double-click it to open the main window. You can pin the widget to float above other windows. On Linux, open the widget from the system tray menu. The main window and widget share saved snapshots, check for stale accounts every 30 seconds while visible, and refresh immediately when you press `⌘R` or `Ctrl+R`.
 
-For macOS (`.dmg`) or Linux (`.deb`, `.rpm`, `PKGBUILD`, or `.tar.gz`), choose a desktop release. To try a preview, look for a desktop tag with a **Pre-release** badge on [GitHub Releases](https://github.com/imyelo/quorgi/releases/).
+Download a desktop release tagged `desktop-v*` for macOS (`.dmg`) or Linux (`.deb`, `.rpm`, `PKGBUILD`, or `.tar.gz`) from [GitHub Releases](https://github.com/imyelo/quorgi/releases/). To try a staging build, choose a `desktop-v*` tag marked **Pre-release**.
 
 To build the packaged app from source instead (requires Rust 1.99 or newer and Go 1.27.3 or newer), run:
 
@@ -171,7 +171,7 @@ quorgi setup --apply  # write Herdr config, plugin manifest, and keybinding
 | `qianwen` | Token plan windows and pay-as-you-go balance | `keychain`, `file`, or `managed` | `~/.qianwen` |
 | `deepseek` | Prepaid balance per currency | API key | No |
 | `pen` | Plan name and period allowances | `file` (session JSON) | `~/.pencil` |
-| `antigravity` | Gemini and third-party windows, plan name | `none` (the `agy` CLI's own login), or `keychain` (`gemini/antigravity`) for the wire mode | `~/.gemini/antigravity-cli` |
+| `antigravity` | Gemini and third-party windows, plan name | `none` (default CLI mode), or `keychain` (`gemini/antigravity`) for API mode | `~/.gemini/antigravity-cli` |
 
 See [the provider reference](docs/providers.md) for options, defaults, and endpoint behavior.
 

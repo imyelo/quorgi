@@ -98,16 +98,16 @@ Reads pen.dev plan name and period allowances (agent days, image generations, an
 
 ## `antigravity`
 
-Reads Google Antigravity (`agy` CLI) 5-hour and weekly quota windows for Gemini and third-party model families, plus the plan tier name.
+Reads Google Antigravity (`agy` CLI) 5-hour and weekly quota windows for Gemini and third-party model families, plus the plan name.
 
-Two modes, chosen by `options.mode`. Nothing is inferred from the credential.
+Choose one of two modes with `options.mode`. quorgi never infers the mode from the credential.
 
-- **CLI mode** (default, `options.mode = "cli"`). Runs `agy -p /quota --output-format json` and reads its answer. The CLI owns its login and refreshes its own token, so no credential is needed and quorgi sends nothing to Google. Takes 12–25 seconds per refresh, because the CLI starts a language server first.
-  - **Options.** `binary` names the program (default `agy`, found on `PATH`).
-  - **Credential.** Usually `none`. A token, when the account names one, only buys the plan label.
-- **API mode** (`options.mode = "api"`). Asks the AI Code service directly with the CLI's stored OAuth token.
-  - **Credential.** `keychain` with name `gemini/antigravity`.
-  - **Options.** Accepts `base_url` (default `https://daily-cloudcode-pa.googleapis.com`).
-  - **Caveat.** The service answers only a client that names itself the CLI, so a request carrying quorgi's own `User-Agent` is refused with `403` and a licence message. quorgi does not borrow the vendor's name: this mode answers only once the vendor licenses a third-party client. `.scratch/antigravity-provider/issues/01-ask-agy-for-a-license.md` records that request, and CLI mode is the mode that works today.
-- **Discovery.** Reports one `none` candidate, already in CLI mode, when `~/.gemini/antigravity-cli` exists.
-- **Validation.** `options.mode` is the switch and nothing infers it from the credential (the same rule `newapi` follows). `settings apply` refuses a spelling that is neither `cli` nor `api`, and `doctor` reports the mode as `account.antigravity_mode`, including an `api` account that names no credential.
+- **CLI mode** (`options.mode = "cli"`, default). Runs `agy -p /quota --output-format json --log-file /dev/null` (or `NUL` on Windows) and parses the JSON output. Because `agy` owns the login and refreshes its own token, no credential is needed and quorgi sends no network requests to Google. Each refresh takes 12 to 25 seconds because `agy` starts a language server first.
+	- **Options.** Set `binary` to override the executable name or path (default `agy`, resolved on `PATH`).
+	- **Credential.** Use `none`. If you also configure a `keychain` credential, quorgi uses that token only to fetch the plan name.
+- **API mode** (`options.mode = "api"`). Queries the AI Code service directly using the CLI's stored OAuth token.
+	- **Credential.** Use `keychain` with name `gemini/antigravity`.
+	- **Options.** Accepts `base_url` (default `https://daily-cloudcode-pa.googleapis.com`).
+	- **Caveat.** The endpoint accepts only requests whose `User-Agent` identifies the Antigravity CLI. Requests with quorgi's `User-Agent` fail with HTTP `403` and a license error. Because quorgi never impersonates another client, API mode fails until the vendor licenses third-party readers. Use CLI mode for live numbers.
+- **Discovery.** Reports one `none` candidate in CLI mode when `~/.gemini/antigravity-cli` exists.
+- **Validation.** `options.mode` selects the mode independently of `credential`, following the same rule as `newapi`. `quorgi settings apply` rejects any value other than `cli` or `api`. `quorgi doctor` checks `options.mode` under `account.antigravity_mode` and fails if an `api` account uses `credential.kind = "none"`.

@@ -52,10 +52,10 @@ stores and quorgi only reads, the answer is fixed-shape JSON, and failure is sta
 - The token is refreshed by `agy`, never by quorgi. A stale keychain read degrades to
   `auth!` beside the last known numbers, which is ADR-0001 working as designed.
 
-Later note (ADR-0019): the transport this ADR chose was wrong about the Gemini family.
-`v1alpha:fetchQuotaStatus` answers a freshly anchored window for those buckets — always
-`remainingFraction: 1`, with a reset one full window ahead of the call — while the CLI's
-own panel is drawn from `POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary`
-with the CLI's `User-Agent`. quorgi now reads the CLI by default and keeps the wire as an
-opt-in mode. The finding below that the numbers live in the AI Code service, and that its
-credential is read-only, still holds.
+Later note (ADR-0019, updated by ADR-0020): the transport this ADR chose was wrong about
+the Gemini family. `v1alpha:fetchQuotaStatus` always returns `remainingFraction: 1` for
+those buckets, with a reset one full window ahead of the call. The CLI's own panel reads
+from `POST daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary` instead.
+quorgi now runs the CLI by default and keeps API mode as an opt-in. The findings above
+that the numbers belong to the AI Code consumer product, and that its credential is
+read-only, still hold.

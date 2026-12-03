@@ -2,13 +2,13 @@
 
 Thank you for contributing to quorgi.
 
-Start feature and fix branches from `dev` and open their pull requests against `dev`. Maintainers promote release-ready changes from `dev` to `main`. After a release PR merges, merge `main` back into `dev` to carry the component versions and changelogs into the next development cycle. The [release guide](docs/release.md) covers preview builds and the `release` branch.
+Start feature and fix branches from `dev`, and open pull requests against `dev`. Maintainers promote release-ready changes from `dev` to `main`. After a release PR merges, merge `main` back into `dev` so the next development cycle carries the updated component versions and changelogs. See [the release guide](docs/release.md) for staging builds and the `release` branch.
 
 ## Prerequisites
 
 - [mise](https://mise.jdx.dev), trusted once with `mise trust`. It installs the Rust and Node versions in `mise.toml`, which are the ones CI builds with.
 - Rust 1.99 or newer with `rustfmt` and `clippy`.
-- Node.js 22.18 or newer and npm (tested in CI on Node 24) for `packages/esm`.
+- Node.js 22.18 or newer, tested in CI on Node 24, and npm for `packages/esm`.
 - Go 1.27.3 or newer for the MyGo desktop app.
 
 ## Workspace structure
