@@ -36,7 +36,19 @@ The release workflow consumes the components released in the same run. This matt
 
 ## Download a staging build
 
-When a snapshot is ready to share, advance a `staging/<channel>` branch to that commit. Each push builds seven packages. A successful build publishes them on GitHub Releases with the **Pre-release** badge. Choose the desktop tag for the universal macOS DMG or Linux amd64 packages, the npm tag for a `.tgz`, or a Rust tag for that crate’s `.crate` source archive. These builds use GitHub distribution only. The macOS preview is ad-hoc signed.
+When a snapshot is ready to share, advance a `staging/<channel>` branch to that commit. Each push builds the affected packages. A successful build publishes them on GitHub Releases with the **Pre-release** badge. Choose the desktop tag for the universal macOS DMG or Linux amd64 packages, the npm tag for a `.tgz`, or a Rust tag for that crate’s `.crate` source archive. These builds use GitHub distribution only. The macOS preview is ad-hoc signed.
+
+Compare each staging push with the previous head of that channel. On its first push, the workflow compares with the common ancestor of the staging commit and `release` (falling back to the legacy desktop release or `main`). If the previous commit of a force push is unavailable, it builds a complete snapshot.
+
+| Changed input | Staging packages |
+| --- | --- |
+| Project guides under `docs/` or package tests excluded from the download | None |
+| Desktop UI or resources | Desktop installers for macOS and Linux |
+| npm wrapper | npm tarball |
+| CLI implementation | CLI source package and desktop installers |
+| Rust library | That crate, its dependent crates, and the desktop app when the bundled CLI changes |
+
+A Rust source archive also needs any local dependency whose code differs from the version on crates.io. The build includes those prerequisite crates, even if they changed in an earlier staging push. Shared packaging or toolchain changes can select every package. A retry uses the recorded selection for its run.
 
 Use a channel such as `preview` or `beta`. Each package takes the next patch above its source baseline, followed by the channel and the staging build’s run number. For example, a desktop baseline of `0.2.2` on `staging/preview` gives `desktop-v0.2.3-preview.12` on run 12. Rerunning the same build keeps the tag. The tag points to the staging commit, and the downloadable packages carry the generated version. Homebrew tracks formal desktop releases.
 

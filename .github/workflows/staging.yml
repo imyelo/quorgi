@@ -14,8 +14,15 @@ concurrency:
 jobs:
   prepare:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tools-sha: ${{ steps.tools.outputs.sha }}
+      paths: ${{ steps.plan.outputs.paths }}
+      rust: ${{ steps.plan.outputs.rust }}
+      npm: ${{ steps.plan.outputs.npm }}
+      desktop: ${{ steps.plan.outputs.desktop }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -25,12 +32,68 @@ jobs:
         id: tools
         env:
           PREVIEW_REF: ${{ github.ref_name }}
+          DELETED: ${{ github.event.deleted }}
         run: |
-          [[ "$PREVIEW_REF" =~ ^staging/[0-9A-Za-z-]+$ ]]
+          [[ "$DELETED" == true || "$PREVIEW_REF" =~ ^staging/[0-9A-Za-z-]+$ ]]
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Reuse the immutable preview selection on retries
+        id: reuse
+        if: github.run_attempt > 1 && github.event.deleted == false
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/staging-preview.py reuse-plan
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: github.event.deleted == false && steps.reuse.outputs.found != 'true'
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: source
+      - name: Select affected preview components
+        id: plan
+        shell: python
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          MAIN_SHA: ${{ steps.tools.outputs.sha }}
+          DELETED: ${{ github.event.deleted }}
+          REUSED_PLAN_FOUND: ${{ steps.reuse.outputs.found }}
+          REUSED_PATHS: ${{ steps.reuse.outputs.paths }}
+        run: |
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+          paths = []
+          if os.environ['DELETED'] != 'true':
+              if os.environ['REUSED_PLAN_FOUND'] == 'true':
+                  paths = json.loads(os.environ['REUSED_PATHS'])
+              else:
+                  paths = json.loads(subprocess.check_output([
+                      'python3', '.github/scripts/select-preview.py', 'source',
+                      os.environ['BEFORE_SHA'], os.environ['MAIN_SHA'],
+                  ], text=True))
+          directory = Path(os.environ['RUNNER_TEMP']) / 'preview-plan'
+          directory.mkdir()
+          (directory / 'paths.json').write_text(json.dumps(paths) + '\n')
+          values = {
+              'paths': paths,
+              'rust': [path for path in paths if path.startswith('crates/')],
+              'npm': 'packages/esm' in paths,
+              'desktop': 'packages/desktop' in paths,
+          }
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              for name, value in values.items():
+                  output.write(f'{name}={json.dumps(value, separators=(",", ":"))}\n')
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: preview-plan-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/preview-plan/paths.json
+          if-no-files-found: error
 
   packages:
     needs: prepare
+    if: needs.prepare.result == 'success' && (needs.prepare.outputs.rust != '[]' || needs.prepare.outputs.npm == 'true')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -46,18 +109,34 @@ jobs:
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           working_directory: tools
-          install_args: node rust
+          install_args: ${{ needs.prepare.outputs.rust != '[]' && 'node rust' || 'node' }}
       - name: Prepare preview versions in the disposable source checkout
         env:
           PREVIEW_REF: ${{ github.ref_name }}
+          PREVIEW_PATHS: ${{ needs.prepare.outputs.paths }}
         working-directory: tools
         run: |
           npm ci --prefix .github/release-please --ignore-scripts
-          node .github/release-please/prepare-preview.cjs --root ../source --ref "$PREVIEW_REF" --run-number "$GITHUB_RUN_NUMBER" --sha "$GITHUB_SHA"
-      - name: Package all Rust sources together
+          node .github/release-please/prepare-preview.cjs --root ../source --ref "$PREVIEW_REF" --run-number "$GITHUB_RUN_NUMBER" --sha "$GITHUB_SHA" --paths "$PREVIEW_PATHS"
+      - name: Package the selected Rust sources together
+        if: needs.prepare.outputs.rust != '[]'
         working-directory: source
-        run: cargo package --workspace --no-verify --locked --allow-dirty
+        shell: python
+        env:
+          RUST_PATHS: ${{ needs.prepare.outputs.rust }}
+        run: |
+          import json
+          import os
+          import subprocess
+          import tomllib
+          from pathlib import Path
+          arguments = ['cargo', 'package', '--no-verify', '--locked', '--allow-dirty']
+          for path in json.loads(os.environ['RUST_PATHS']):
+              manifest = tomllib.loads((Path(path) / 'Cargo.toml').read_text())['package']
+              arguments.extend(['--package', manifest['name']])
+          subprocess.run(arguments, check=True)
       - name: Build and pack the npm preview
+        if: needs.prepare.outputs.npm == 'true'
         working-directory: source/packages/esm
         run: |
           npm ci --ignore-scripts
@@ -65,16 +144,21 @@ jobs:
           npm run build
           mkdir -p "$RUNNER_TEMP/preview-packages/npm-quorgi"
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/preview-packages/npm-quorgi"
-      - name: Collect the component source packages
+      - name: Collect the selected Rust source packages
+        if: needs.prepare.outputs.rust != '[]'
         shell: python
+        env:
+          RUST_PATHS: ${{ needs.prepare.outputs.rust }}
         run: |
+          import json
           import os
           import shutil
           import tomllib
           from pathlib import Path
           packages = {'core': 'rust-quorgi-core', 'providers': 'rust-quorgi-providers', 'api': 'rust-quorgi', 'mcp': 'rust-quorgi-mcp', 'cli': 'rust-quorgi-cli'}
-          for path, component in packages.items():
-              manifest = tomllib.loads(Path(f'source/crates/{path}/Cargo.toml').read_text())['package']
+          for path in json.loads(os.environ['RUST_PATHS']):
+              component = packages[path.removeprefix('crates/')]
+              manifest = tomllib.loads((Path('source') / path / 'Cargo.toml').read_text())['package']
               filename = f"{manifest['name']}-{manifest['version']}.crate"
               destination = Path(os.environ['RUNNER_TEMP']) / 'preview-packages' / component
               destination.mkdir(parents=True, exist_ok=True)
@@ -87,6 +171,7 @@ jobs:
 
   desktop:
     needs: prepare
+    if: needs.prepare.outputs.desktop == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -122,10 +207,11 @@ jobs:
       - name: Prepare independent preview versions
         env:
           PREVIEW_REF: ${{ github.ref_name }}
+          PREVIEW_PATHS: ${{ needs.prepare.outputs.paths }}
         working-directory: tools
         run: |
           npm ci --prefix .github/release-please --ignore-scripts
-          node .github/release-please/prepare-preview.cjs --root ../source --ref "$PREVIEW_REF" --run-number "$GITHUB_RUN_NUMBER" --sha "$GITHUB_SHA"
+          node .github/release-please/prepare-preview.cjs --root ../source --ref "$PREVIEW_REF" --run-number "$GITHUB_RUN_NUMBER" --sha "$GITHUB_SHA" --paths "$PREVIEW_PATHS"
       - name: Add universal macOS targets
         if: runner.os == 'macOS'
         run: |

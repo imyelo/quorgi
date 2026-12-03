@@ -28,25 +28,30 @@ jobs:
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
-        with:
-          install_args: node
-      - name: Install the pinned trusted preview planner
-        run: npm ci --prefix .github/release-please --ignore-scripts
-      - name: Verify the build run and read source manifests as git blobs
+      - name: Verify the build run, selection and required artifacts
         id: source
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/staging-preview.py snapshot
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        if: steps.source.outputs.paths != '[]'
+        with:
+          install_args: node
+      - name: Install the pinned trusted preview planner
+        if: steps.source.outputs.paths != '[]'
+        run: npm ci --prefix .github/release-please --ignore-scripts
       - name: Recompute preview identities from immutable source data
+        if: steps.source.outputs.paths != '[]'
         id: preview
         env:
+          PREVIEW_PATHS: ${{ steps.source.outputs.paths }}
           PREVIEW_ROOT: ${{ steps.source.outputs.snapshot }}
           PREVIEW_REF: ${{ steps.source.outputs.ref }}
           PREVIEW_NUMBER: ${{ steps.source.outputs.run-number }}
           PREVIEW_SHA: ${{ steps.source.outputs.sha }}
-        run: node .github/release-please/prepare-preview.cjs --root "$PREVIEW_ROOT" --ref "$PREVIEW_REF" --run-number "$PREVIEW_NUMBER" --sha "$PREVIEW_SHA"
+        run: node .github/release-please/prepare-preview.cjs --root "$PREVIEW_ROOT" --ref "$PREVIEW_REF" --run-number "$PREVIEW_NUMBER" --sha "$PREVIEW_SHA" --paths "$PREVIEW_PATHS"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.source.outputs.packages-artifact != ''
         with:
           github-token: ${{ github.token }}
           run-id: ${{ github.event.workflow_run.id }}
@@ -54,6 +59,7 @@ jobs:
           merge-multiple: true
           path: preview/packages
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.source.outputs.desktop-macos-artifact != ''
         with:
           github-token: ${{ github.token }}
           run-id: ${{ github.event.workflow_run.id }}
@@ -61,6 +67,7 @@ jobs:
           merge-multiple: true
           path: preview/desktop-macos
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: steps.source.outputs.desktop-linux-artifact != ''
         with:
           github-token: ${{ github.token }}
           run-id: ${{ github.event.workflow_run.id }}
@@ -68,7 +75,9 @@ jobs:
           merge-multiple: true
           path: preview/desktop-linux
       - name: Publish only validated preview assets
+        if: steps.source.outputs.paths != '[]'
         env:
+          PREVIEW_PATHS: ${{ steps.source.outputs.paths }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PREVIEW_COMPONENTS: ${{ steps.preview.outputs.components }}

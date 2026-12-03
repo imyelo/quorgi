@@ -77,6 +77,65 @@ test('preview retries retain versions and another run gets distinct tags', t => 
   assert.ok(next.every((component, index) => component.version === first[index].version.replace(/\.123$/, '.124')));
 });
 
+test('an empty component selection is a byte-for-byte no-op', t => {
+  const root = fixture(t);
+  const snapshot = files.map(file => read(root, file));
+  assert.deepEqual(preview(root, { paths: [] }), []);
+  assert.deepEqual(files.map(file => read(root, file)), snapshot);
+});
+
+test('desktop-only preparation preserves the source CLI and npm package', t => {
+  const root = fixture(t);
+  const snapshot = new Map(files.map(file => [file, read(root, file)]));
+  const result = preview(root, { paths: ['packages/desktop'] });
+  assert.deepEqual(result.map(component => component.path), ['packages/desktop']);
+  for (const [file, content] of snapshot) {
+    if (file !== 'packages/desktop/mygo.json') assert.equal(read(root, file), content, file);
+  }
+});
+
+test('npm-only preparation preserves every Rust and desktop source manifest', t => {
+  const root = fixture(t);
+  const snapshot = new Map(files.map(file => [file, read(root, file)]));
+  const result = preview(root, { paths: ['packages/esm'] });
+  assert.deepEqual(result.map(component => component.path), ['packages/esm']);
+  for (const [file, content] of snapshot) {
+    if (!file.startsWith('packages/esm/')) assert.equal(read(root, file), content, file);
+  }
+});
+
+test('a Rust subset stamps selected crates and updates only their local requirements', t => {
+  for (const paths of [['crates/core'], ['crates/providers'], ['crates/cli', 'crates/mcp']]) {
+    const root = fixture(t);
+    const originals = new Map(files.map(file => [file, read(root, file)]));
+    const result = preview(root, { paths });
+    const selected = new Map(result.map(component => [component.path, component.version]));
+    assert.deepEqual(new Set(selected.keys()), new Set(paths));
+    for (const file of files.filter(file => file.startsWith('crates/'))) {
+      const path = posix.dirname(file);
+      const manifest = parseCargoManifest(read(root, file));
+      const original = parseCargoManifest(originals.get(file));
+      assert.equal(manifest.package.version, selected.get(path) || original.package.version);
+      for (const kind of ['dependencies', 'dev-dependencies', 'build-dependencies']) {
+        for (const [name, dependency] of Object.entries(manifest[kind] || {})) {
+          if (typeof dependency !== 'object' || !dependency.path) continue;
+          const dependencyPath = posix.normalize(posix.join(path, dependency.path));
+          assert.equal(dependency.version, selected.get(dependencyPath) || original[kind][name].version);
+        }
+      }
+    }
+    const lock = parseCargoLockfile(read(root, 'Cargo.lock'));
+    const originalLock = parseCargoLockfile(originals.get('Cargo.lock'));
+    for (const [index, pkg] of lock.package.entries()) {
+      const component = result.find(component => parseCargoManifest(read(root, `${component.path}/Cargo.toml`)).package.name === pkg.name);
+      const original = originalLock.package[index];
+      assert.equal(pkg.version, component?.version || original.version);
+    }
+    assert.equal(read(root, 'packages/esm/package.json'), originals.get('packages/esm/package.json'));
+    assert.equal(read(root, 'packages/desktop/mygo.json'), originals.get('packages/desktop/mygo.json'));
+  }
+});
+
 test('preview bases preserve independent source component versions', t => {
   const root = fixture(t);
   const before = parseCargoManifest(read(root, 'crates/core/Cargo.toml')).package.version;
@@ -105,6 +164,7 @@ test('invalid preview inputs leave the disposable source tree intact', t => {
     { ref: 'main' }, { ref: 'staging/foo/bar' }, { ref: 'staging/01' },
     { ref: 'staging/preview\nother' }, { runNumber: '0' }, { runNumber: '001' },
     { sha: 'main' },
+    { paths: ['unknown'] }, { paths: ['crates/core', 'crates/core'] }, { paths: {} },
   ]) assert.throws(() => preview(root, overrides));
   assert.deepEqual(files.map(file => read(root, file)), snapshot);
 });
