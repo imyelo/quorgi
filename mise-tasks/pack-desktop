@@ -1,16 +1,17 @@
 #!/usr/bin/env bash
-#MISE description="Build desktop packages locally and sign macOS disk images"
-#USAGE flag "--check" help="Print the local desktop build plan without building or contacting a service"
+#MISE description="Build desktop packages and optionally sign macOS disk images"
+#USAGE flag "--check" help="Print the desktop build plan without building or contacting a service"
 #USAGE flag "--yes" help="Do not ask for confirmation"
-#USAGE flag "--desktop-only" help="Build desktop packages (accepted for compatibility)"
-#USAGE flag "--desktop-platform <targets>" help="Comma-separated MyGo desktop targets (default: host platform)"
+#USAGE flag "--unsigned" help="Keep ad-hoc macOS signatures without invoking Keychain signing"
+#USAGE flag "--platform <targets>" help="Comma-separated MyGo desktop targets (default: host platform)"
 #
 # Release Please owns version changes and release tags. This task builds the
-# desktop manifest's version locally. macOS signing uses the release mise profile.
+# desktop manifest's version locally or in CI. macOS signing uses the release
+# mise profile unless --unsigned is passed.
 #
-#   mise run release --check
-#   mise run release --desktop-platform darwin/universal
-#   mise run release --desktop-platform darwin/arm64,linux/amd64 --yes
+#   mise run pack-desktop --check
+#   mise run pack-desktop --platform darwin/universal
+#   mise run pack-desktop --yes --unsigned --platform darwin/universal
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -19,6 +20,7 @@ desktop_dir=packages/desktop
 desktop_out=target/desktop
 check_only=0
 assume_yes=0
+unsigned=0
 desktop_platform=""
 
 usage() {
@@ -29,23 +31,23 @@ usage() {
 }
 
 die() {
-  printf 'release: %s\n' "$*" >&2
+  printf 'pack-desktop: %s\n' "$*" >&2
   exit 1
 }
 
 note() {
-  printf 'release: %s\n' "$*"
+  printf 'pack-desktop: %s\n' "$*"
 }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) check_only=1 ;;
     --yes | -y) assume_yes=1 ;;
-    --desktop-only) ;;
-    --desktop-platform)
-      [ $# -ge 2 ] || die "--desktop-platform takes comma-separated GOOS/GOARCH targets"
+    --unsigned) unsigned=1 ;;
+    --platform)
+      [ $# -ge 2 ] || die "--platform takes comma-separated GOOS/GOARCH targets"
       desktop_platform="$2"
-      [ -n "$desktop_platform" ] || die "--desktop-platform needs at least one target"
+      [ -n "$desktop_platform" ] || die "--platform needs at least one target"
       shift
       ;;
     -h | --help)
@@ -53,7 +55,7 @@ while [ $# -gt 0 ]; do
       exit 0
       ;;
     *)
-      printf 'release: unknown option %s\n\n' "$1" >&2
+      printf 'pack-desktop: unknown option %s\n\n' "$1" >&2
       usage >&2
       exit 2
       ;;
@@ -65,12 +67,12 @@ if [ -z "$desktop_platform" ]; then
   case "$(uname -s)" in
     Darwin) host_os=darwin ;;
     Linux) host_os=linux ;;
-    *) die "unsupported host OS; pass --desktop-platform" ;;
+    *) die "unsupported host OS; pass --platform" ;;
   esac
   case "$(uname -m)" in
     arm64 | aarch64) host_arch=arm64 ;;
     x86_64 | amd64) host_arch=amd64 ;;
-    *) die "unsupported host architecture; pass --desktop-platform" ;;
+    *) die "unsupported host architecture; pass --platform" ;;
   esac
   desktop_platform="$host_os/$host_arch"
 fi
@@ -78,10 +80,12 @@ fi
 # Normalize once so MyGo, the CLI bundler, and artifact selection share targets.
 IFS=',' read -ra raw_targets <<<"$desktop_platform"
 targets=()
+need_universal_apple=0
 for target in "${raw_targets[@]}"; do
   target="${target//[[:space:]]/}"
   case "$target" in
-    darwin/arm64 | darwin/amd64 | darwin/universal | linux/amd64 | linux/arm64) ;;
+    darwin/universal) need_universal_apple=1 ;;
+    darwin/arm64 | darwin/amd64 | linux/amd64 | linux/arm64) ;;
     *) die "unsupported desktop target '$target'" ;;
   esac
   targets+=("$target")
@@ -94,11 +98,13 @@ desktop_platform=$(IFS=,; printf '%s' "${targets[*]}")
 version=$(node -p 'require("./packages/desktop/mygo.json").version')
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || die "invalid desktop manifest version '$version'"
 note "build desktop $version for $desktop_platform"
-for target in "${targets[@]}"; do
-  case "$target" in
-    darwin/*) note "sign $target disk image with mise -E release run sign-macos" ;;
-  esac
-done
+if [ "$unsigned" = 0 ]; then
+  for target in "${targets[@]}"; do
+    case "$target" in
+      darwin/*) note "sign $target disk image with mise -E release run sign-macos" ;;
+    esac
+  done
+fi
 note "output directory $desktop_out/"
 
 if [ "$check_only" = 1 ]; then
@@ -109,12 +115,17 @@ fi
 command -v go >/dev/null 2>&1 || die "go not found; install Go before building"
 command -v mise >/dev/null 2>&1 || die "mise not found; install mise before building"
 if [ "$assume_yes" = 0 ]; then
-  printf 'release: build desktop %s (%s)? [y/N] ' "$version" "$desktop_platform"
+  printf 'pack-desktop: build desktop %s (%s)? [y/N] ' "$version" "$desktop_platform"
   read -r answer
   case "$answer" in
     y | Y | yes) ;;
     *) note "aborted"; exit 1 ;;
   esac
+fi
+
+if [ "$need_universal_apple" = 1 ] && command -v rustup >/dev/null 2>&1; then
+  toolchain="$(rustc --version --verbose | awk '/^release:/ {print $2}')"
+  rustup target add --toolchain "$toolchain" aarch64-apple-darwin x86_64-apple-darwin
 fi
 
 # MyGo atomically installs a fresh target directory after each successful build.
@@ -135,12 +146,14 @@ for target in "${targets[@]}"; do
       [ "$target" != darwin/universal ] || suffix=""
       dmg="$desktop_out/${target/\//-}/quorgi-$version$suffix.dmg"
       [ -f "$dmg" ] && [ ! -L "$dmg" ] || die "missing desktop disk image $dmg"
-      if [ -z "$sign_dir" ]; then
-        sign_dir=$(mktemp -d "$root/$desktop_out/.signing.XXXXXX")
+      if [ "$unsigned" = 0 ]; then
+        if [ -z "$sign_dir" ]; then
+          sign_dir=$(mktemp -d "$root/$desktop_out/.signing.XXXXXX")
+        fi
+        signed="$sign_dir/$(basename "$dmg")"
+        mise -E release run sign-macos "$root/$dmg" "$signed"
+        mv "$signed" "$dmg"
       fi
-      signed="$sign_dir/$(basename "$dmg")"
-      mise -E release run sign-macos "$root/$dmg" "$signed"
-      mv "$signed" "$dmg"
       ;;
     linux/*)
       archive="$desktop_out/${target/\//-}/quorgi-$version-linux-${target#linux/}.tar.gz"

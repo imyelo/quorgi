@@ -98,9 +98,11 @@ On macOS, click the menu bar icon to toggle the widget, or double-click it to op
 
 Download a desktop release tagged `desktop-v*` for macOS (`.dmg`) or Linux (`.deb`, `.rpm`, `PKGBUILD`, or `.tar.gz`) from [GitHub Releases](https://github.com/imyelo/quorgi/releases/). To try a staging build, choose a `desktop-v*` tag marked **Pre-release**.
 
-To build the packaged app from source instead (requires Rust 1.99 or newer and Go 1.27.3 or newer), run:
+To build the packaged app from source instead (requires Rust 1.99 or newer and Go 1.27.3 or newer), run `mise run pack-desktop --yes --unsigned` (or invoke MyGo directly):
 
 ```bash
+mise run pack-desktop --yes --unsigned
+# or directly:
 go -C packages/desktop tool mygo build
 ```
 
@@ -253,18 +255,23 @@ Passing `--json` to `get` or `refresh` prints one versioned envelope. `schema_ve
 
 ## Development
 
-Run the full check suite from the repository root:
+Development uses [mise](https://mise.jdx.dev) (`mise trust` once per checkout) to pin the same Rust, Node, and Go versions that CI runs:
+
+```bash
+mise run check          # runs check:rust, check:desktop, and check:npm
+mise run check:ci       # runs release and preview automation unit tests
+```
+
+Without `mise`, run the underlying commands from the repository root:
 
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build -p quorgi-cli
-QUORGI_TEST_BIN="$PWD/target/debug/quorgi" go -C packages/desktop test ./...
+QUORGI_TEST_BIN="$PWD/target/debug/quorgi" CGO_ENABLED=0 go -C packages/desktop test ./...
 npm --prefix packages/esm ci && npm --prefix packages/esm test
 ```
-
-`mise run check` is the first three, under the Rust and Node versions `mise.toml` pins for CI. Development assumes mise: `mise trust` once per checkout.
 
 Repository layout:
 
@@ -276,6 +283,7 @@ crates/mcp/        `quorgi-mcp` stdio MCP server crate
 crates/cli/        `quorgi-cli` binary crate (`quorgi`)
 packages/esm/      `quorgi` npm package wrapping the CLI binary
 packages/desktop/  native MyGo desktop client and app packaging
+mise-tasks/        local and CI packaging, signing, and release helpers
 ```
 
 To regenerate this directory overview, list `Cargo.toml` workspace members and the clients under `packages/`.

@@ -21,14 +21,14 @@ Use `<component>-v<semver>` for each new tag. Component IDs come from the `compo
 
 | Change | Components in the release PR | Delivery |
 | --- | --- | --- |
-| Desktop UI change | Desktop | Build the desktop packages and attach them to the desktop release |
+| Desktop change | Desktop | Build the desktop packages and attach them to the desktop release |
 | npm wrapper change | npm `quorgi` | Publish the wrapper to npm |
-| Compatible CLI change | `quorgi-cli` and desktop | Publish the crate and package the updated binary in the desktop app |
-| Rust library change | That crate and its affected dependents | Publish the selected crates in dependency order, then deliver desktop when the bundled CLI changes |
+| CLI change | `quorgi-cli` (plus desktop when `packages/desktop` or `Release-As` is included) | Publish the crate (and desktop bundle if released) |
+| Rust library change | That crate and its workspace dependents (`cargo-workspace`) | Publish the selected crates in dependency order |
 
 Each crate stores its version in `crates/*/Cargo.toml`. The npm package uses `packages/esm/package.json`, and the desktop app uses `packages/desktop/mygo.json`. CI builds `quorgi-cli` and runs the npm wrapper's contract tests on every push and pull request. Update the wrapper or its compatibility requirements when the CLI interface changes.
 
-For a release-worthy change to the root `Cargo.toml`, name the directly affected crates in the commit scope, for example `fix(quorgi-mcp): update the protocol dependency`. Separate multiple crate names with commas. With a generic scope, the planner uses the crate directories changed in the commit, or all five crates if only shared files changed. A release-worthy change to `Cargo.lock` alone rebuilds the CLI and its desktop bundle.
+Release Please uses the official `googleapis/release-please-action` and its built-in `cargo-workspace` plugin configured in [release-please-config.json](../release-please-config.json). Because desktop releases track `packages/desktop` independently of `crates/*`, include a `packages/desktop` change (or a `Release-As` commit footer) when you want a Rust-only CLI change to ship a new desktop installer as well.
 
 The first plan starts the five crates and the npm wrapper at their published version, `0.2.1`. The desktop app starts at `0.2.2`, the last legacy release with desktop assets. After the selected packages have shipped, CI fast-forwards `release` to their tagged commit. Merge `main` back into `dev` so the next development cycle starts with the released versions.
 
@@ -48,7 +48,7 @@ On each staging push, mise compares the channel’s previous head with the new c
 | CLI implementation | CLI source package and desktop installers |
 | Rust library | That crate, its dependent crates, and the desktop app when the bundled CLI changes |
 
-A Rust source archive also needs any local dependency whose code differs from the version on crates.io. The build includes those prerequisite crates, even if they changed in an earlier staging push. Shared packaging or toolchain changes can select every package. A retry uses the recorded selection for its run.
+A Rust source archive also needs any local dependency whose code differs from the version on crates.io. The build includes those prerequisite crates, even if they changed in an earlier staging push. Shared packaging or toolchain changes can select every package.
 
 Use a channel such as `preview` or `beta`. Each package takes the next patch above its source baseline, followed by the channel and the staging build's run number. For example, a desktop baseline of `0.2.2` on `staging/preview` gives `desktop-v0.2.3-preview.12` on run 12. Rerunning the same build keeps the tag. The tag points to the staging commit, and the downloadable packages carry the generated version. Homebrew tracks formal desktop releases.
 
@@ -56,23 +56,24 @@ To build Rust from source, use the GitHub source archive for the tag. It include
 
 ## Configure GitHub before the first release
 
-- Merge the workflow changes into `main` before the first staging push. The build reads its versioning helper from `main`, and GitHub loads the preview publisher from the default branch.
 - Protect `main`, require reviewed PRs and passing CI, and enable **Allow GitHub Actions to create and approve pull requests** in the repository's Actions settings. The planner checks that GitHub reports `main` as protected.
 - Protect the release tags from updates and deletion. Allow the release workflow to create tags matching `rust-*-v*`, `npm-quorgi-v*`, and `desktop-v*`.
 - Seed `release` from the last formal release (initially `v0.2.2`). Protect it from deletion, force pushes, and direct developer updates. Permit the release workflow to fast-forward it.
-- Review changes to the staging workflows before promoting them to `main`. The preview publisher runs from the repository's default branch via `workflow_run`, as described in [GitHub's workflow events reference](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_run). Keep the trusted publisher on that branch and limit who can update `staging/*`.
+- Restrict push access on `staging/*` to maintainers. Only the final `publish` job in `staging.yml` requests `contents: write` to create GitHub prereleases.
 - Restrict the `crates-io`, `npm`, `macos-signing`, and `release-recovery` environments to the `main` branch. Put `CARGO_REGISTRY_TOKEN` in `crates-io` and `NPM_TOKEN` in `npm`, scoped to publishing their respective packages. Put Apple credentials in `macos-signing` as described below. Configure required reviewers for `release-recovery`.
 
-To test release planning locally, run `npm ci --prefix .github/release-please --ignore-scripts`, then `npm test --prefix .github/release-please`. The tests exercise Release Please with the repository manifests and simulated GitHub history.
+To test release delivery and preview selection locally, run `mise run check:ci` (or `node --test mise-tasks/ci/ci.test.mjs`).
 
-## Local desktop packaging
+## Local packaging
 
 ```bash
-mise run release --check --desktop-platform darwin/universal
-mise run release --desktop-platform darwin/universal
+mise run pack-desktop --check --platform darwin/universal
+mise run pack-desktop --yes --unsigned --platform darwin/universal
+mise run pack-desktop --platform darwin/universal
+mise run pack-npm
 ```
 
-The first command prints the local packaging plan. The second builds the selected desktop target and signs its DMG with the `release` mise environment and local keychain. The resulting file is under `target/desktop/darwin-universal/`. Use the task below to sign a DMG you have already built.
+`pack-desktop --check` prints the target plan without building. Passing `--unsigned` produces an ad-hoc signed DMG without release credentials; omitting `--unsigned` signs and notarizes the DMG via `mise -E release run sign-macos` using a disposable keychain populated from `mise.release.local.toml`. Outputs are written under `target/desktop/darwin-universal/`. `pack-npm` typechecks, builds, and packs the npm `.tgz` archive under `target/npm/`.
 
 ## Homebrew tap
 
@@ -97,45 +98,14 @@ QUORGI_DESKTOP_PLATFORMS=darwin/universal go -C packages/desktop tool mygo build
 
 Outputs are written under `target/desktop/<os>-<arch>/`:
 
-- **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`, or `quorgi-<version>.dmg` for `darwin/universal`. Direct MyGo builds use ad-hoc signing. The release task signs the DMG separately.
+- **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`, or `quorgi-<version>.dmg` for `darwin/universal`. Direct MyGo builds use ad-hoc signing. The `pack-desktop` and `sign-macos` tasks sign the DMG separately.
 - **Linux**: `quorgi` executable, `quorgi.desktop`, `quorgi.png`, `quorgi-<version>-linux-<arch>.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`.
 
 ### Signing and notarization
 
-The `[env]` table in [mise.release.toml](../mise.release.toml) defines two public release settings. `QUORGI_MACOS_SIGNING_IDENTITY` selects the Developer ID Application certificate, and `QUORGI_MACOS_NOTARY_PROFILE` names the keychain entry used by Apple's notary service. CI reads these two literal strings from the tagged commit. On your Mac, mise loads them when you select the `release` environment.
+Both local signing and CI run the same [`mise-tasks/sign-macos`](../mise-tasks/sign-macos) task against an ephemeral disposable keychain. The `[env]` table in [mise.release.toml](../mise.release.toml) defines the public `QUORGI_MACOS_SIGNING_IDENTITY` string, and five environment variables supply the signing and notarization credentials:
 
-To use a different identity or profile on one machine, override the corresponding setting under `[env]` in the untracked `mise.release.local.toml`. An empty local profile selects signing without notarization. Keep the certificate's private key and the notarization credentials in Keychain. List available signing identities with `security find-identity -v -p codesigning`.
-
-Set `KEY_ID` and `ISSUER_ID` to your App Store Connect key and issuer IDs. Store notarization credentials once under the effective profile name:
-
-```bash
-profile=$(mise -E release exec -- printenv QUORGI_MACOS_NOTARY_PROFILE)
-xcrun notarytool store-credentials "$profile" \
-	--key "$HOME/private_keys/AuthKey_${KEY_ID}.p8" \
-	--key-id "$KEY_ID" --issuer "$ISSUER_ID"
-```
-
-An API key (team key, `Developer` role) is revocable on its own. An Apple ID app-specific password, by contrast, also unlocks iCloud and mail for that account. Download the `.p8` once from App Store Connect, keep it out of the repository, and delete local copies after storing the profile.
-
-The difference is visible in Gatekeeper's verdict: `spctl -a -vv -t exec Quorgi.app` reports `source=Unnotarized Developer ID` until the ticket is stapled, and `accepted` after.
-
-#### Sign an existing disk image on your Mac
-
-With the Developer ID identity and notary profile set up as above, run:
-
-```bash
-mise -E release run sign-macos target/desktop/darwin-universal/quorgi-0.2.2.dmg
-```
-
-It signs the bundled CLI and app, notarizes and staples the app, then signs, notarizes, and staples the new DMG. It saves the result in `signed/` beside the input, with the original filename. An existing output file stops the task. To select another destination, pass its path as the second argument. Use `--skip-notarize` to skip notarization for one run.
-
-For a manual desktop delivery, check out the approved desktop release tag before building. Attach the finished DMG under its release filename and update its entry in the same release's `SHA256SUMS.txt` using `shasum -a 256` on that final file. Preserve the checksums of the other assets.
-
-#### CI signing credentials
-
-Configure the signing certificate and password in the `macos-signing` environment for Developer ID signing. Add all three `MACOS_NOTARY_*` secrets for notarization. With all five secrets absent, CI publishes the original ad-hoc image. An incomplete credential group fails the release.
-
-| Secret | Contents |
+| Variable | Contents |
 | --- | --- |
 | `MACOS_SIGNING_CERTIFICATE` | base64 of the exported `.p12` Developer ID certificate |
 | `MACOS_SIGNING_PASSWORD` | password of that `.p12` |
@@ -143,7 +113,34 @@ Configure the signing certificate and password in the `macos-signing` environmen
 | `MACOS_NOTARY_KEY_ID` | key ID of that API key (10 characters) |
 | `MACOS_NOTARY_ISSUER` | issuer UUID shown above the key list in App Store Connect |
 
-To rotate the API key in App Store Connect, open **Users and Access**, select **Integrations**, revoke the old key, and generate a new one. Replace the three `MACOS_NOTARY_*` secrets with the new key values. Revoking the key does not affect already notarized builds. Only future notarization submissions stop.
+#### Local setup (encrypted with age)
+
+Store the five variables once in the untracked `mise.release.local.toml` using `mise`'s built-in `age` encryption:
+
+```bash
+base64 < Certificate.p12 | tr -d '\n' | mise set --file mise.release.local.toml --age-encrypt --stdin MACOS_SIGNING_CERTIFICATE
+mise set --file mise.release.local.toml --age-encrypt --prompt MACOS_SIGNING_PASSWORD
+base64 < "$HOME/private_keys/AuthKey_${KEY_ID}.p8" | tr -d '\n' | mise set --file mise.release.local.toml --age-encrypt --stdin MACOS_NOTARY_KEY
+mise set --file mise.release.local.toml MACOS_NOTARY_KEY_ID="$KEY_ID" MACOS_NOTARY_ISSUER="$ISSUER_ID"
+```
+
+An API key (team key, `Developer` role) is revocable on its own. Download the `.p8` once from App Store Connect, keep it out of the repository, and delete plaintext copies after storing the encrypted values. To override the signing identity on one machine, set `QUORGI_MACOS_SIGNING_IDENTITY` in `mise.release.local.toml`.
+
+With the `release` environment configured, sign an existing disk image with:
+
+```bash
+mise -E release run sign-macos target/desktop/darwin-universal/quorgi-0.2.2.dmg
+```
+
+It imports the `.p12` into a disposable keychain, signs the bundled CLI and app, notarizes and staples the app, then signs, notarizes, and staples the new DMG before deleting the temporary keychain. It saves the result in `signed/` beside the input, with the original filename. An existing output file stops the task. To select another destination, pass its path as the second argument. Use `--skip-notarize` to skip notarization for one run. Gatekeeper's verdict is visible via `spctl -a -vv -t exec Quorgi.app` (`source=Unnotarized Developer ID` until stapled, and `accepted` after).
+
+For a manual desktop delivery, check out the approved desktop release tag before building. Attach the finished DMG under its release filename and update its entry in the same release's `SHA256SUMS.txt` using `shasum -a 256` on that final file. Preserve the checksums of the other assets.
+
+#### CI signing credentials
+
+Configure the same five `MACOS_*` secrets in the GitHub `macos-signing` environment. With all five secrets absent, CI passes `--allow-unsigned` and publishes the original ad-hoc image. An incomplete credential group fails the release.
+
+To rotate the API key in App Store Connect, open **Users and Access**, select **Integrations**, revoke the old key, and generate a new one. Replace the three `MACOS_NOTARY_*` values in `macos-signing` (and locally via `mise set`). Revoking the key does not affect already notarized builds. Only future notarization submissions stop.
 
 ## Verify delivery
 

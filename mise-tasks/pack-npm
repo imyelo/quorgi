@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+#MISE description="Typecheck, build, and pack the npm wrapper tarball"
+#USAGE arg "[destination]" help="Output directory for the .tgz archive (default: target/npm)"
+set -euo pipefail
+
+project_root=${MISE_PROJECT_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
+cd "${MISE_ORIGINAL_CWD:-$project_root}"
+
+destination=${usage_destination:-${1:-"$project_root/target/npm"}}
+mkdir -p "$destination"
+destination=$(cd "$destination" && pwd)
+
+cd "$project_root/packages/esm"
+npm ci --ignore-scripts
+npm run typecheck
+npm run build
+npm pack --ignore-scripts --pack-destination "$destination"

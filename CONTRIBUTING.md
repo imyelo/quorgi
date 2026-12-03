@@ -6,7 +6,7 @@ Start feature and fix branches from `dev`, and open pull requests against `dev`.
 
 ## Prerequisites
 
-- [mise](https://mise.jdx.dev), trusted once with `mise trust`. It installs the Rust and Node versions in `mise.toml`, which are the ones CI builds with.
+- [mise](https://mise.jdx.dev), trusted once with `mise trust`. It installs the Rust, Node, Go, and `age` versions in `mise.toml`, which are the ones CI builds with.
 - Rust 1.99 or newer with `rustfmt` and `clippy`.
 - Node.js 22.18 or newer, tested in CI on Node 24, and npm for `packages/esm`.
 - Go 1.27.3 or newer for the MyGo desktop app.
@@ -21,34 +21,31 @@ crates/mcp/        stdio MCP server crate (`quorgi-mcp`)
 crates/cli/        CLI binary crate (`quorgi-cli`)
 packages/esm/      typed npm wrapper (`quorgi`) around the CLI binary
 packages/desktop/  native MyGo desktop client around the same CLI
+mise-tasks/        packaging (`pack-desktop`, `pack-npm`), signing (`sign-macos`), and CI helpers
 ```
 
 ## Run checks locally
 
-CI runs these checks on macOS and Linux for every push and pull request:
+CI runs `mise run check` on macOS and Linux for every push and pull request:
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-cargo build -p quorgi-cli
-QUORGI_TEST_BIN="$PWD/target/debug/quorgi" go -C packages/desktop test ./...
-go -C packages/desktop vet ./...
-go -C packages/desktop build -o ../../target/quorgi-desktop .
-npm --prefix packages/esm ci
-npm --prefix packages/esm run typecheck
-npm --prefix packages/esm test
-npm --prefix packages/esm run build
+mise run check          # runs check:rust, check:desktop, and check:npm
+mise run check:rust     # cargo fmt, clippy, and workspace tests
+mise run check:desktop  # builds quorgi-cli, then runs Go tests, vet, and build
+mise run check:npm      # npm wrapper typecheck, contract tests, and build
+mise run check:ci       # release and preview automation unit tests
 ```
 
-To verify desktop app bundling, run `mygo vet` and `mygo build -skip-dmg`. These commands build `quorgi-cli` into the gitignored `packages/desktop/resources/<os>-<arch>/bin/quorgi` directory:
+To verify package bundling locally without signing credentials, run `mise run pack-desktop --yes --unsigned` and `mise run pack-npm`, or run `mygo vet` and `mygo build -skip-dmg` directly (which compile `quorgi-cli` into the gitignored `packages/desktop/resources/<os>-<arch>/bin/quorgi` directory):
 
 ```bash
+mise run pack-desktop --yes --unsigned
+mise run pack-npm
 go -C packages/desktop tool mygo vet
 go -C packages/desktop tool mygo build -skip-dmg
 ```
 
-Build `quorgi-cli` before running the desktop or npm contract tests. The tests run the compiled CLI with a temporary configuration and local fixture servers.
+`mise run check:desktop` and `mise run check:npm` build `quorgi-cli` automatically via `build:cli`. When running `go test` or `npm test` directly outside `mise`, run `cargo build -p quorgi-cli` first so the contract tests find `target/debug/quorgi`.
 
 ## Conventions
 

@@ -95,7 +95,9 @@ The package also exports `USAGE_SCHEMA_VERSION`, `ACCOUNTS_SCHEMA_VERSION`, `ACC
 
 ## Development
 
-Build the CLI binary from the repository root before running tests:
+From the repository root, `mise run check:npm` builds `quorgi-cli`, typechecks, runs the wrapper and contract tests, and compiles `dist/` (`mise run pack-npm` packs the `.tgz` tarball).
+
+To run the steps manually without `mise`, build the CLI binary from the repository root first:
 
 ```bash
 cargo build -p quorgi-cli

@@ -1,4 +1,4 @@
-name: Staging builds
+name: Staging previews
 
 on:
   push:
@@ -8,118 +8,92 @@ permissions:
   contents: read
 
 concurrency:
-  group: staging-build-${{ github.ref }}-${{ github.sha }}
+  group: staging-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: false
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  prepare:
+  plan:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: read
     outputs:
-      tools-sha: ${{ steps.tools.outputs.sha }}
       paths: ${{ steps.plan.outputs.paths }}
+      components: ${{ steps.plan.outputs.components }}
       rust: ${{ steps.plan.outputs.rust }}
       npm: ${{ steps.plan.outputs.npm }}
       desktop: ${{ steps.plan.outputs.desktop }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: main
-          persist-credentials: false
-      - name: Validate the staging channel and pin trusted preparation tools
-        id: tools
+      - name: Validate the staging channel name
         env:
           PREVIEW_REF: ${{ github.ref_name }}
           DELETED: ${{ github.event.deleted }}
-        run: |
-          [[ "$DELETED" == true || "$PREVIEW_REF" =~ ^staging/[0-9A-Za-z-]+$ ]]
-          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      - name: Reuse the immutable preview selection on retries
-        id: reuse
-        if: github.run_attempt > 1 && github.event.deleted == false
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/staging-preview.py reuse-plan
+        run: '[[ "$DELETED" == true || "$PREVIEW_REF" =~ ^staging/[0-9A-Za-z-]+$ ]]'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        if: github.event.deleted == false && steps.reuse.outputs.found != 'true'
+        if: github.event.deleted == false
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-          path: source
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
-        if: github.event.deleted == false && steps.reuse.outputs.found != 'true'
+        if: github.event.deleted == false
         with:
           version: 2026.12.1
-          install: false
+          install_args: node
       - name: Select affected preview components
         id: plan
         env:
+          MISE_AUTO_INSTALL: "false"
+          PREVIEW_REF: ${{ github.ref_name }}
           BEFORE_SHA: ${{ github.event.before }}
-          MAIN_SHA: ${{ steps.tools.outputs.sha }}
           DELETED: ${{ github.event.deleted }}
-          REUSED_PLAN_FOUND: ${{ steps.reuse.outputs.found }}
-          REUSED_PATHS: ${{ steps.reuse.outputs.paths }}
-        run: python3 .github/scripts/staging-preview.py plan source
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: preview-plan-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/preview-plan/paths.json
-          if-no-files-found: error
+        run: |
+          if [[ "$DELETED" == true ]]; then
+            printf 'paths=[]\ncomponents=[]\nrust=false\nnpm=false\ndesktop=false\n' >> "$GITHUB_OUTPUT"
+          else
+            node mise-tasks/ci/staging.mjs plan .
+          fi
 
   packages:
-    needs: prepare
-    if: needs.prepare.result == 'success' && (needs.prepare.outputs.rust != '[]' || needs.prepare.outputs.npm == 'true')
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.plan.outputs.rust == 'true' || needs.plan.outputs.npm == 'true') }}
     runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - &checkout-tools
-        name: Check out the pinned preview tools
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ needs.prepare.outputs.tools-sha }}
-          persist-credentials: false
-          path: tools
-      - &checkout-source
-        name: Check out the staging commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          path: source
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
-          working_directory: tools
-          install_args: ${{ needs.prepare.outputs.rust != '[]' && 'node rust' || 'node' }}
-      - &prepare-versions
-        name: Prepare preview versions in the disposable source checkout
-        id: versions
+          version: 2026.12.1
+          install_args: ${{ needs.plan.outputs.rust == 'true' && 'node rust' || 'node' }}
+      - name: Stamp preview versions
         env:
           PREVIEW_REF: ${{ github.ref_name }}
-          PREVIEW_PATHS: ${{ needs.prepare.outputs.paths }}
-        working-directory: tools
-        run: |
-          npm ci --prefix .github/release-please --ignore-scripts
-          node .github/release-please/prepare-preview.cjs --root ../source --ref "$PREVIEW_REF" --run-number "$GITHUB_RUN_NUMBER" --sha "$GITHUB_SHA" --paths "$PREVIEW_PATHS"
-      - name: Package the selected Rust sources together
-        if: needs.prepare.outputs.rust != '[]'
+          PREVIEW_PATHS: ${{ needs.plan.outputs.paths }}
+        run: node mise-tasks/ci/staging.mjs stamp --root . --ref "$PREVIEW_REF" --run-number "$GITHUB_RUN_NUMBER" --sha "$GITHUB_SHA" --paths "$PREVIEW_PATHS"
+      - name: Package selected Rust source crates
+        if: needs.plan.outputs.rust == 'true'
         env:
-          COMPONENTS: ${{ steps.versions.outputs.components }}
-        run: python3 tools/.github/scripts/staging-preview.py package-rust source
+          PREVIEW_COMPONENTS: ${{ needs.plan.outputs.components }}
+        run: node mise-tasks/ci/staging.mjs package-rust .
       - name: Build and pack the npm preview
-        if: needs.prepare.outputs.npm == 'true'
-        run: bash tools/.github/scripts/pack-npm.sh source/packages/esm "$RUNNER_TEMP/preview-packages/npm-quorgi"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: needs.plan.outputs.npm == 'true'
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run pack-npm "$RUNNER_TEMP/preview-packages/npm-quorgi"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: preview-packages-${{ github.run_attempt }}
           path: ${{ runner.temp }}/preview-packages/*/*
           if-no-files-found: error
 
   desktop:
-    needs: prepare
-    if: needs.prepare.outputs.desktop == 'true'
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -134,36 +108,79 @@ jobs:
             artifact: desktop-linux
     runs-on: ${{ matrix.os }}
     steps:
-      - *checkout-tools
-      - *checkout-source
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
-          working_directory: tools
-          install_args: node rust
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version-file: source/packages/desktop/go.mod
-          cache-dependency-path: source/packages/desktop/go.sum
-      - *prepare-versions
-      - name: Add universal macOS targets
-        if: runner.os == 'macOS'
-        run: |
-          toolchain="$(rustc --version --verbose | awk '/^release:/ {print $2}')"
-          rustup target add --toolchain "$toolchain" aarch64-apple-darwin x86_64-apple-darwin
-      - name: Build preview installers without signing credentials
-        working-directory: source
+          version: 2026.12.1
+          cache: true
+      - name: Stamp preview versions
         env:
-          QUORGI_DESKTOP_PLATFORMS: ${{ matrix.platform }}
+          PREVIEW_REF: ${{ github.ref_name }}
+          PREVIEW_PATHS: ${{ needs.plan.outputs.paths }}
+        run: node mise-tasks/ci/staging.mjs stamp --root . --ref "$PREVIEW_REF" --run-number "$GITHUB_RUN_NUMBER" --sha "$GITHUB_SHA" --paths "$PREVIEW_PATHS"
+      - name: Build preview installers without signing credentials
+        env:
           DESKTOP_PLATFORM: ${{ matrix.platform }}
-        run: go -C packages/desktop tool mygo build -platform "$DESKTOP_PLATFORM" -sign - -skip-notarize
+        run: mise run pack-desktop --yes --unsigned --platform "$DESKTOP_PLATFORM"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: preview-${{ matrix.artifact }}-${{ github.run_attempt }}
           path: |
-            source/target/desktop/${{ matrix.output }}/*.dmg
-            source/target/desktop/${{ matrix.output }}/*.tar.gz
-            source/target/desktop/${{ matrix.output }}/*.deb
-            source/target/desktop/${{ matrix.output }}/*.rpm
-            source/target/desktop/${{ matrix.output }}/install.sh
-            source/target/desktop/${{ matrix.output }}/PKGBUILD
+            target/desktop/${{ matrix.output }}/*.dmg
+            target/desktop/${{ matrix.output }}/*.tar.gz
+            target/desktop/${{ matrix.output }}/*.deb
+            target/desktop/${{ matrix.output }}/*.rpm
+            target/desktop/${{ matrix.output }}/install.sh
+            target/desktop/${{ matrix.output }}/PKGBUILD
           if-no-files-found: error
+
+  publish:
+    needs: [plan, packages, desktop]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.components != '[]' &&
+          ((needs.plan.outputs.rust != 'true' && needs.plan.outputs.npm != 'true') || needs.packages.result == 'success') &&
+          (needs.plan.outputs.desktop != 'true' || needs.desktop.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            /mise-tasks/ci/lib.mjs
+            /mise-tasks/ci/staging.mjs
+            /release-please-config.json
+            /crates/*/Cargo.toml
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.plan.outputs.rust == 'true' || needs.plan.outputs.npm == 'true'
+        with:
+          artifact-ids: ${{ needs.packages.outputs.artifact-id }}
+          merge-multiple: true
+          path: preview/packages
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.plan.outputs.desktop == 'true'
+        with:
+          name: preview-desktop-macos-${{ github.run_attempt }}
+          path: preview/desktop-macos
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.plan.outputs.desktop == 'true'
+        with:
+          name: preview-desktop-linux-${{ github.run_attempt }}
+          path: preview/desktop-linux
+      - name: Publish validated preview assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PREVIEW_COMPONENTS: ${{ needs.plan.outputs.components }}
+          PREVIEW_SHA: ${{ github.sha }}
+          PREVIEW_REF: ${{ github.ref_name }}
+          PREVIEW_RUN_NUMBER: ${{ github.run_number }}
+          PREVIEW_RUN_ID: ${{ github.run_id }}
+        run: node mise-tasks/ci/staging.mjs publish preview

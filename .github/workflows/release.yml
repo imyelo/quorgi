@@ -1,89 +1,223 @@
-name: Desktop release delivery
+name: Component releases
 
 on:
-  workflow_call:
+  workflow_dispatch:
     inputs:
-      release-tag:
+      component:
+        description: Run Release Please or select a component to retry its delivery
         required: true
-        type: string
-      release-sha:
-        required: true
+        type: choice
+        default: release-please
+        options:
+          - release-please
+          - crates/core
+          - crates/providers
+          - crates/api
+          - crates/mcp
+          - crates/cli
+          - packages/esm
+          - packages/desktop
+      tag:
+        description: Existing stable tag (required for delivery retries only)
+        required: false
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: desktop-delivery-${{ inputs.release-tag }}
+  group: component-releases
   cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  verify:
-    if: github.ref == 'refs/heads/main' && github.ref_protected
+  release-please:
+    if: inputs.component == 'release-please' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      components: ${{ steps.collect.outputs.components }}
+    steps:
+      - name: Check dispatch inputs
+        if: inputs.tag != ''
+        run: |
+          echo 'A tag is only used for recovery. Select its component to retry delivery.' >&2
+          exit 1
+      - id: release
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        with:
+          target-branch: main
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        if: steps.release.outputs.releases_created == 'true'
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            /mise-tasks/ci/lib.mjs
+            /mise-tasks/ci/stable.mjs
+            /release-please-config.json
+          sparse-checkout-cone-mode: false
+      - name: Collect created component releases
+        id: collect
+        env:
+          ACTION_OUTPUTS: ${{ toJSON(steps.release.outputs) }}
+        run: |
+          if [[ -f mise-tasks/ci/stable.mjs ]]; then
+            node mise-tasks/ci/stable.mjs collect
+          else
+            echo 'components=[]' >> "$GITHUB_OUTPUT"
+          fi
+
+  recover:
+    if: inputs.component != 'release-please' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-latest
+    environment: release-recovery
+    outputs:
+      components: ${{ steps.select.outputs.components }}
+    steps:
+      - &checkout-main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Recover approved release batch
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_COMPONENT: ${{ inputs.component }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: node mise-tasks/ci/stable.mjs recover .
+
+  plan:
+    needs: [release-please, recover]
+    if: ${{ !cancelled() && (needs.release-please.result == 'success' || needs.recover.result == 'success') }}
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.verify.outputs.version }}
-      signing-identity: ${{ steps.verify.outputs.signing-identity }}
-      notary-profile: ${{ steps.verify.outputs.notary-profile }}
+      components: ${{ steps.plan.outputs.components }}
+      sha: ${{ steps.plan.outputs.sha }}
+      rust: ${{ steps.plan.outputs.rust }}
+      npm: ${{ steps.plan.outputs.npm }}
+      desktop: ${{ steps.plan.outputs.desktop }}
+      desktop-version: ${{ steps.plan.outputs.desktop-version }}
+      signing-identity: ${{ steps.plan.outputs.signing-identity }}
+    steps:
+      - *checkout-main
+      - name: Select delivery jobs for this batch
+        id: plan
+        env:
+          RELEASE_COMPONENTS: ${{ needs.release-please.outputs.components || needs.recover.outputs.components }}
+        run: node mise-tasks/ci/stable.mjs plan .
+
+  publish-rust:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.rust != '[]' }}
+    runs-on: ubuntu-latest
+    environment: crates-io
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.12.1
+          install_args: rust
+      - name: Publish released crates in dependency order
+        env:
+          RELEASE_COMPONENTS: ${{ needs.plan.outputs.rust }}
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: node mise-tasks/ci/stable.mjs publish-rust .
+
+  build-npm:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.npm != 'null' }}
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.12.1
+          install_args: node
+      - name: Build and pack without publishing credentials
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run pack-npm "$RUNNER_TEMP/npm-package"
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-package-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/npm-package/*.tgz
+          if-no-files-found: error
+
+  publish-npm:
+    needs: [plan, build-npm]
+    if: ${{ !cancelled() && needs.build-npm.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: npm
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
-          path: delivery
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+          sparse-checkout: |
+            /mise-tasks/ci/lib.mjs
+            /mise-tasks/ci/stable.mjs
+            /release-please-config.json
+            /mise.toml
+          sparse-checkout-cone-mode: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
-          ref: ${{ inputs.release-sha }}
-          fetch-depth: 0
-          persist-credentials: false
-          path: source
-      - name: Verify the approved desktop release and source
-        id: verify
+          version: 2026.12.1
+          install_args: node
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build-npm.outputs.artifact-id }}
+          merge-multiple: true
+          path: package
+      - name: Publish prebuilt npm tarball
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.release-tag }}
-          RELEASE_SHA: ${{ inputs.release-sha }}
-        run: python3 delivery/.github/scripts/stable_release.py verify-desktop source
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npmrc
+          RELEASE_RECORD: ${{ needs.plan.outputs.npm }}
+        run: |
+          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
+          trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
+          node mise-tasks/ci/stable.mjs publish-npm package
 
   build-macos:
     name: build desktop (macOS universal)
-    needs: verify
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop != 'null' }}
     runs-on: macos-latest
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - &checkout-released-source
-        name: Check out the verified desktop commit
+      - &checkout-desktop-source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ inputs.release-sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
-      - &install-build-tools
-        name: Install build tools from mise.toml
+      - &install-desktop-tools
         uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
+          version: 2026.12.1
           cache: true
-      - &install-go
-        name: Install Go for the desktop build
-        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version-file: packages/desktop/go.mod
-          cache-dependency-path: packages/desktop/go.sum
-
-      - name: Add Apple Rust targets
-        run: |
-          toolchain="$(rustc --version --verbose | awk '/^release:/ {print $2}')"
-          rustup target add --toolchain "$toolchain" aarch64-apple-darwin x86_64-apple-darwin
-
       - name: Build ad-hoc macOS desktop package
-        env:
-          QUORGI_DESKTOP_PLATFORMS: darwin/universal
-        run: go -C packages/desktop tool mygo build -platform darwin/universal -sign - -skip-notarize
-
+        run: mise run pack-desktop --yes --unsigned --platform darwin/universal
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -93,7 +227,8 @@ jobs:
 
   sign-macos:
     name: sign macOS desktop package
-    needs: [verify, build-macos]
+    needs: [plan, build-macos]
+    if: ${{ !cancelled() && needs.build-macos.result == 'success' }}
     runs-on: macos-latest
     environment: macos-signing
     outputs:
@@ -104,31 +239,26 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            /.github/scripts/stable/sign-macos.sh
-            /scripts/sign-macos.sh
+            /mise-tasks/sign-macos
           sparse-checkout-cone-mode: false
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.build-macos.outputs.artifact-id }}
           merge-multiple: true
           path: ${{ runner.temp }}/signing-input
-
       - name: Sign the prebuilt app and disk image
         env:
-          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-          SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
-          SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
-          QUORGI_MACOS_SIGNING_IDENTITY: ${{ needs.verify.outputs.signing-identity }}
-          QUORGI_MACOS_NOTARY_PROFILE: ${{ needs.verify.outputs.notary-profile }}
-          NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
-          NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
-          NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.desktop-version }}
+          MACOS_SIGNING_CERTIFICATE: ${{ secrets.MACOS_SIGNING_CERTIFICATE }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+          QUORGI_MACOS_SIGNING_IDENTITY: ${{ needs.plan.outputs.signing-identity }}
+          MACOS_NOTARY_KEY: ${{ secrets.MACOS_NOTARY_KEY }}
+          MACOS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
         run: |
           name="quorgi-${RELEASE_VERSION}.dmg"
           mkdir -p "$RUNNER_TEMP/signing-output"
-          /bin/bash .github/scripts/stable/sign-macos.sh "$RUNNER_TEMP/signing-input/$name" "$RUNNER_TEMP/signing-output/$name"
-
+          /bin/bash mise-tasks/sign-macos --allow-unsigned "$RUNNER_TEMP/signing-input/$name" "$RUNNER_TEMP/signing-output/$name"
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -138,20 +268,16 @@ jobs:
 
   build-linux:
     name: build desktop (Linux amd64)
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.desktop != 'null' }}
+    runs-on: ubuntu-latest
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
-    needs: verify
-    runs-on: ubuntu-latest
     steps:
-      - *checkout-released-source
-      - *install-build-tools
-      - *install-go
-
+      - *checkout-desktop-source
+      - *install-desktop-tools
       - name: Build Linux desktop packages
-        env:
-          QUORGI_DESKTOP_PLATFORMS: linux/amd64
-        run: go -C packages/desktop tool mygo build -platform linux/amd64
-
+        run: mise run pack-desktop --yes --unsigned --platform linux/amd64
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -164,9 +290,10 @@ jobs:
             target/desktop/linux-amd64/PKGBUILD
           if-no-files-found: error
 
-  publish:
-    name: publish GitHub release
-    needs: [verify, sign-macos, build-linux]
+  publish-desktop:
+    name: publish desktop release
+    needs: [plan, sign-macos, build-linux]
+    if: ${{ !cancelled() && needs.sign-macos.result == 'success' && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -176,16 +303,14 @@ jobs:
           artifact-ids: ${{ needs.sign-macos.outputs.artifact-id }}
           merge-multiple: true
           path: macos
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           artifact-ids: ${{ needs.build-linux.outputs.artifact-id }}
           merge-multiple: true
           path: linux
-
       - name: Collect release files and compute checksums
         env:
-          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.desktop-version }}
         shell: bash
         run: |
           dmg="quorgi-${RELEASE_VERSION}.dmg"
@@ -199,12 +324,32 @@ jobs:
           cp -- "${linux_files[@]}" dist-release/
           cd dist-release
           sha256sum -- * > SHA256SUMS.txt
-
       - name: Attach assets to the approved release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.release-tag }}
+          RELEASE_TAG: ${{ fromJSON(needs.plan.outputs.desktop).tag_name }}
         run: |
           test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = false
           gh release upload "$RELEASE_TAG" dist-release/* --clobber
+
+  advance-release:
+    name: advance stable release branch
+    needs: [plan, publish-rust, publish-npm, publish-desktop]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && github.ref_protected &&
+          needs.plan.result == 'success' && needs.plan.outputs.components != '[]' &&
+          (needs.plan.outputs.rust == '[]' || needs.publish-rust.result == 'success') &&
+          (needs.plan.outputs.npm == 'null' || needs.publish-npm.result == 'success') &&
+          (needs.plan.outputs.desktop == 'null' || needs.publish-desktop.result == 'success') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - *checkout-main
+      - name: Fast-forward release branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SHA: ${{ needs.plan.outputs.sha }}
+        run: node mise-tasks/ci/stable.mjs advance .

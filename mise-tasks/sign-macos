@@ -1,30 +1,228 @@
 #!/bin/bash
-#MISE description="Sign and notarize an existing Quorgi DMG using the local macOS keychain"
+#MISE description="Sign and notarize an existing Quorgi DMG from MACOS_* environment credentials"
+#USAGE flag "--skip-notarize" help="Sign without submitting to Apple's notary service"
+#USAGE flag "--allow-unsigned" help="Copy the input DMG unchanged when signing credentials are absent"
 #USAGE arg "<input>" help="Path to the existing Quorgi DMG"
 #USAGE arg "[output]" help="New DMG path (default: signed/<input filename> next to the input)"
-#USAGE flag "--skip-notarize" help="Sign without submitting to Apple's notary service"
 set -euo pipefail
+set +x
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+umask 077
 
-project_root=$MISE_PROJECT_ROOT
-cd "$MISE_ORIGINAL_CWD"
-input=$usage_input
-if [[ ! -f "$input" || -L "$input" || "$input" != *.dmg ]]; then
-  printf 'Expected an existing .dmg file: %s\n' "$input" >&2
+fail() {
+  printf '%s\n' "$1" >&2
   exit 1
+}
+
+if [[ -n "${MISE_ORIGINAL_CWD:-}" ]]; then
+  cd "$MISE_ORIGINAL_CWD"
 fi
 
-identity=${QUORGI_MACOS_SIGNING_IDENTITY:?Use mise -E release run sign-macos to load the signing identity.}
-profile=${QUORGI_MACOS_NOTARY_PROFILE-}
-if [[ ${usage_skip_notarize:-false} == true ]]; then
-  profile=""
+skip_notarize=false
+allow_unsigned=false
+raw_input=""
+raw_output=""
+
+if [[ -n "${usage_input+x}" ]]; then
+  raw_input=${usage_input}
+  raw_output=${usage_output:-}
+  [[ "${usage_skip_notarize:-false}" == true ]] && skip_notarize=true
+  [[ "${usage_allow_unsigned:-false}" == true ]] && allow_unsigned=true
+else
+  positional=()
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --skip-notarize) skip_notarize=true ;;
+      --allow-unsigned) allow_unsigned=true ;;
+      --) shift; positional+=("$@"); break ;;
+      -*) fail "Unknown option: $1" ;;
+      *) positional+=("$1") ;;
+    esac
+    shift
+  done
+  [[ ${#positional[@]} -ge 1 && ${#positional[@]} -le 2 ]] || fail 'Usage: sign-macos [--skip-notarize] [--allow-unsigned] INPUT [OUTPUT]'
+  raw_input=${positional[0]}
+  raw_output=${positional[1]:-}
 fi
 
-output=${usage_output:-}
-if [[ -z "$output" ]]; then
-  signed_dir="$(dirname -- "$input")/signed"
-  mkdir -p -- "$signed_dir"
-  output="$signed_dir/${input##*/}"
+[[ -f "$raw_input" && ! -L "$raw_input" && "$raw_input" == *.dmg ]] || fail "Expected an existing regular .dmg file: $raw_input"
+input_directory=$(cd -- "$(/usr/bin/dirname -- "$raw_input")" && pwd -P)
+input="$input_directory/$(/usr/bin/basename -- "$raw_input")"
+
+if [[ -z "$raw_output" ]]; then
+  signed_dir="$input_directory/signed"
+  /bin/mkdir -p -- "$signed_dir"
+  raw_output="$signed_dir/${input##*/}"
+fi
+output_parent=$(/usr/bin/dirname -- "$raw_output")
+[[ -d "$output_parent" ]] || fail "Output parent directory does not exist: $output_parent"
+output_directory=$(cd -- "$output_parent" && pwd -P)
+output="$output_directory/$(/usr/bin/basename -- "$raw_output")"
+[[ ! -e "$output" && ! -L "$output" ]] || fail "Output must not already exist: $output"
+
+sign_cert=${MACOS_SIGNING_CERTIFICATE:-}
+sign_pass=${MACOS_SIGNING_PASSWORD:-}
+identity=${QUORGI_MACOS_SIGNING_IDENTITY:-}
+notary_key=${MACOS_NOTARY_KEY:-}
+notary_key_id=${MACOS_NOTARY_KEY_ID:-}
+notary_issuer=${MACOS_NOTARY_ISSUER:-}
+export -n MACOS_SIGNING_CERTIFICATE MACOS_SIGNING_PASSWORD QUORGI_MACOS_SIGNING_IDENTITY MACOS_NOTARY_KEY MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER
+unset MACOS_SIGNING_CERTIFICATE MACOS_SIGNING_PASSWORD MACOS_NOTARY_KEY MACOS_NOTARY_KEY_ID MACOS_NOTARY_ISSUER
+
+if [[ "$skip_notarize" == true ]]; then
+  notary_key=""
+  notary_key_id=""
+  notary_issuer=""
 fi
 
-/bin/bash "$project_root/scripts/sign-macos.sh" "$input" "$output" "$identity" "$profile"
+if [[ -z "$sign_cert" && -z "$sign_pass" ]]; then
+  [[ -z "$notary_key$notary_key_id$notary_issuer" ]] || fail 'Notarization requires signing credentials.'
+  if [[ "$allow_unsigned" == true ]]; then
+    /bin/cp "$input" "$output"
+    exit 0
+  fi
+  fail 'Missing MACOS_SIGNING_CERTIFICATE and MACOS_SIGNING_PASSWORD. Run via mise -E release with release credentials configured.'
+fi
+
+[[ -n "$sign_cert" && -n "$sign_pass" ]] || fail 'Both MACOS_SIGNING_CERTIFICATE and MACOS_SIGNING_PASSWORD are required.'
+[[ "$identity" =~ [^[:space:]] && "$identity" != -* ]] || fail 'QUORGI_MACOS_SIGNING_IDENTITY must be a Developer ID Application signing identity.'
+if [[ -n "$notary_key$notary_key_id$notary_issuer" ]]; then
+  [[ -n "$notary_key" && -n "$notary_key_id" && -n "$notary_issuer" ]] || fail 'All three MACOS_NOTARY_KEY, MACOS_NOTARY_KEY_ID, and MACOS_NOTARY_ISSUER variables are required.'
+fi
+
+work=$(/usr/bin/mktemp -d "$output_directory/.quorgi-sign.XXXXXX")
+keychain="$work/signing.keychain-db"
+final="$work/final.dmg"
+mounted=false
+
+cleanup() {
+  status=$?
+  trap - EXIT
+  if $mounted; then
+    /usr/bin/hdiutil detach -force "$work/mount" >/dev/null 2>&1 || true
+  fi
+  /usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true
+  /bin/rm -rf "$work" || true
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+keychain_password=$(/usr/bin/openssl rand -hex 32)
+/usr/bin/security create-keychain -p "$keychain_password" "$keychain"
+/usr/bin/security set-keychain-settings -lut 21600 "$keychain"
+/usr/bin/security unlock-keychain -p "$keychain_password" "$keychain"
+printf '%s' "$sign_cert" | /usr/bin/base64 --decode > "$work/certificate.p12"
+/usr/bin/security import "$work/certificate.p12" -k "$keychain" -P "$sign_pass" -T /usr/bin/codesign >/dev/null
+/usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+/bin/rm -f "$work/certificate.p12"
+unset sign_cert sign_pass
+
+notarize=false
+if [[ -n "$notary_key" ]]; then
+  printf '%s' "$notary_key" | /usr/bin/base64 --decode > "$work/notary.p8"
+  unset notary_key
+  notarize=true
+fi
+
+sign_code() {
+  local path=$1
+  local kind=$2
+  local args=(--force --sign "$identity" --keychain "$keychain" --timestamp)
+  if [[ "$kind" == executable ]]; then
+    args+=(--options runtime)
+  fi
+  /usr/bin/codesign "${args[@]}" "$path"
+}
+
+submit_notary() {
+  /usr/bin/xcrun notarytool submit "$1" \
+    --key "$work/notary.p8" \
+    --key-id "$notary_key_id" \
+    --issuer "$notary_issuer" \
+    --wait --output-format json > "$work/notary-result.json"
+  [[ "$(/usr/bin/plutil -extract status raw -o - "$work/notary-result.json")" == Accepted ]] || fail 'Apple did not accept the notarization submission.'
+}
+
+# Codesign writes into a private staging folder because signing mounted HFS
+# images can fail. The input app is inspected as data and is never launched.
+/bin/mkdir "$work/mount"
+/usr/bin/hdiutil attach "$input" -readonly -noautoopen -nobrowse -mountpoint "$work/mount" >/dev/null
+mounted=true
+source_app="$work/mount/Quorgi.app"
+[[ -d "$source_app" && ! -L "$source_app" ]] || fail 'Expected Quorgi.app in the disk image.'
+links=$(/usr/bin/find "$source_app" -type l -print -quit)
+[[ -z "$links" ]] || fail 'Unexpected symbolic link in the app bundle.'
+links=$(/usr/bin/find "$source_app" -type f -links +1 -print -quit)
+[[ -z "$links" ]] || fail 'App bundles with hard links are unsupported.'
+special_files=$(/usr/bin/find "$source_app" ! -type f ! -type d -print -quit)
+[[ -z "$special_files" ]] || fail 'Unexpected file type in the app bundle.'
+/bin/mkdir "$work/stage"
+/usr/bin/ditto --noclone "$source_app" "$work/stage/Quorgi.app"
+/bin/ln -s /Applications "$work/stage/Applications"
+for metadata in .DS_Store .VolumeIcon.icns; do
+  source_metadata="$work/mount/$metadata"
+  if [[ -e "$source_metadata" || -L "$source_metadata" ]]; then
+    [[ -f "$source_metadata" && ! -L "$source_metadata" ]] || fail 'Expected regular Finder metadata files.'
+    /bin/cp "$source_metadata" "$work/stage/$metadata"
+  fi
+done
+if [[ -f "$work/stage/.VolumeIcon.icns" ]]; then
+  /usr/bin/xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$work/stage"
+fi
+/usr/bin/hdiutil detach "$work/mount" >/dev/null
+mounted=false
+
+app="$work/stage/Quorgi.app"
+[[ -d "$app" && ! -L "$app" ]] || fail 'Expected Quorgi.app in the disk image.'
+[[ -f "$app/Contents/MacOS/Quorgi" && -f "$app/Contents/Resources/bin/quorgi" ]] || fail 'Expected desktop and CLI executables in the app bundle.'
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" == Quorgi ]] || fail 'Unexpected app executable.'
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == io.github.imyelo.quorgi ]] || fail 'Unexpected app identifier.'
+
+sign_code "$app/Contents/Resources/bin/quorgi" executable
+sign_code "$app" executable
+/usr/bin/codesign --verify --deep --strict "$app"
+if $notarize; then
+  /usr/bin/ditto -c -k --keepParent "$app" "$work/Quorgi.zip"
+  submit_notary "$work/Quorgi.zip"
+  /usr/bin/xcrun stapler staple "$app"
+  /usr/bin/xcrun stapler validate "$app"
+fi
+
+if /usr/sbin/diskutil image create from -h >/dev/null 2>&1; then
+  /usr/sbin/diskutil image create from --format RAW --volumeName Quorgi "$work/stage" "$work/writable.dmg" >/dev/null
+elif ! /usr/bin/hdiutil create -volname Quorgi -srcfolder "$work/stage" -fs HFS+ -format UDRW -o "$work/writable.dmg" >/dev/null; then
+  /usr/bin/hdiutil create -ov -volname Quorgi -srcfolder "$work/stage" -fs APFS -format UDRW -o "$work/writable.dmg" >/dev/null
+fi
+# diskutil can omit .DS_Store when importing a folder. Restore the explicit
+# Finder metadata onto the writable image before producing the final DMG.
+/usr/bin/hdiutil attach "$work/writable.dmg" -readwrite -noautoopen -nobrowse -mountpoint "$work/mount" >/dev/null
+mounted=true
+for metadata in .DS_Store .VolumeIcon.icns; do
+  if [[ -f "$work/stage/$metadata" ]]; then
+    /bin/cp "$work/stage/$metadata" "$work/mount/$metadata"
+  fi
+done
+if [[ -f "$work/stage/.VolumeIcon.icns" ]]; then
+  /usr/bin/xattr -wx com.apple.FinderInfo 0000000000000000040000000000000000000000000000000000000000000000 "$work/mount"
+fi
+/usr/bin/hdiutil detach "$work/mount" >/dev/null
+mounted=false
+
+if /usr/sbin/diskutil image create from -h >/dev/null 2>&1; then
+  /usr/sbin/diskutil image create from --format UDZO "$work/writable.dmg" "$final" >/dev/null
+else
+  /usr/bin/hdiutil convert "$work/writable.dmg" -format UDZO -o "$final" >/dev/null
+fi
+sign_code "$final" container
+/usr/bin/codesign --verify --strict "$final"
+if $notarize; then
+  submit_notary "$final"
+  /usr/bin/xcrun stapler staple "$final"
+  /usr/bin/xcrun stapler validate "$final"
+fi
+# A hard link publishes the verified image atomically and fails if another
+# process has already created the destination.
+/bin/link "$final" "$output"
 printf 'Signed disk image: %s\n' "$output"

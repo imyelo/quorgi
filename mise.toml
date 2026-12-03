@@ -4,7 +4,8 @@ monorepo_root = true
 config_roots = ["crates/*", "packages/*"]
 affected_ignore = [
   "/*.md", "/docs/**", "/design/**", "/assets/**",
-  "/crates/*/tests/**", "/packages/esm/test/**", "/packages/desktop/*_test.go",
+  "/.github/**", "/.agents/**", "/.gitignore", "/skills-lock.json",
+  "/crates/*/tests/**", "/packages/esm/test/**", "/packages/desktop/*_test.go", "/mise-tasks/**/*.test.mjs",
   "/.release-please-manifest.json", "/LICENSE", "/Cargo.lock",
 ]
 
@@ -25,13 +26,50 @@ experimental = true
 [tools]
 rust = "1.99"
 node = "24"
+go = "1.27.3"
 age = "latest"
-go = "latest"
 
-[tasks.check]
-description = "What CI runs before it trusts a commit"
+[tasks."build:cli"]
+description = "Build debug quorgi-cli for client contract tests"
+run = "cargo build -p quorgi-cli"
+
+[tasks."check:rust"]
+description = "Check Rust formatting, lints, and tests"
 run = [
   "cargo fmt --check",
   "cargo clippy --all-targets -- -D warnings",
   "cargo test",
+]
+
+[tasks."check:desktop"]
+description = "Test and compile the Go desktop client"
+depends = ["build:cli"]
+run = [
+  "QUORGI_TEST_BIN=\"$MISE_PROJECT_ROOT/target/debug/quorgi\" CGO_ENABLED=0 go -C packages/desktop test ./...",
+  "go -C packages/desktop vet ./...",
+  "go -C packages/desktop build -o ../../target/quorgi-desktop .",
+]
+
+[tasks."check:npm"]
+description = "Typecheck, test, and build the npm wrapper"
+depends = ["build:cli"]
+dir = "packages/esm"
+run = [
+  "npm ci --ignore-scripts",
+  "npm run typecheck",
+  "npm test",
+  "npm run build",
+  "node --input-type=module -e \"import assert from 'node:assert/strict'; import { getUsage, listAccounts } from './dist/index.js'; assert.equal(typeof getUsage, 'function'); assert.equal(typeof listAccounts, 'function');\"",
+]
+
+[tasks."check:ci"]
+description = "Run release automation unit tests"
+run = "node --test mise-tasks/ci/ci.test.mjs"
+
+[tasks.check]
+description = "What CI runs before it trusts a commit"
+run = [
+  { task = "check:rust" },
+  { task = "check:desktop" },
+  { task = "check:npm" },
 ]

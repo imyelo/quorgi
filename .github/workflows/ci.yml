@@ -23,59 +23,17 @@ jobs:
         with:
           persist-credentials: false
 
-      # Rust and Node come from mise.toml, so a version bump is one file, not two
-      # that can drift apart.
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           version: 2026.12.1
           cache: true
 
-      # rustup toolchains do not carry rustfmt and clippy; ask for them on the
-      # toolchain mise just put on PATH, not on whatever the runner defaults to.
-      - name: rustfmt and clippy
+      - name: Install rustfmt and clippy on the mise toolchain
         run: rustup component add --toolchain "$(rustc --version --verbose | awk '/^release:/ {print $2}')" rustfmt clippy
 
-      - name: Check Rust formatting, lint and tests
+      - name: Check Rust, desktop, and npm clients
         run: mise run check
 
-      - name: Build the CLI for clients
-        run: cargo build -p quorgi-cli
-
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version-file: packages/desktop/go.mod
-          cache-dependency-path: packages/desktop/go.sum
-
-      - name: Test the desktop client
-        working-directory: packages/desktop
-        env:
-          QUORGI_TEST_BIN: ${{ github.workspace }}/target/debug/quorgi
-          CGO_ENABLED: "0"
-        run: |
-          go test ./...
-          go build -o ../../target/quorgi-desktop .
-
-      - name: Test the npm wrapper
-        working-directory: packages/esm
-        run: |
-          npm ci
-          npm run typecheck
-          npm test
-          npm run build
-          node --input-type=module <<'JS'
-          import assert from 'node:assert/strict';
-          import { getUsage, listAccounts } from './dist/index.js';
-          assert.equal(typeof getUsage, 'function');
-          assert.equal(typeof listAccounts, 'function');
-          JS
-
-      - name: Test component release planning
+      - name: Check release automation
         if: runner.os == 'Linux'
-        working-directory: .github/release-please
-        run: |
-          npm ci --ignore-scripts
-          npm test
-
-      - name: Test release and preview delivery
-        if: runner.os == 'Linux'
-        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s .github/scripts
+        run: mise run check:ci

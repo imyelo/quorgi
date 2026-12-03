@@ -23,16 +23,18 @@ Building from source requires Rust 1.99 or newer and Go 1.27.3 or newer:
 go -C packages/desktop tool mygo build
 ```
 
-A source build on macOS produces an ad-hoc signed package. To sign a finished DMG with Developer ID, use the [release signing task](release.md#sign-an-existing-disk-image-on-your-mac).
+A source build on macOS produces an ad-hoc signed package. To sign a finished DMG with Developer ID, see [Signing and notarization](release.md#signing-and-notarization).
 
 The `mygo build` command runs `packages/desktop/bundle-cli.sh` to compile `quorgi-cli` in release mode. It copies the binary to `packages/desktop/resources/<os>-<arch>/bin/quorgi` and writes packaged outputs under `target/desktop/<os>-<arch>/`:
 
 - **macOS**: `Quorgi.app` and `quorgi-<version>-<arch>.dmg`, or `quorgi-<version>.dmg` for `darwin/universal`. Pass `-skip-dmg` to skip building the disk image.
 - **Linux**: `quorgi` executable, `.desktop` entry, `.tar.gz`, `install.sh`, `.deb`, `.rpm`, and `PKGBUILD`.
 
-To build a universal macOS package (`darwin/universal`), install both Apple Rust targets first:
+To build a universal macOS package (`darwin/universal`), run `mise run pack-desktop --yes --unsigned --platform darwin/universal` (which installs both Apple Rust targets automatically), or invoke MyGo directly:
 
 ```bash
+mise run pack-desktop --yes --unsigned --platform darwin/universal
+# or directly:
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 QUORGI_DESKTOP_PLATFORMS=darwin/universal go -C packages/desktop tool mygo build -platform darwin/universal
 ```
