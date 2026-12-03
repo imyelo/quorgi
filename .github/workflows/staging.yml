@@ -50,6 +50,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
           path: source
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        if: github.event.deleted == false && steps.reuse.outputs.found != 'true'
+        with:
+          version: 2026.12.1
+          install: false
       - name: Select affected preview components
         id: plan
         shell: python
@@ -64,15 +69,15 @@ jobs:
           import os
           import subprocess
           from pathlib import Path
-          paths = []
-          if os.environ['DELETED'] != 'true':
-              if os.environ['REUSED_PLAN_FOUND'] == 'true':
-                  paths = json.loads(os.environ['REUSED_PATHS'])
-              else:
-                  paths = json.loads(subprocess.check_output([
-                      'python3', '.github/scripts/select-preview.py', 'source',
-                      os.environ['BEFORE_SHA'], os.environ['MAIN_SHA'],
-                  ], text=True))
+          if os.environ['DELETED'] == 'true':
+              paths = []
+          elif os.environ['REUSED_PLAN_FOUND'] == 'true':
+              paths = json.loads(os.environ['REUSED_PATHS'])
+          else:
+              paths = json.loads(subprocess.check_output([
+                  'python3', '.github/scripts/select-preview.py', 'source',
+                  os.environ['BEFORE_SHA'], os.environ['MAIN_SHA'],
+              ], text=True))
           directory = Path(os.environ['RUNNER_TEMP']) / 'preview-plan'
           directory.mkdir()
           (directory / 'paths.json').write_text(json.dumps(paths) + '\n')
@@ -111,6 +116,7 @@ jobs:
           working_directory: tools
           install_args: ${{ needs.prepare.outputs.rust != '[]' && 'node rust' || 'node' }}
       - name: Prepare preview versions in the disposable source checkout
+        id: versions
         env:
           PREVIEW_REF: ${{ github.ref_name }}
           PREVIEW_PATHS: ${{ needs.prepare.outputs.paths }}
@@ -123,18 +129,29 @@ jobs:
         working-directory: source
         shell: python
         env:
-          RUST_PATHS: ${{ needs.prepare.outputs.rust }}
+          COMPONENTS: ${{ steps.versions.outputs.components }}
         run: |
           import json
           import os
+          import shutil
           import subprocess
           import tomllib
           from pathlib import Path
-          arguments = ['cargo', 'package', '--no-verify', '--locked', '--allow-dirty']
-          for path in json.loads(os.environ['RUST_PATHS']):
-              manifest = tomllib.loads((Path(path) / 'Cargo.toml').read_text())['package']
-              arguments.extend(['--package', manifest['name']])
-          subprocess.run(arguments, check=True)
+          packages = {}
+          for record in json.loads(os.environ['COMPONENTS']):
+              path = Path(record['path'])
+              if path.parts[0] == 'crates':
+                  name = tomllib.loads((path / 'Cargo.toml').read_text())['package']['name']
+                  packages[name] = record
+          args = ['cargo', 'package', '--no-verify', '--locked', '--allow-dirty']
+          for name in packages:
+              args.extend(['--package', name])
+          subprocess.run(args, check=True)
+          for name, record in packages.items():
+              archive = Path('target/package') / f"{name}-{record['version']}.crate"
+              destination = Path(os.environ['RUNNER_TEMP']) / 'preview-packages' / record['component']
+              destination.mkdir(parents=True, exist_ok=True)
+              shutil.copyfile(archive, destination / archive.name)
       - name: Build and pack the npm preview
         if: needs.prepare.outputs.npm == 'true'
         working-directory: source/packages/esm
@@ -144,25 +161,6 @@ jobs:
           npm run build
           mkdir -p "$RUNNER_TEMP/preview-packages/npm-quorgi"
           npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/preview-packages/npm-quorgi"
-      - name: Collect the selected Rust source packages
-        if: needs.prepare.outputs.rust != '[]'
-        shell: python
-        env:
-          RUST_PATHS: ${{ needs.prepare.outputs.rust }}
-        run: |
-          import json
-          import os
-          import shutil
-          import tomllib
-          from pathlib import Path
-          packages = {'core': 'rust-quorgi-core', 'providers': 'rust-quorgi-providers', 'api': 'rust-quorgi', 'mcp': 'rust-quorgi-mcp', 'cli': 'rust-quorgi-cli'}
-          for path in json.loads(os.environ['RUST_PATHS']):
-              component = packages[path.removeprefix('crates/')]
-              manifest = tomllib.loads((Path('source') / path / 'Cargo.toml').read_text())['package']
-              filename = f"{manifest['name']}-{manifest['version']}.crate"
-              destination = Path(os.environ['RUNNER_TEMP']) / 'preview-packages' / component
-              destination.mkdir(parents=True, exist_ok=True)
-              shutil.copyfile(Path('source/target/package') / filename, destination / filename)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: preview-packages-${{ github.run_attempt }}

@@ -7,10 +7,9 @@ const { CargoLock } = require('release-please/build/src/updaters/rust/cargo-lock
 const { parseCargoManifest } = require('release-please/build/src/updaters/rust/common');
 const { PackageLockJson } = require('release-please/build/src/updaters/node/package-lock-json');
 
-const componentPaths = [
-  'crates/core', 'crates/providers', 'crates/api', 'crates/mcp', 'crates/cli',
-  'packages/esm', 'packages/desktop',
-];
+// Read publishing identities from the trusted helper checkout.
+const { packages } = require('../../release-please-config.json');
+const componentPaths = Object.keys(packages);
 const logger = { info() {}, warn() {}, error() {}, debug() {} };
 
 function stableSourceVersion(value) {
@@ -44,9 +43,6 @@ function preparePreview({ root, ref, runNumber, sha, paths = componentPaths }) {
     }
     return readFileSync(file, 'utf8');
   };
-  // Component identities come from the trusted helper checkout. A staging
-  // source tree supplies version data, never publishing destinations.
-  const config = JSON.parse(readFileSync(resolve(__dirname, '../../release-please-config.json'), 'utf8'));
   const baseline = JSON.parse(read('.release-please-manifest.json'));
   const updates = new Map();
   const versions = new Map();
@@ -95,7 +91,7 @@ function preparePreview({ root, ref, runNumber, sha, paths = componentPaths }) {
   }
 
   const components = selected.map(path => {
-    const component = config.packages[path].component;
+    const component = packages[path].component;
     if (!/^[a-z0-9][a-z0-9-]*$/.test(component)) throw new Error('Invalid component name.');
     const version = versions.get(path).toString();
     return { path, component, tag_name: `${component}-v${version}`, sha, version };

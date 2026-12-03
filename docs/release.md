@@ -38,7 +38,7 @@ The release workflow consumes the components released in the same run. This matt
 
 When a snapshot is ready to share, advance a `staging/<channel>` branch to that commit. Each push builds the affected packages. A successful build publishes them on GitHub Releases with the **Pre-release** badge. Choose the desktop tag for the universal macOS DMG or Linux amd64 packages, the npm tag for a `.tgz`, or a Rust tag for that crate’s `.crate` source archive. These builds use GitHub distribution only. The macOS preview is ad-hoc signed.
 
-Compare each staging push with the previous head of that channel. On its first push, the workflow compares with the common ancestor of the staging commit and `release` (falling back to the legacy desktop release or `main`). If the previous commit of a force push is unavailable, it builds a complete snapshot.
+On each staging push, mise compares the channel’s previous head with the new commit. It reads Rust dependencies from the Cargo workspace. The root `mise.toml` adds the desktop app’s dependency on the bundled CLI. On the first push, CI compares with the common ancestor of the staging commit and `release` (falling back to the legacy desktop release or `main`). A missing or divergent previous head triggers a full build, as does a staging snapshot that predates the mise project graph.
 
 | Changed input | Staging packages |
 | --- | --- |

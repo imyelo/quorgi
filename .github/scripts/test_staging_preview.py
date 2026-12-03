@@ -26,7 +26,7 @@ class StagingPreviewTests(unittest.TestCase):
         self.sha = "a" * 40
         self.records = [
             {"path": path, "component": component, "tag_name": f"{component}-v1.2.3-preview.12", "version": "1.2.3-preview.12", "sha": self.sha}
-            for path, (component, _) in preview.COMPONENTS.items()
+            for path, component in preview.COMPONENTS.items()
         ]
         self.run = {
             "id": 55, "workflow_id": 9, "event": "push", "status": "completed",

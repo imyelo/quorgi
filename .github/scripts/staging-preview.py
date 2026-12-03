@@ -15,19 +15,12 @@ import tomllib
 from urllib.parse import quote
 import zipfile
 
+from release_components import COMPONENTS, RUST, crate_name
 
-COMPONENTS = {
-    "crates/core": ("rust-quorgi-core", "quorgi-core"),
-    "crates/providers": ("rust-quorgi-providers", "quorgi-providers"),
-    "crates/api": ("rust-quorgi", "quorgi"),
-    "crates/mcp": ("rust-quorgi-mcp", "quorgi-mcp"),
-    "crates/cli": ("rust-quorgi-cli", "quorgi-cli"),
-    "packages/esm": ("npm-quorgi", "quorgi"),
-    "packages/desktop": ("desktop", "Quorgi"),
-}
+
 MANIFESTS = [
-    "Cargo.toml", "Cargo.lock", "release-please-config.json", ".release-please-manifest.json",
-    *(f"{path}/Cargo.toml" for path in COMPONENTS if path.startswith("crates/")),
+    "Cargo.lock", ".release-please-manifest.json",
+    *(f"{path}/Cargo.toml" for path in COMPONENTS if path in RUST),
     "packages/esm/package.json", "packages/esm/package-lock.json", "packages/desktop/mygo.json",
 ]
 
@@ -200,7 +193,7 @@ def validate_records(records, sha, ref, run_number, paths=None):
         raise ValueError("Preview identities must match the exact selected component paths.")
     suffix = f"-{ref.removeprefix('staging/')}.{run_number}"
     for record in records:
-        component, _ = COMPONENTS[record["path"]]
+        component = COMPONENTS[record["path"]]
         if (
             record["component"] != component or record["sha"] != sha
             or not re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)" + re.escape(suffix), record["version"])
@@ -218,9 +211,10 @@ def package_manifest(path, member_name):
 
 
 def assets_for(record, root):
-    component, name = COMPONENTS[record["path"]]
+    component = COMPONENTS[record["path"]]
     version = record["version"]
     if record["path"].startswith("crates/"):
+        name = crate_name(record["path"])
         archive = root / "packages" / component / f"{name}-{version}.crate"
         assets = [archive]
     elif record["path"] == "packages/esm":

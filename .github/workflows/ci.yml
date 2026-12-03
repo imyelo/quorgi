@@ -27,6 +27,7 @@ jobs:
       # that can drift apart.
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
+          version: 2026.12.1
           cache: true
 
       # rustup toolchains do not carry rustfmt and clippy; ask for them on the
@@ -34,14 +35,8 @@ jobs:
       - name: rustfmt and clippy
         run: rustup component add --toolchain "$(rustc --version --verbose | awk '/^release:/ {print $2}')" rustfmt clippy
 
-      - name: Format
-        run: cargo fmt --check
-
-      - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Test
-        run: cargo test
+      - name: Check Rust formatting, lint and tests
+        run: mise run check
 
       - name: Build the CLI for clients
         run: cargo build -p quorgi-cli

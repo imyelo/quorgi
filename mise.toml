@@ -1,3 +1,25 @@
+monorepo_root = true
+
+[monorepo]
+config_roots = ["crates/*", "packages/*"]
+affected_ignore = [
+  "/*.md", "/docs/**", "/design/**", "/assets/**",
+  "/crates/*/tests/**", "/packages/esm/test/**", "/packages/desktop/*_test.go",
+  "/.release-please-manifest.json", "/LICENSE", "/Cargo.lock",
+]
+
+# The desktop bundle includes the CLI. The npm wrapper invokes an installed CLI
+# and has an independent source package.
+[monorepo.projects."go:quorgi-desktop"]
+root = "packages/desktop"
+depends_add = ["cargo:quorgi-cli"]
+
+[monorepo.projects."node:quorgi"]
+root = "packages/esm"
+
+[settings]
+experimental = true
+
 # The toolchain CI builds with, in one place: workflows read mise.toml instead of
 # pinning their own versions.
 [tools]

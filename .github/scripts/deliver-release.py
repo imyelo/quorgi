@@ -13,16 +13,9 @@ import tomllib
 import urllib.error
 import urllib.request
 
+from release_components import COMPONENTS, RUST, crate_name
 
-COMPONENTS = {
-    "crates/core": ("quorgi-core", "rust-quorgi-core-v"),
-    "crates/providers": ("quorgi-providers", "rust-quorgi-providers-v"),
-    "crates/api": ("quorgi", "rust-quorgi-v"),
-    "crates/mcp": ("quorgi-mcp", "rust-quorgi-mcp-v"),
-    "crates/cli": ("quorgi-cli", "rust-quorgi-cli-v"),
-    "packages/esm": ("quorgi", "npm-quorgi-v"),
-    "packages/desktop": ("Quorgi", "desktop-v"),
-}
+
 SEMVER = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 
 
@@ -37,7 +30,7 @@ def validate_record(record):
     version = record.get("version", "")
     if not isinstance(version, str) or not SEMVER.fullmatch(version):
         raise ValueError("A component release must have a semantic version.")
-    if record.get("tag_name") != COMPONENTS[path][1] + version:
+    if record.get("tag_name") != f"{COMPONENTS[path]}-v{version}":
         raise ValueError("Release tag does not match its component and version.")
     if not re.fullmatch(r"[0-9a-f]{40}", record.get("sha", "")):
         raise ValueError("Release SHA must identify a full commit.")
@@ -51,7 +44,7 @@ def outputs(records):
     by_path = {record["path"]: record for record in records}
     values = {
         "components": records,
-        "rust": [by_path[path] for path in COMPONENTS if path.startswith("crates/") and path in by_path],
+        "rust": [by_path[path] for path in COMPONENTS if path in RUST and path in by_path],
         "npm": by_path.get("packages/esm"),
         "desktop": by_path.get("packages/desktop"),
     }
@@ -82,7 +75,7 @@ def approved_release(record, source):
     if record["path"].startswith("crates/"):
         manifest = tomllib.loads((path / "Cargo.toml").read_text())["package"]
         version = manifest["version"]
-        if manifest["name"] != COMPONENTS[record["path"]][0]:
+        if manifest["name"] != crate_name(record["path"]):
             raise ValueError("Crate name does not match its release component.")
     else:
         filename = "package.json" if record["path"] == "packages/esm" else "mygo.json"
@@ -109,7 +102,7 @@ def expected_release_batch(source, sha):
             continue
         if path not in COMPONENTS:
             raise ValueError(f"Unknown component in release manifest: {path}.")
-        record = validate_record({"path": path, "tag_name": COMPONENTS[path][1] + version, "sha": sha, "version": version})
+        record = validate_record({"path": path, "tag_name": f"{COMPONENTS[path]}-v{version}", "sha": sha, "version": version})
         if "-" in version.split("+", 1)[0]:
             raise ValueError("Stable release manifest cannot select a prerelease.")
         records.append(record)
@@ -128,7 +121,7 @@ def recover(source):
     if path not in COMPONENTS:
         raise ValueError("Choose a supported component to recover.")
     tag = os.environ["INPUT_TAG"]
-    prefix = COMPONENTS[path][1]
+    prefix = COMPONENTS[path] + "-v"
     if not tag.startswith(prefix):
         raise ValueError("Recovery tag must belong to the selected component.")
     sha = command("git", "rev-parse", f"refs/tags/{tag}^{{commit}}", cwd=source)
@@ -162,13 +155,13 @@ def registry_version(url):
 def publish_rust(source):
     records = json.loads(os.environ["RELEASE_COMPONENTS"])
     by_path = {record["path"]: record for record in records}
-    if len(by_path) != len(records) or any(path not in COMPONENTS or not path.startswith("crates/") for path in by_path):
+    if len(by_path) != len(records) or any(path not in RUST for path in by_path):
         raise ValueError("Rust delivery accepts distinct Rust components only.")
     for path in COMPONENTS:
         if path not in by_path:
             continue
         record = approved_release(by_path[path], source)
-        name = COMPONENTS[path][0]
+        name = crate_name(path)
         url = f"https://crates.io/api/v1/crates/{name}/{record['version']}"
         for attempt in range(5):
             existing = registry_version(url)

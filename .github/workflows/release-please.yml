@@ -208,6 +208,8 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             /.github/scripts/deliver-release.py
+            /.github/scripts/release_components.py
+            /release-please-config.json
             /mise.toml
           sparse-checkout-cone-mode: false
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
@@ -262,7 +264,10 @@ jobs:
           path: delivery
           sparse-checkout: |
             /.github/scripts/deliver-release.py
+            /.github/scripts/release_components.py
+            /release-please-config.json
             /.github/scripts/stable-release.py
+            /crates/*/Cargo.toml
           sparse-checkout-cone-mode: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
