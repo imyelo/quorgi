@@ -29,7 +29,6 @@ mise run release --skip-npm                  # crates.io and desktop only
 mise run release --skip-desktop              # crates.io and npm only
 mise run release --desktop-only              # build desktop packages without publishing crates or npm
 mise run release --desktop-platform darwin/universal
-mise run release --upload-desktop            # upload desktop packages and SHA256SUMS.txt via gh
 mise run release --push                      # push the bookmark and the tag when done
 ```
 
@@ -49,7 +48,7 @@ Before enabling CI releases, configure these controls in the GitHub repository s
 
 Both build jobs run with read-only repository access. A separate macOS runner downloads the ad-hoc disk image from that run, signs the bundled CLI and app, then packages and signs the final image. When notarization is configured, it staples tickets to both the app and the image. Only the GitHub Release upload job receives repository write access.
 
-For a manual desktop release, `mise run release --desktop-only --upload-desktop` builds the selected targets. For each macOS target it signs the finished DMG with the mise release environment and local keychain, completing any configured notarization before computing `SHA256SUMS.txt` and uploading. Use `--desktop-platform darwin/universal` for the universal image used by the Homebrew cask.
+To prepare the universal macOS package locally, run `mise run release --desktop-only --desktop-platform darwin/universal`. The task signs the DMG, completes any configured notarization, and leaves the result in `target/desktop/darwin-universal/`.
 
 ### Homebrew tap
 
@@ -76,7 +75,6 @@ The sections below are the same sequence by hand, and the description of what th
 ```bash
 cargo login
 npm login
-gh auth login   # only needed for --upload-desktop
 ```
 
 ## Bump the version
