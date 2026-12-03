@@ -1,15 +1,15 @@
 name: Component releases
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
       component:
-        description: Component identifying a stable release batch to retry
+        description: Run Release Please or select a component to retry its delivery
         required: true
         type: choice
+        default: release-please
         options:
+          - release-please
           - crates/core
           - crates/providers
           - crates/api
@@ -18,8 +18,8 @@ on:
           - packages/esm
           - packages/desktop
       tag:
-        description: Existing published stable component tag (retries all releases at its commit)
-        required: true
+        description: Existing stable tag (required for delivery retries only)
+        required: false
         type: string
 
 permissions:
@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   release-please:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: inputs.component == 'release-please' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -43,6 +43,11 @@ jobs:
       npm: ${{ steps.select.outputs.npm }}
       desktop: ${{ steps.select.outputs.desktop }}
     steps:
+      - name: Check dispatch inputs
+        if: inputs.tag != ''
+        run: |
+          echo 'A tag is only used for recovery. Select its component to retry delivery.' >&2
+          exit 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.workflow_sha }}
@@ -65,7 +70,7 @@ jobs:
         run: python3 .github/scripts/deliver-release.py select
 
   recover:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: inputs.component != 'release-please' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
     environment: release-recovery
     outputs:

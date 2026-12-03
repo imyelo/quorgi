@@ -13,7 +13,9 @@ Use `<pkg>-v<semver>` for each new tag. The package ID is the `component` in [re
 
 ## Publish a formal release
 
-**Merge the Release Please PR to approve a release.** After changes land on `main`, Release Please uses Conventional Commits and file paths to prepare one PR with the affected components, their next versions and their changelogs. Review the proposed versions and dependency changes together. Merging that PR creates a Git tag and a GitHub Release for each component in the plan.
+1. After release-ready changes land on `main`, open **Actions → Component releases → Run workflow**. Select the protected `main` branch, keep `release-please` selected, and leave the tag empty. Release Please opens or updates a PR with the affected components, versions, and changelogs.
+2. Review the PR and merge it to approve the release.
+3. Run the same workflow again on `main` with the same inputs. Release Please creates the approved component tags and GitHub Releases, and that run delivers their packages.
 
 ### What ships
 
