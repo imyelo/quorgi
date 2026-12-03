@@ -3,10 +3,11 @@ const { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync,
 const { tmpdir } = require('node:os');
 const { dirname, join, resolve, posix } = require('node:path');
 const test = require('node:test');
+const { execFileSync } = require('node:child_process');
 const { Version } = require('release-please/build/src/version');
 const { parseCargoManifest, parseCargoLockfile } = require('release-please/build/src/updaters/rust/common');
 const { TagName } = require('release-please/build/src/util/tag-name');
-const { preparePreview } = require('./prepare-preview.cjs');
+const { preparePreview } = require('./preview.cjs');
 const { stableHistory, requireStableManifest } = require('./stable-history.cjs');
 
 const repositoryRoot = resolve(__dirname, '../..');
@@ -31,6 +32,19 @@ function preview(root, overrides = {}) {
 }
 
 function read(root, file) { return readFileSync(join(root, file), 'utf8'); }
+
+test('the workflow entry point writes the same records to stdout and GitHub outputs', t => {
+  const root = fixture(t);
+  const output = join(root, 'github-output');
+  const stdout = execFileSync(process.execPath, [
+    join(__dirname, 'prepare-preview.cjs'), '--root', root,
+    '--ref', 'staging/preview', '--run-number', '123', '--sha', 'a'.repeat(40),
+    '--paths', JSON.stringify(['packages/desktop']),
+  ], { encoding: 'utf8', env: { ...process.env, GITHUB_OUTPUT: output } });
+  const records = JSON.parse(stdout);
+  assert.deepEqual(records, preview(root, { paths: ['packages/desktop'] }));
+  assert.equal(readFileSync(output, 'utf8'), `components=${JSON.stringify(records)}\n`);
+});
 
 test('previews rewrite all seven versions, dependency requirements and lockfiles', t => {
   const root = fixture(t);

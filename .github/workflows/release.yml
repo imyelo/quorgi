@@ -26,8 +26,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.verify.outputs.version }}
-      signing-identity: ${{ steps.signing-config.outputs.signing-identity }}
-      notary-profile: ${{ steps.signing-config.outputs.notary-profile }}
+      signing-identity: ${{ steps.verify.outputs.signing-identity }}
+      notary-profile: ${{ steps.verify.outputs.notary-profile }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -47,25 +47,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ inputs.release-tag }}
           RELEASE_SHA: ${{ inputs.release-sha }}
-        run: python3 delivery/.github/scripts/deliver-release.py verify-desktop source
-      - name: Read released public signing settings
-        id: signing-config
-        shell: python
-        run: |
-          import os
-          import tomllib
-          from pathlib import Path
-          config = tomllib.loads(Path('source/mise.release.toml').read_text())['env']
-          names = {
-              'signing-identity': 'QUORGI_MACOS_SIGNING_IDENTITY',
-              'notary-profile': 'QUORGI_MACOS_NOTARY_PROFILE',
-          }
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as destination:
-              for output, name in names.items():
-                  value = config.get(name)
-                  if not isinstance(value, str) or any(ord(char) < 32 or ord(char) == 127 for char in value):
-                      raise SystemExit(f'{name} must be a single-line literal string.')
-                  destination.write(f'{output}={value}\n')
+        run: python3 delivery/.github/scripts/stable_release.py verify-desktop source
 
   build-macos:
     name: build desktop (macOS universal)
@@ -74,16 +56,20 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - &checkout-released-source
+        name: Check out the verified desktop commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.release-sha }}
           persist-credentials: false
-
-      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+      - &install-build-tools
+        name: Install build tools from mise.toml
+        uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           cache: true
-
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - &install-go
+        name: Install Go for the desktop build
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version-file: packages/desktop/go.mod
           cache-dependency-path: packages/desktop/go.sum
@@ -118,7 +104,7 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            /.github/scripts/sign-macos.sh
+            /.github/scripts/stable/sign-macos.sh
             /scripts/sign-macos.sh
           sparse-checkout-cone-mode: false
 
@@ -141,7 +127,7 @@ jobs:
         run: |
           name="quorgi-${RELEASE_VERSION}.dmg"
           mkdir -p "$RUNNER_TEMP/signing-output"
-          /bin/bash .github/scripts/sign-macos.sh "$RUNNER_TEMP/signing-input/$name" "$RUNNER_TEMP/signing-output/$name"
+          /bin/bash .github/scripts/stable/sign-macos.sh "$RUNNER_TEMP/signing-input/$name" "$RUNNER_TEMP/signing-output/$name"
 
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -157,19 +143,9 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ inputs.release-sha }}
-          persist-credentials: false
-
-      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
-        with:
-          cache: true
-
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
-        with:
-          go-version-file: packages/desktop/go.mod
-          cache-dependency-path: packages/desktop/go.sum
+      - *checkout-released-source
+      - *install-build-tools
+      - *install-go
 
       - name: Build Linux desktop packages
         env:

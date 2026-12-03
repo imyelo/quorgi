@@ -1,21 +1,16 @@
 """Offline regression checks for the privileged staging publisher."""
 
-import importlib.util
 import io
 import json
 import os
 from pathlib import Path
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import zipfile
 
-
-sys.dont_write_bytecode = True
-spec = importlib.util.spec_from_file_location("preview", Path(__file__).with_name("staging-preview.py"))
-preview = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(preview)
+from preview import publish as preview
+from preview import provenance
 
 
 class StagingPreviewTests(unittest.TestCase):
@@ -61,17 +56,17 @@ class StagingPreviewTests(unittest.TestCase):
         if path == f"git/commits/{self.sha}":
             return {"tree": {"sha": "tree"}}
         if path == "git/trees/tree?recursive=1":
-            return {"tree": [{"path": name, "sha": "blob", "type": "blob", "mode": "100644"} for name in preview.MANIFESTS]}
+            return {"tree": [{"path": name, "sha": "blob", "type": "blob", "mode": "100644"} for name in provenance.MANIFESTS]}
         if path == "git/blobs/blob":
             return {"encoding": "base64", "content": "e30="}
         self.fail(f"Unexpected GitHub read: {path}")
 
     def snapshot(self):
         pages = json.dumps([{"artifacts": self.artifacts}])
-        with patch.object(preview, "api", side_effect=self.source_api), \
-             patch.object(preview, "gh", return_value=pages), \
-             patch.object(preview, "read_plan", side_effect=lambda artifact: preview.validate_paths(self.plans[artifact["id"]])):
-            preview.snapshot()
+        with patch.object(provenance, "api", side_effect=self.source_api), \
+             patch.object(provenance, "gh", return_value=pages), \
+             patch.object(provenance, "read_plan", side_effect=lambda artifact: provenance.validate_paths(self.plans[artifact["id"]])):
+            provenance.snapshot()
 
     def add_plan(self, paths, attempt=2):
         artifact = {"id": 100 + attempt, "name": f"preview-plan-{attempt}", "expired": False, "size_in_bytes": 128}
@@ -83,12 +78,11 @@ class StagingPreviewTests(unittest.TestCase):
         return dict(line.split("=", 1) for line in (self.root / "outputs").read_text().splitlines())
 
     def test_wrong_sha_tag_is_rejected_before_release_creation(self):
-        with patch.object(sys, "argv", ["preview", "publish", str(self.root)]), \
-             patch.object(preview, "assets_for", return_value=[]), \
+        with patch.object(preview, "assets_for", return_value=[]), \
              patch.object(preview, "api", side_effect=[None, {"object": {"type": "commit", "sha": "b" * 40}}]), \
              patch.object(preview.subprocess, "run") as mutation:
             with self.assertRaisesRegex(ValueError, "immutable source SHA"):
-                preview.publish()
+                preview.publish(self.root)
             mutation.assert_not_called()
 
     def test_stable_tag_is_rejected_before_github_access(self):
@@ -97,7 +91,7 @@ class StagingPreviewTests(unittest.TestCase):
              patch.object(preview, "api") as api, \
              patch.object(preview.subprocess, "run") as mutation:
             with self.assertRaisesRegex(ValueError, "preview tag"):
-                preview.publish()
+                preview.publish(self.root)
             api.assert_not_called()
             mutation.assert_not_called()
 
@@ -110,7 +104,7 @@ class StagingPreviewTests(unittest.TestCase):
         self.assertEqual(values["desktop-macos-artifact"], "21")
         self.assertEqual(values["desktop-linux-artifact"], "30")
         self.assertEqual(values["sha"], self.sha)
-        self.assertTrue(all((Path(values["snapshot"]) / path).is_file() for path in preview.MANIFESTS))
+        self.assertTrue(all((Path(values["snapshot"]) / path).is_file() for path in provenance.MANIFESTS))
 
     def test_empty_selection_skips_source_snapshot_and_build_artifacts(self):
         self.artifacts = [self.add_plan([])]
@@ -146,10 +140,10 @@ class StagingPreviewTests(unittest.TestCase):
             "GITHUB_SHA": self.sha, "GITHUB_REF_NAME": "staging/preview",
         }
         with patch.dict(os.environ, environment), \
-             patch.object(preview, "api", side_effect=self.source_api), \
-             patch.object(preview, "gh", return_value=json.dumps([{"artifacts": self.artifacts}])), \
-             patch.object(preview, "read_plan", side_effect=lambda artifact: preview.validate_paths(self.plans[artifact["id"]])):
-            preview.reuse_plan()
+             patch.object(provenance, "api", side_effect=self.source_api), \
+             patch.object(provenance, "gh", return_value=json.dumps([{"artifacts": self.artifacts}])), \
+             patch.object(provenance, "read_plan", side_effect=lambda artifact: provenance.validate_paths(self.plans[artifact["id"]])):
+            provenance.reuse_plan()
 
     def test_retry_reuses_prior_empty_and_nonempty_plans(self):
         for paths in ([], ["packages/esm"]):
@@ -180,11 +174,11 @@ class StagingPreviewTests(unittest.TestCase):
     def test_plan_from_a_different_run_is_rejected_before_reading_its_data(self):
         artifact = self.add_plan(["packages/esm"])
         artifact["workflow_run"] = {"id": 56, "head_sha": self.sha}
-        with patch.object(preview, "read_plan") as read:
-            with patch.object(preview, "api", side_effect=self.source_api), \
-                 patch.object(preview, "gh", return_value=json.dumps([{"artifacts": self.artifacts}])):
+        with patch.object(provenance, "read_plan") as read:
+            with patch.object(provenance, "api", side_effect=self.source_api), \
+                 patch.object(provenance, "gh", return_value=json.dumps([{"artifacts": self.artifacts}])):
                 with self.assertRaisesRegex(ValueError, "artifact provenance"):
-                    preview.snapshot()
+                    provenance.snapshot()
             read.assert_not_called()
 
     def test_selected_identity_and_complete_assets_are_required_before_mutation(self):
@@ -192,11 +186,10 @@ class StagingPreviewTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exact selected"):
             preview.validate_records(self.records, self.sha, "staging/preview", "12", ["packages/esm"])
         with patch.dict(os.environ, {"PREVIEW_PATHS": '["packages/esm"]', "PREVIEW_COMPONENTS": json.dumps([record])}), \
-             patch.object(sys, "argv", ["preview", "publish", str(self.root)]), \
              patch.object(preview, "api") as api, \
              patch.object(preview.subprocess, "run") as mutation:
             with self.assertRaisesRegex(ValueError, "regular preview files"):
-                preview.publish()
+                preview.publish(self.root)
             api.assert_not_called()
             mutation.assert_not_called()
 
@@ -207,23 +200,23 @@ class StagingPreviewTests(unittest.TestCase):
                 with zipfile.ZipFile(content, "w") as archive:
                     archive.writestr("paths.json", json.dumps(value))
                 artifact = {"id": 100, "size_in_bytes": len(content.getvalue())}
-                with patch.object(preview.subprocess, "check_output", return_value=content.getvalue()):
+                with patch.object(provenance.subprocess, "check_output", return_value=content.getvalue()):
                     if value in ([], ["packages/esm"]):
-                        self.assertEqual(preview.read_plan(artifact), value)
+                        self.assertEqual(provenance.read_plan(artifact), value)
                     else:
                         with self.assertRaises(ValueError):
-                            preview.read_plan(artifact)
+                            provenance.read_plan(artifact)
         content = io.BytesIO()
         with zipfile.ZipFile(content, "w") as archive:
             member = zipfile.ZipInfo("paths.json")
             member.external_attr = 0o120777 << 16
             archive.writestr(member, "[]")
-        with patch.object(preview.subprocess, "check_output", return_value=content.getvalue()):
+        with patch.object(provenance.subprocess, "check_output", return_value=content.getvalue()):
             with self.assertRaisesRegex(ValueError, "regular bounded"):
-                preview.read_plan({"id": 100, "size_in_bytes": len(content.getvalue())})
-        with patch.object(preview.subprocess, "check_output") as download:
+                provenance.read_plan({"id": 100, "size_in_bytes": len(content.getvalue())})
+        with patch.object(provenance.subprocess, "check_output") as download:
             with self.assertRaisesRegex(ValueError, "size limit"):
-                preview.read_plan({"id": 100, "size_in_bytes": 64 * 1024 + 1})
+                provenance.read_plan({"id": 100, "size_in_bytes": 64 * 1024 + 1})
             download.assert_not_called()
 
     def test_snapshot_rejects_a_different_repository_or_workflow(self):

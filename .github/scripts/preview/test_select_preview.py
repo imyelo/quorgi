@@ -10,8 +10,8 @@ import tempfile
 import unittest
 
 
-ROOT = Path(__file__).resolve().parents[2]
-SELECTOR = ROOT / '.github/scripts/select-preview.py'
+ROOT = Path(__file__).resolve().parents[3]
+SCRIPTS = ROOT / '.github/scripts'
 PACKAGES = json.loads((ROOT / 'release-please-config.json').read_text())['packages']
 RUST = {path for path, config in PACKAGES.items() if config['release-type'] == 'rust'}
 DESKTOP = 'packages/desktop'
@@ -74,7 +74,7 @@ class PreviewSelection(unittest.TestCase):
         # The selector invokes installed mise; graph/affected output is never
         # mocked, so CLI and project inference regressions fail these tests.
         return subprocess.run([
-            sys.executable, str(SELECTOR), str(self.root), before, main or self.stable,
+            sys.executable, str(SCRIPTS / 'select-preview.py'), str(self.root), before, main or self.stable,
         ], cwd=self.directory, env=environment or self.environment, capture_output=True, text=True)
 
     def plan(self, before, main=None):

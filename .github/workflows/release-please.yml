@@ -38,10 +38,7 @@ jobs:
       pull-requests: write
       issues: write
     outputs:
-      components: ${{ steps.select.outputs.components }}
-      rust: ${{ steps.select.outputs.rust }}
-      npm: ${{ steps.select.outputs.npm }}
-      desktop: ${{ steps.select.outputs.desktop }}
+      components: ${{ steps.release.outputs.components }}
     steps:
       - name: Check dispatch inputs
         if: inputs.tag != ''
@@ -63,11 +60,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
         run: node .github/release-please/run.cjs
-      - name: Select releases created in this run
-        id: select
-        env:
-          RELEASE_COMPONENTS: ${{ steps.release.outputs.components }}
-        run: python3 .github/scripts/deliver-release.py select
 
   recover:
     if: inputs.component != 'release-please' && github.ref == 'refs/heads/main' && github.ref_protected
@@ -75,16 +67,17 @@ jobs:
     environment: release-recovery
     outputs:
       components: ${{ steps.select.outputs.components }}
-      rust: ${{ steps.select.outputs.rust }}
-      npm: ${{ steps.select.outputs.npm }}
-      desktop: ${{ steps.select.outputs.desktop }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - &checkout-delivery
+        name: Check out trusted delivery tools
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           path: delivery
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - &checkout-main
+        name: Check out main with release history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: main
           fetch-depth: 0
@@ -97,7 +90,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           INPUT_COMPONENT: ${{ inputs.component }}
           INPUT_TAG: ${{ inputs.tag }}
-        run: python3 delivery/.github/scripts/deliver-release.py recover source
+        run: python3 delivery/.github/scripts/stable_release.py recover source
 
   plan:
     needs: [release-please, recover]
@@ -109,20 +102,15 @@ jobs:
       npm: ${{ steps.plan.outputs.npm }}
       desktop: ${{ steps.plan.outputs.desktop }}
     steps:
-      - id: plan
-        shell: python
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Select the delivery jobs for this batch
+        id: plan
         env:
-          COMPONENTS: ${{ needs.release-please.outputs.components || needs.recover.outputs.components }}
-          RUST: ${{ needs.release-please.outputs.rust || needs.recover.outputs.rust }}
-          NPM: ${{ needs.release-please.outputs.npm || needs.recover.outputs.npm }}
-          DESKTOP: ${{ needs.release-please.outputs.desktop || needs.recover.outputs.desktop }}
-        run: |
-          import json
-          import os
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-              for name in ('components', 'rust', 'npm', 'desktop'):
-                  value = json.loads(os.environ[name.upper()])
-                  output.write(f'{name}={json.dumps(value, separators=(",", ":"))}\n')
+          RELEASE_COMPONENTS: ${{ needs.release-please.outputs.components || needs.recover.outputs.components }}
+        run: python3 .github/scripts/stable_release.py select
 
   publish-rust:
     needs: plan
@@ -130,17 +118,8 @@ jobs:
     runs-on: ubuntu-latest
     environment: crates-io
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          path: delivery
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: false
-          path: source
+      - *checkout-delivery
+      - *checkout-main
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           working_directory: delivery
@@ -151,7 +130,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: python3 delivery/.github/scripts/deliver-release.py publish-rust source
+        run: python3 delivery/.github/scripts/stable_release.py publish-rust source
 
   build-npm:
     needs: plan
@@ -160,35 +139,20 @@ jobs:
     outputs:
       artifact-id: ${{ steps.upload.outputs.artifact-id }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-          path: delivery
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: false
-          path: source
+      - *checkout-delivery
+      - *checkout-main
       - name: Select the released npm source
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_RECORD: ${{ needs.plan.outputs.npm }}
-        run: python3 delivery/.github/scripts/deliver-release.py verify source
+        run: python3 delivery/.github/scripts/stable_release.py verify source
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           working_directory: source
           install_args: node
       - name: Build and pack without publishing credentials
-        working-directory: source/packages/esm
-        run: |
-          npm ci --ignore-scripts
-          npm run typecheck
-          npm run build
-          mkdir -p "$RUNNER_TEMP/npm-package"
-          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP/npm-package"
+        run: bash delivery/.github/scripts/pack-npm.sh source/packages/esm "$RUNNER_TEMP/npm-package"
       - id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -207,7 +171,9 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           sparse-checkout: |
-            /.github/scripts/deliver-release.py
+            /.github/scripts/stable_release.py
+            /.github/scripts/stable/*.py
+            /.github/scripts/package_archive.py
             /.github/scripts/release_components.py
             /release-please-config.json
             /mise.toml
@@ -223,7 +189,7 @@ jobs:
       - name: Verify the prebuilt npm package before exposing its token
         env:
           RELEASE_RECORD: ${{ needs.plan.outputs.npm }}
-        run: python3 .github/scripts/deliver-release.py verify-npm package
+        run: python3 .github/scripts/stable_release.py verify-npm package
       - name: Publish only the prebuilt npm tarball
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -232,7 +198,7 @@ jobs:
         run: |
           printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
           trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
-          python3 .github/scripts/deliver-release.py publish-npm package
+          python3 .github/scripts/stable_release.py publish-npm package
 
   desktop:
     needs: plan
@@ -263,21 +229,17 @@ jobs:
           persist-credentials: false
           path: delivery
           sparse-checkout: |
-            /.github/scripts/deliver-release.py
+            /.github/scripts/stable_release.py
+            /.github/scripts/stable/*.py
+            /.github/scripts/package_archive.py
             /.github/scripts/release_components.py
             /release-please-config.json
-            /.github/scripts/stable-release.py
             /crates/*/Cargo.toml
           sparse-checkout-cone-mode: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          ref: main
-          fetch-depth: 0
-          persist-credentials: false
-          path: source
+      - *checkout-main
       - name: Verify complete release batches and fast-forward release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_COMPONENTS: ${{ needs.plan.outputs.components }}
-        run: python3 delivery/.github/scripts/stable-release.py source
+        run: python3 delivery/.github/scripts/stable_release.py advance source

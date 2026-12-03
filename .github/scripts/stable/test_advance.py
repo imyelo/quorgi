@@ -1,21 +1,16 @@
 """Offline regression checks for stable release selection and ref advancement."""
 
-import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 import urllib.error
 
-sys.dont_write_bytecode = True
-
-spec = importlib.util.spec_from_file_location("stable", Path(__file__).with_name("stable-release.py"))
-stable = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(stable)
+from stable import advance as stable
+from stable import delivery, records
 
 
 class StableReleaseTests(unittest.TestCase):
@@ -46,28 +41,37 @@ class StableReleaseTests(unittest.TestCase):
         self.assertNotEqual(stable.latest_commit(self.source, [older, self.record]), self.commits[2])
 
     def test_partial_batch_cannot_advance(self):
-        with patch.object(stable.delivery, "approved_release"), patch.object(stable.delivery, "release_batch", return_value=[self.record, self.sibling]):
+        with (
+            patch.object(records, "approved_release"),
+            patch.object(records, "release_batch", return_value=[self.record, self.sibling]),
+        ):
             with self.assertRaisesRegex(ValueError, "entire stable release batch"):
                 stable.verify_batches(self.source, [self.record])
             self.assertEqual(stable.verify_batches(self.source, [self.record, self.sibling]), [self.record, self.sibling])
 
     def test_recovery_redelivers_all_components_at_selected_commit(self):
-        with patch.dict(os.environ, {"INPUT_COMPONENT": self.record["path"], "INPUT_TAG": self.record["tag_name"]}), patch.object(stable.delivery, "command", return_value=self.record["sha"]), patch.object(stable.delivery, "approved_release"), patch.object(stable.delivery, "release_batch", return_value=[self.record, self.sibling]), patch.object(stable.delivery, "outputs") as output:
-            stable.delivery.recover(self.source)
-            output.assert_called_once_with([self.record, self.sibling])
+        with (
+            patch.dict(os.environ, {"INPUT_COMPONENT": self.record["path"], "INPUT_TAG": self.record["tag_name"], "GITHUB_OUTPUT": "unused-output"}),
+            patch.object(records, "command", return_value=self.record["sha"]),
+            patch.object(records, "approved_release"),
+            patch.object(records, "release_batch", return_value=[self.record, self.sibling]),
+            patch.object(delivery, "open", unittest.mock.mock_open()) as output,
+        ):
+            delivery.recover(self.source)
+            self.assertEqual(json.loads(output().write.call_args.args[0].removeprefix("components=")), [self.record, self.sibling])
 
     def test_semver_prerelease_rejected_before_ancestry_check(self):
         record = dict(self.record, version="1.0.0-rc.1", tag_name="npm-quorgi-v1.0.0-rc.1")
-        with patch.object(stable.delivery, "command") as command:
+        with patch.object(records, "command") as command:
             with self.assertRaisesRegex(ValueError, "prerelease suffix"):
-                stable.delivery.approved_release(record, self.source)
+                records.approved_release(record, self.source)
             command.assert_not_called()
 
     def test_github_prerelease_rejected_even_for_stable_semver(self):
         release = {"tagName": self.record["tag_name"], "isDraft": False, "isPrerelease": True}
-        with patch.object(stable.delivery, "command", return_value=json.dumps(release)) as command:
+        with patch.object(records, "command", return_value=json.dumps(release)) as command:
             with self.assertRaisesRegex(ValueError, "GitHub prerelease"):
-                stable.delivery.approved_release(self.record, self.source)
+                records.approved_release(self.record, self.source)
             self.assertEqual(command.call_count, 1)
 
     def test_branch_uses_non_force_update_to_exact_candidate(self):
@@ -97,16 +101,16 @@ class StableReleaseTests(unittest.TestCase):
             self.assertEqual(api.call_count, 1)
 
     def test_manifest_initialization_is_not_a_release(self):
-        self.assertEqual(stable.delivery.expected_release_batch(self.source, self.commits[0]), [])
-        self.assertEqual(stable.delivery.expected_release_batch(self.source, self.commits[2]), [])
+        self.assertEqual(records.expected_release_batch(self.source, self.commits[0]), [])
+        self.assertEqual(records.expected_release_batch(self.source, self.commits[2]), [])
 
     def test_missing_github_release_cannot_shrink_expected_batch(self):
-        expected = stable.delivery.expected_release_batch(self.source, self.commits[1])
+        expected = records.expected_release_batch(self.source, self.commits[1])
         self.assertEqual(expected, [self.record, self.sibling])
         missing = subprocess.CalledProcessError(1, ["gh", "release", "view"])
-        with patch.object(stable.delivery, "approved_release", side_effect=[self.record, missing]) as approve:
+        with patch.object(records, "approved_release", side_effect=[self.record, missing]) as approve:
             with self.assertRaises(subprocess.CalledProcessError):
-                stable.delivery.release_batch(self.source, self.commits[1])
+                records.release_batch(self.source, self.commits[1])
             self.assertEqual(approve.call_count, 2)
 
     def test_later_component_cannot_skip_an_earlier_failed_batch(self):
@@ -130,14 +134,20 @@ class StableReleaseTests(unittest.TestCase):
             self.assertEqual(api.call_args.kwargs, {"method": "POST", "data": {"ref": "refs/heads/release", "sha": self.commits[1]}})
 
     def test_noop_does_not_read_or_write_branch(self):
-        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true", "RELEASE_COMPONENTS": "[]"}), patch("sys.argv", ["stable-release.py", self.source]), patch.object(stable, "github_api") as api:
-            stable.main()
+        with (
+            patch.dict(os.environ, {"GITHUB_REF": "refs/heads/main", "GITHUB_REF_PROTECTED": "true", "RELEASE_COMPONENTS": "[]"}),
+            patch.object(stable, "github_api") as api,
+        ):
+            stable.run(self.source)
             api.assert_not_called()
 
     def test_staging_cannot_advance_stable_branch(self):
-        with patch.dict(os.environ, {"GITHUB_REF": "refs/heads/staging", "GITHUB_REF_PROTECTED": "true"}), patch.object(stable, "github_api") as api:
+        with (
+            patch.dict(os.environ, {"GITHUB_REF": "refs/heads/staging", "GITHUB_REF_PROTECTED": "true"}),
+            patch.object(stable, "github_api") as api,
+        ):
             with self.assertRaisesRegex(ValueError, "protected main"):
-                stable.main()
+                stable.run(self.source)
             api.assert_not_called()
 
 

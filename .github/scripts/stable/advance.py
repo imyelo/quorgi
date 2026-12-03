@@ -1,19 +1,13 @@
-#!/usr/bin/env python3
 """Advance the stable release branch after an entire delivery batch succeeds."""
 
-import importlib.util
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
-import sys
 import urllib.error
 import urllib.request
 
-spec = importlib.util.spec_from_file_location("delivery", Path(__file__).with_name("deliver-release.py"))
-delivery = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(delivery)
+from . import records as release_records
 
 
 def ancestor(source, older, newer):
@@ -35,15 +29,15 @@ def latest_commit(source, records):
 
 
 def verify_batches(source, records):
-    records = [delivery.validate_record(record) for record in records]
+    records = [release_records.validate_record(record) for record in records]
     if not records:
         return records
     if len({record["path"] for record in records}) != len(records):
         raise ValueError("Stable delivery requires distinct components.")
     for record in records:
-        delivery.approved_release(record, source)
+        release_records.approved_release(record, source)
     for sha in {record["sha"] for record in records}:
-        expected = {record["tag_name"] for record in delivery.release_batch(source, sha)}
+        expected = {record["tag_name"] for record in release_records.release_batch(source, sha)}
         delivered = {record["tag_name"] for record in records if record["sha"] == sha}
         if expected != delivered:
             raise ValueError("Deliver the entire stable release batch before advancing release.")
@@ -52,9 +46,9 @@ def verify_batches(source, records):
 
 def require_delivery_order(source, current, candidate, delivered_shas):
     revision = f"{current}..{candidate}" if current else candidate
-    commits = delivery.command("git", "rev-list", "--first-parent", "--reverse", revision, "--", ".release-please-manifest.json", cwd=source).splitlines()
+    commits = release_records.command("git", "rev-list", "--first-parent", "--reverse", revision, "--", ".release-please-manifest.json", cwd=source).splitlines()
     for sha in commits:
-        if sha not in delivered_shas and delivery.expected_release_batch(source, sha):
+        if sha not in delivered_shas and release_records.expected_release_batch(source, sha):
             raise ValueError(f"Recover the earlier undelivered release batch at {sha} first.")
 
 
@@ -114,15 +108,11 @@ def advance(source, candidate, delivered_shas):
     raise RuntimeError("Could not advance release after concurrent ref updates.")
 
 
-def main():
+def run(source):
     if os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_REF_PROTECTED") != "true":
         raise ValueError("Stable advancement requires protected main.")
-    records = verify_batches(sys.argv[1], json.loads(os.environ["RELEASE_COMPONENTS"]))
+    records = verify_batches(source, json.loads(os.environ["RELEASE_COMPONENTS"]))
     if not records:
         print("No delivered releases; release is unchanged.")
         return
-    advance(sys.argv[1], latest_commit(sys.argv[1], records), {record["sha"] for record in records})
-
-
-if __name__ == "__main__":
-    main()
+    advance(source, latest_commit(source, records), {record["sha"] for record in records})
