@@ -85,7 +85,7 @@ jobs:
           MISE_AUTO_INSTALL: "false"
         run: mise run pack-npm "$RUNNER_TEMP/preview-packages/npm-quorgi"
       - id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-packages-${{ github.run_attempt }}
           path: ${{ runner.temp }}/preview-packages/*/*
@@ -125,7 +125,7 @@ jobs:
         env:
           DESKTOP_PLATFORM: ${{ matrix.platform }}
         run: mise run pack-desktop --yes --unsigned --platform "$DESKTOP_PLATFORM"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: preview-${{ matrix.artifact }}-${{ github.run_attempt }}
           path: |

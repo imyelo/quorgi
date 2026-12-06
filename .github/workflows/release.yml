@@ -157,7 +157,7 @@ jobs:
           MISE_AUTO_INSTALL: "false"
         run: mise run pack-npm "$RUNNER_TEMP/npm-package"
       - id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-package-${{ github.run_attempt }}
           path: ${{ runner.temp }}/npm-package/*.tgz
@@ -219,7 +219,7 @@ jobs:
       - name: Build ad-hoc macOS desktop package
         run: mise run pack-desktop --yes --unsigned --platform darwin/universal
       - id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-signing-input-${{ github.run_attempt }}
           path: target/desktop/darwin-universal/*.dmg
@@ -260,7 +260,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/signing-output"
           /bin/bash mise-tasks/sign-macos --allow-unsigned "$RUNNER_TEMP/signing-input/$name" "$RUNNER_TEMP/signing-output/$name"
       - id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-macos-${{ github.run_attempt }}
           path: ${{ runner.temp }}/signing-output/*.dmg
@@ -279,7 +279,7 @@ jobs:
       - name: Build Linux desktop packages
         run: mise run pack-desktop --yes --unsigned --platform linux/amd64
       - id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-linux-${{ github.run_attempt }}
           path: |
