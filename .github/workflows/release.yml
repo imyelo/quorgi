@@ -1,6 +1,8 @@
 name: Component releases
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       component:
@@ -33,8 +35,21 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  require-protected-main:
+    name: Require protected main branch
+    if: github.ref != 'refs/heads/main' || !github.ref_protected
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject dispatch outside protected main
+        env:
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          echo 'Component releases must be dispatched from the protected main branch (switch "Use workflow from" from dev to main).' >&2
+          echo "Current ref: ${GITHUB_REF} (protected: ${REF_PROTECTED})" >&2
+          exit 1
+
   release-please:
-    if: inputs.component == 'release-please' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: (github.event_name == 'push' || inputs.component == 'release-please') && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -44,7 +59,7 @@ jobs:
       components: ${{ steps.collect.outputs.components }}
     steps:
       - name: Check dispatch inputs
-        if: inputs.tag != ''
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
         run: |
           echo 'A tag is only used for recovery. Select its component to retry delivery.' >&2
           exit 1
@@ -76,7 +91,7 @@ jobs:
           fi
 
   recover:
-    if: inputs.component != 'release-please' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.event_name == 'workflow_dispatch' && inputs.component != 'release-please' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-latest
     environment: release-recovery
     outputs:
