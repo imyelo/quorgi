@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, posix } from 'node:path';
+import { dirname, join, posix, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import * as lib from './lib.mjs';
@@ -105,6 +105,87 @@ test('stable: collectActionReleases, planDelivery, signing identity validation, 
   // Older recovery does not move release backwards
   git('update-ref', 'refs/remotes/origin/release', c2);
   stable.advanceReleaseBranch(dir, c1, { gh: () => assert.fail('should not mutate') });
+});
+
+test('stable: publishRust and publishNpm enforce dependency order, idempotency, yank guard, and provenance', async () => {
+  const npmManifest = JSON.parse(readFileSync(join(lib.ROOT, 'packages/esm/package.json'), 'utf8'));
+  assert.deepEqual(npmManifest.publishConfig, { access: 'public', provenance: true });
+  assert.equal(npmManifest.repository?.url, 'git+https://github.com/imyelo/quorgi.git');
+
+  const sha = 'b'.repeat(40);
+  const rustRecords = [
+    { path: 'crates/cli', tag_name: 'rust-quorgi-cli-v0.2.2', version: '0.2.2', sha },
+    { path: 'crates/core', tag_name: 'rust-quorgi-core-v0.2.2', version: '0.2.2', sha },
+    { path: 'crates/api', tag_name: 'rust-quorgi-v0.2.2', version: '0.2.2', sha },
+  ];
+  const cargoCalls = [];
+  await stable.publishRust(lib.ROOT, rustRecords, {
+    fetchStatus: async url => (url.endsWith('/quorgi-core/0.2.2') ? { version: { yanked: false } } : null),
+    spawn: (cmd, args, options) => {
+      cargoCalls.push({ cmd, args, cwd: options?.cwd });
+      return { status: 0 };
+    },
+  });
+  assert.deepEqual(cargoCalls, [
+    {
+      cmd: 'cargo',
+      args: ['publish', '--locked', '--no-verify', '--manifest-path', 'crates/api/Cargo.toml'],
+      cwd: lib.ROOT,
+    },
+    {
+      cmd: 'cargo',
+      args: ['publish', '--locked', '--no-verify', '--manifest-path', 'crates/cli/Cargo.toml'],
+      cwd: lib.ROOT,
+    },
+  ]);
+
+  await assert.rejects(
+    () =>
+      stable.publishRust(lib.ROOT, [rustRecords[1]], {
+        fetchStatus: async () => ({ version: { yanked: true } }),
+        spawn: () => assert.fail('should not publish over a yanked version'),
+      }),
+    /quorgi-core 0\.2\.2 is yanked/
+  );
+
+  await assert.rejects(
+    () =>
+      stable.publishRust(lib.ROOT, [rustRecords[2]], {
+        fetchStatus: async () => null,
+        spawn: () => ({ status: 1 }),
+      }),
+    /cargo publish failed for quorgi/
+  );
+
+  const npmRecord = { path: 'packages/esm', tag_name: 'npm-quorgi-v0.2.2', version: '0.2.2', sha };
+  await stable.publishNpm('/tmp/npm-pkg', npmRecord, {
+    fetchStatus: async () => ({ version: '0.2.2' }),
+    spawn: () => assert.fail('should skip already published npm version'),
+  });
+
+  const npmCalls = [];
+  await stable.publishNpm('/tmp/npm-pkg', npmRecord, {
+    fetchStatus: async () => null,
+    spawn: (cmd, args) => {
+      npmCalls.push({ cmd, args });
+      return { status: 0 };
+    },
+  });
+  assert.deepEqual(npmCalls, [
+    {
+      cmd: 'npm',
+      args: ['publish', resolve('/tmp/npm-pkg', 'quorgi-0.2.2.tgz'), '--provenance', '--ignore-scripts', '--access', 'public'],
+    },
+  ]);
+
+  await assert.rejects(
+    () =>
+      stable.publishNpm('/tmp/npm-pkg', npmRecord, {
+        fetchStatus: async () => null,
+        spawn: () => ({ status: 1 }),
+      }),
+    /npm publish failed/
+  );
 });
 
 test('staging: preparePreview stamps manifests, local path deps, and lockfiles cleanly', t => {

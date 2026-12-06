@@ -122,20 +122,40 @@ jobs:
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.rust != '[]' }}
     runs-on: ubuntu-latest
     environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          ref: ${{ github.workflow_sha }}
+          path: ci
+          persist-credentials: false
+          sparse-checkout: |
+            /mise-tasks/ci/lib.mjs
+            /mise-tasks/ci/stable.mjs
+            /release-please-config.json
+          sparse-checkout-cone-mode: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
           ref: ${{ needs.plan.outputs.sha }}
+          path: source
           persist-credentials: false
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           version: 2026.12.1
-          install_args: rust
+          working_directory: source
+          install_args: node rust
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
       - name: Publish released crates in dependency order
+        working-directory: source
         env:
+          MISE_AUTO_INSTALL: "false"
           RELEASE_COMPONENTS: ${{ needs.plan.outputs.rust }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: node mise-tasks/ci/stable.mjs publish-rust .
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: node ../ci/mise-tasks/ci/stable.mjs publish-rust .
 
   build-npm:
     needs: plan
@@ -168,6 +188,9 @@ jobs:
     if: ${{ !cancelled() && needs.build-npm.result == 'success' }}
     runs-on: ubuntu-latest
     environment: npm
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -190,13 +213,9 @@ jobs:
           path: package
       - name: Publish prebuilt npm tarball
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          NPM_CONFIG_USERCONFIG: ${{ runner.temp }}/npmrc
+          MISE_AUTO_INSTALL: "false"
           RELEASE_RECORD: ${{ needs.plan.outputs.npm }}
-        run: |
-          printf '%s\n' '//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}' > "$NPM_CONFIG_USERCONFIG"
-          trap 'rm -f "$NPM_CONFIG_USERCONFIG"' EXIT
-          node mise-tasks/ci/stable.mjs publish-npm package
+        run: node mise-tasks/ci/stable.mjs publish-npm package
 
   build-macos:
     name: build desktop (macOS universal)

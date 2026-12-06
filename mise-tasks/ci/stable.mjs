@@ -158,7 +158,7 @@ export async function publishNpm(directory, rawRecord, deps = defaultDeps()) {
     return;
   }
   const tarball = resolve(directory, `quorgi-${record.version}.tgz`);
-  const res = deps.spawn('npm', ['publish', tarball, '--ignore-scripts', '--access', 'public']);
+  const res = deps.spawn('npm', ['publish', tarball, '--provenance', '--ignore-scripts', '--access', 'public']);
   if (res.status !== 0) throw new Error('npm publish failed.');
 }
 
