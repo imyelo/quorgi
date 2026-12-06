@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"time"
@@ -268,9 +269,15 @@ func drawExpandedAccountList(c *ui.Context, accounts []accountSnapshot, labels m
 		account := accounts[index]
 		content := ui.Column(c.Key("expanded-content")).FillWidth().Grow(1).MinHeight(0)
 		windowWidth, _ := c.Size()
-		identityWidth := float32(146) + 59*windowWidthFraction(windowWidth)
+		fraction := windowWidthFraction(windowWidth)
+		// Fallback sans-serif fonts on Linux can be wider than the 146px compact baseline.
+		// Widen the identity column to fit and absorb the difference from side padding.
+		referenceWidth, _ := c.MeasureText(0, ui.Span{Text: "Antigravity", Size: 30, Weight: 600, LetterSpacing: -1.3})
+		minIdentityWidth := min(float32(205), max(float32(146), float32(math.Ceil(float64(referenceWidth)))))
+		identityWidth := minIdentityWidth + (205-minIdentityWidth)*fraction
+		sidePadding := max(float32(0), 24-(minIdentityWidth-146)*(1-fraction)/2)
 		content.Children(func() {
-			ui.Row(c).Fill().MinHeight(0).Padding(expandedContentPadding, 24).Gap(24).AlignItems(ui.Start).Children(func() {
+			ui.Row(c).Fill().MinHeight(0).Padding(expandedContentPadding, sidePadding).Gap(24).AlignItems(ui.Start).Children(func() {
 				ui.Column(c.Key("identity-"+account.Account)).Width(identityWidth).Shrink(0).Padding(32, 0, 0, 0).Gap(8).Draw(func(_ *ui.Painter, bounds ui.Rect) { reportHeight(0, bounds.H) }).Children(func() {
 					back := actionButton(c.Key("detail-back"), "Back to all accounts", 32, false, false, false).Width(32).Tooltip("Back to all accounts")
 					back.Children(func() { ui.Icon(c, backIcon).Size(17, 17).TextColor(nightMuted) })
