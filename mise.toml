@@ -1,7 +1,6 @@
 monorepo_root = true
 
 [monorepo]
-config_roots = ["crates/*", "packages/*"]
 affected_ignore = [
   "/*.md", "/docs/**", "/design/**", "/assets/**",
   "/.github/**", "/.agents/**", "/.gitignore", "/skills-lock.json",
