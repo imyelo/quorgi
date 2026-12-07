@@ -15,3 +15,7 @@ Default five canonical roles (`needs-triage`, `needs-info`, `ready-for-agent`, `
 ### Domain docs
 
 Single-context: root `GLOSSARY.md` plus `docs/adr/`. See `docs/agents/domain.md`.
+
+## Commits and PRs
+
+Before you run `jj describe`, `jj commit`, or `git commit`, or open a PR, follow Conventional Commits in `CONTRIBUTING.md#commit-and-pr-conventions`.

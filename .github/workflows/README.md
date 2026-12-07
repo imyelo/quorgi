@@ -3,7 +3,7 @@
 | Workflow | Trigger | Responsibility |
 | --- | --- | --- |
 | [CI](ci.yml) | Push or pull request | Run `mise run check` on macOS and Linux, plus `mise run check:ci` on Linux. |
-| [Component releases](release.yml) | Push to protected `main`, or manual dispatch on protected `main` (switch from default `dev`) | Run `googleapis/release-please-action`, deliver released packages in isolated environments, and fast-forward `release`. |
+| [Component releases](release.yml) | Push to protected `main`, or manual dispatch on protected `main` | Run `googleapis/release-please-action`, deliver released packages in isolated environments, and fast-forward `release`. |
 | [Staging previews](staging.yml) | Push to `staging/*` | Select affected components via `mise`, stamp preview versions, build packages, and publish GitHub prereleases. |
 
 ## Division of responsibilities

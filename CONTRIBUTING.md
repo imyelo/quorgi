@@ -2,7 +2,7 @@
 
 Thank you for contributing to quorgi.
 
-Start feature and fix branches from `dev`, and open pull requests against `dev`. Maintainers promote release-ready changes from `dev` to `main`. After a release PR merges, merge `main` back into `dev` so the next development cycle carries the updated component versions and changelogs. See [the release guide](docs/release.md) for staging builds and the `release` branch.
+Start feature and fix work from `main`, and open pull requests against `main`. Follow [Commit and PR conventions](#commit-and-pr-conventions) so Release Please computes versions and changelogs accurately. See [the release guide](docs/release.md) for formal releases, staging builds, and the `release` branch.
 
 ## Prerequisites
 
@@ -46,6 +46,27 @@ go -C packages/desktop tool mygo build -skip-dmg
 ```
 
 `mise run check:desktop` and `mise run check:npm` build `quorgi-cli` automatically via `build:cli`. When running `go test` or `npm test` directly outside `mise`, run `cargo build -p quorgi-cli` first so the contract tests find `target/debug/quorgi`.
+
+## Commit and PR conventions
+
+Release Please parses commits on `main` using [Conventional Commits](https://www.conventionalcommits.org/) to compute component versions and changelogs.
+
+```text
+<type>(<scope>): <imperative summary>
+```
+
+Keep the summary lowercase and concise, with no trailing period.
+
+| Type | Release Please effect (pre-1.0) | Changelog |
+| --- | --- | --- |
+| `feat` | Minor bump (`0.2.x` → `0.3.0`) | Included |
+| `fix` | Patch bump (`0.2.x` → `0.2.(x+1)`) | Included |
+| `feat!`, `fix!`, or `BREAKING CHANGE:` footer | Minor bump pre-1.0 (`bump-minor-pre-major: true`), major post-1.0 | Included |
+| `perf`, `refactor`, `docs`, `test`, `build`, `ci`, `chore` | No version bump on its own | Hidden by default |
+
+- **Scopes (optional).** Prefer workspace or area names (`core`, `providers`, `api`, `mcp`, `cli`, `esm`, `desktop`, `ci`, `docs`, `release`), or a provider name when scoped to one adapter. Release Please selects which components to release by changed file paths in [release-please-config.json](release-please-config.json), not by scope.
+- **Explicit versions.** Add a `Release-As: <semver>` footer in the commit body when a component needs an explicit version (for example, shipping a new desktop installer on a Rust-only CLI change).
+- **Git, Jujutsu (`jj`), and PR merges.** Write every `jj describe` or `git commit` message in Conventional Commits format. When you squash-merge a PR into `main`, make the **PR title** a valid Conventional Commit (Release Please reads the squashed commit subject). When you use merge or rebase commits, make sure every commit that lands on `main` follows this format.
 
 ## Conventions
 

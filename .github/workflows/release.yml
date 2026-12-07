@@ -44,7 +44,7 @@ jobs:
         env:
           REF_PROTECTED: ${{ github.ref_protected }}
         run: |
-          echo 'Component releases must be dispatched from the protected main branch (switch "Use workflow from" from dev to main).' >&2
+          echo 'Component releases must be dispatched from the protected main branch.' >&2
           echo "Current ref: ${GITHUB_REF} (protected: ${REF_PROTECTED})" >&2
           exit 1
 

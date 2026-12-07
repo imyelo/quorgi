@@ -4,8 +4,7 @@
 
 | Branch | Purpose |
 | --- | --- |
-| `dev` | Default branch. Receives day-to-day feature and fix pull requests. |
-| `main` | Receives release-ready merges from `dev`. Release Please opens formal release PRs here. |
+| `main` | Default branch. Receives day-to-day feature and fix pull requests. Release Please maintains formal release PRs here. |
 | `release` | Points to the latest commit whose formal release batch finished delivery. Only the release workflow advances this branch. |
 | `staging/<channel>` | Triggers downloadable prerelease builds of a development commit, such as `staging/preview` or `staging/beta`. |
 
@@ -13,9 +12,9 @@ Use `<component>-v<semver>` for each new tag. Component IDs come from the `compo
 
 ## Publish a formal release
 
-1. Merge release-ready changes from `dev` into `main`. Each push to the protected `main` branch automatically runs **Component releases** (`release-please`), opening or updating a release PR with the affected components, versions, and changelogs.
-2. Review the PR and merge it to approve the release.
-3. Merging the release PR into `main` automatically runs **Component releases** again. Release Please creates the approved component tags and GitHub Releases, and that run delivers their packages. (To trigger a run manually, open **Actions → Component releases → Run workflow**, switch **Use workflow from** from the default `dev` branch to `main`, keep `release-please` selected, and leave the tag empty.)
+1. Merge feature and fix pull requests into `main` following [Commit and PR conventions](../CONTRIBUTING.md#commit-and-pr-conventions). Each push to the protected `main` branch automatically runs **Component releases** (`release-please`), opening or updating a release PR with the affected components, versions, and changelogs.
+2. Review the release PR and merge it when ready to approve the release.
+3. Merging the release PR into `main` automatically runs **Component releases** again. Release Please creates the approved component tags and GitHub Releases, and that run delivers their packages. (To trigger a run manually, open **Actions → Component releases → Run workflow** on `main`, keep `release-please` selected, and leave the tag empty.)
 
 ### What ships
 
@@ -30,7 +29,7 @@ Each crate stores its version in `crates/*/Cargo.toml`. The npm package uses `pa
 
 Release Please uses the official `googleapis/release-please-action` and its built-in `cargo-workspace` plugin configured in [release-please-config.json](../release-please-config.json). Because desktop releases track `packages/desktop` independently of `crates/*`, include a `packages/desktop` change (or a `Release-As` commit footer) when you want a Rust-only CLI change to ship a new desktop installer as well.
 
-The first plan starts the five crates and the npm wrapper at their published version, `0.2.1`. The desktop app starts at `0.2.2`, the last legacy release with desktop assets. After the selected packages have shipped, CI fast-forwards `release` to their tagged commit. Merge `main` back into `dev` so the next development cycle starts with the released versions.
+The first plan starts the five crates and the npm wrapper at their published version, `0.2.1`. The desktop app starts at `0.2.2`, the last legacy release with desktop assets. After the selected packages have shipped, CI fast-forwards `release` to their tagged commit.
 
 The release workflow consumes the components released in the same run. This matters because tags created with the repository's `GITHUB_TOKEN` do not start another push workflow, per [GitHub's workflow trigger rules](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow). A Release Please PR created with that token can show **Approve workflows to run** on GitHub. Start its checks and review their results before merging.
 
@@ -56,11 +55,11 @@ To build Rust from source, use the GitHub source archive for the tag. It include
 
 ## Configure GitHub before the first release
 
-- Protect `main` (and `dev` as needed for daily PRs), require reviewed PRs and passing CI, and enable **Allow GitHub Actions to create and approve pull requests** in the repository's Actions settings. The release workflow checks that GitHub reports `main` as protected and fails if dispatched from another branch such as `dev`.
+- Protect `main`, require reviewed PRs and passing CI, and enable **Allow GitHub Actions to create and approve pull requests** in the repository's Actions settings. The release workflow checks that GitHub reports `main` as protected and fails if dispatched from another branch.
 - Protect the release tags from updates and deletion. Allow the release workflow to create tags matching `rust-*-v*`, `npm-quorgi-v*`, and `desktop-v*`.
 - Seed `release` from the last formal release (initially `v0.2.2`). Protect it from deletion, force pushes, and direct developer updates. Permit the release workflow to fast-forward it.
 - Restrict push access on `staging/*` to maintainers. Only the final `publish` job in `staging.yml` requests `contents: write` to create GitHub prereleases.
-- Restrict the `crates-io`, `npm`, `macos-signing`, and `release-recovery` environments to the **selected branch `main`** (not "all protected branches", so a protected `dev` branch cannot access them). Put Apple credentials in `macos-signing` as described below. Configure required reviewers for `release-recovery`.
+- Restrict the `crates-io`, `npm`, `macos-signing`, and `release-recovery` environments to the **selected branch `main`** (not "all protected branches", so other protected branches cannot access them). Put Apple credentials in `macos-signing` as described below. Configure required reviewers for `release-recovery`.
 - On crates.io, add a GitHub Actions [trusted publisher](https://crates.io/docs/trusted-publishing) to each crate: `quorgi`, `quorgi-core`, `quorgi-providers`, `quorgi-mcp`, and `quorgi-cli`. Use repository owner `imyelo`, repository `quorgi`, workflow filename `release.yml`, and environment `crates-io` for all five. The publish job exchanges its GitHub Actions identity for a short-lived crates.io token.
 - In the npm settings for the `quorgi` package, add a [trusted publisher](https://docs.npmjs.com/trusted-publishers/) for GitHub Actions. Set the organization or user to `imyelo`, repository to `quorgi`, workflow filename to `release.yml`, and environment name to `npm`. Allow `npm publish` and leave `npm dist-tag` disabled. The publish job authenticates with GitHub Actions OIDC.
 
@@ -148,6 +147,6 @@ To rotate the API key in App Store Connect, open **Users and Access**, select **
 
 Check the versions listed in the approved release PR against the channels it selected. For crates, check each crate's version on crates.io. For npm, inspect `npm view quorgi@<version> version` and run `npm audit signatures` after installing it. For desktop, download the packages and `SHA256SUMS.txt` from its component tag, then verify the checksum of the download. The bundled CLI reports its own crate version.
 
-If a formal release PR produced only some of its GitHub Releases, finish creating the approved component releases by rerunning release planning. To retry delivery, open **Actions**, select **Component releases**, switch **Use workflow from** from `dev` to `main`, and click **Run workflow**. Select one component and enter its existing stable tag. Recovery checks the entire batch recorded by the release commit, delivers it in dependency order, and advances `release` once it succeeds. Recover older pending batches first. Registry retries skip versions already published, and a desktop retry replaces its assets and checksums. If `main` has advanced past the tagged commit when recovery runs, npm's OIDC provenance records the current `main` workflow commit while publishing the tarball built from the tagged commit.
+If a formal release PR produced only some of its GitHub Releases, finish creating the approved component releases by rerunning release planning. To retry delivery, open **Actions**, select **Component releases**, keep **Use workflow from** on `main`, and click **Run workflow**. Select one component and enter its existing stable tag. Recovery checks the entire batch recorded by the release commit, delivers it in dependency order, and advances `release` once it succeeds. Recover older pending batches first. Registry retries skip versions already published, and a desktop retry replaces its assets and checksums. If `main` has advanced past the tagged commit when recovery runs, npm's OIDC provenance records the current `main` workflow commit while publishing the tarball built from the tagged commit.
 
 If a published crate is defective, yank that version on crates.io and release a fix under a new version. For npm, release a patched version and deprecate the affected version when appropriate. For desktop, mark the affected GitHub Release and move the Homebrew cask to the corrected desktop release after verifying its DMG.
