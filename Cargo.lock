@@ -1169,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "quorgi"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "jiff",
  "quorgi-core",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "quorgi-cli"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "crossterm",
  "jiff",
@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "quorgi-mcp"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "quorgi",
  "quorgi-providers",
@@ -1225,7 +1225,7 @@ dependencies = [
 
 [[package]]
 name = "quorgi-providers"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.3.4",
  "jiff",

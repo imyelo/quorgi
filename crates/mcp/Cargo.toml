@@ -1,7 +1,7 @@
 [package]
 name = "quorgi-mcp"
 description = "The quorgi MCP surface: three tools answered over stdio"
-version = "0.2.1"
+version = "0.2.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,10 +12,10 @@ keywords = ["mcp", "quota", "usage", "ai"]
 categories = ["development-tools"]
 
 [dependencies]
-quorgi = { version = "0.2.1", path = "../api" }
+quorgi = { version = "0.3.0", path = "../api" }
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-quorgi-providers = { version = "0.2.1", path = "../providers" }
+quorgi-providers = { version = "0.3.0", path = "../providers" }
 tempfile.workspace = true
