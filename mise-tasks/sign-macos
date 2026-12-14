@@ -94,12 +94,18 @@ work=$(/usr/bin/mktemp -d "$output_directory/.quorgi-sign.XXXXXX")
 keychain="$work/signing.keychain-db"
 final="$work/final.dmg"
 mounted=false
+restore_search_list=false
+original_keychains=()
 
 cleanup() {
   status=$?
   trap - EXIT
   if $mounted; then
     /usr/bin/hdiutil detach -force "$work/mount" >/dev/null 2>&1 || true
+  fi
+  if $restore_search_list; then
+    # Bash 3.2 treats an empty array as unset under nounset.
+    /usr/bin/security list-keychains -d user -s ${original_keychains[@]+"${original_keychains[@]}"} || status=1
   fi
   /usr/bin/security delete-keychain "$keychain" >/dev/null 2>&1 || true
   /bin/rm -rf "$work" || true
@@ -108,6 +114,17 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+# codesign --keychain selects the identity, but certificate chain lookup
+# still uses the user search list. Only change it on disposable hosted runners.
+if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+  /usr/bin/security list-keychains -d user > "$work/search-list"
+  while IFS= read -r entry; do
+    [[ "$entry" =~ ^[[:space:]]*\"(.*)\"[[:space:]]*$ ]] || fail 'Unexpected keychain search list entry.'
+    original_keychains+=("${BASH_REMATCH[1]}")
+  done < "$work/search-list"
+  restore_search_list=true
+fi
 
 keychain_password=$(/usr/bin/openssl rand -hex 32)
 /usr/bin/security create-keychain -p "$keychain_password" "$keychain"
@@ -118,6 +135,12 @@ printf '%s' "$sign_cert" | /usr/bin/base64 --decode > "$work/certificate.p12"
 /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
 /bin/rm -f "$work/certificate.p12"
 unset sign_cert sign_pass
+
+if $restore_search_list; then
+  /usr/bin/security list-keychains -d user -s "$keychain" ${original_keychains[@]+"${original_keychains[@]}"}
+  /usr/bin/security list-keychains -d user | /usr/bin/grep -F "\"$keychain\"" >/dev/null ||
+    fail 'Temporary signing keychain is missing from the runner search list.'
+fi
 
 # Inspect only the disposable keychain. Import can succeed without a usable
 # certificate/private-key pair. Leave identity selection to codesign.
