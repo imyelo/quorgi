@@ -119,6 +119,18 @@ printf '%s' "$sign_cert" | /usr/bin/base64 --decode > "$work/certificate.p12"
 /bin/rm -f "$work/certificate.p12"
 unset sign_cert sign_pass
 
+# Inspect only the disposable keychain. Import can succeed without a usable
+# certificate/private-key pair. Leave identity selection to codesign.
+if /usr/bin/security find-certificate -c "$identity" "$keychain" >/dev/null 2>&1; then
+  printf 'Found a certificate matching the configured signing name.\n'
+else
+  printf 'No certificate matched the configured signing name in the temporary keychain.\n' >&2
+fi
+printf 'Certificate/private-key pairs in the temporary keychain:\n'
+/usr/bin/security find-identity -p basic "$keychain" | /usr/bin/grep 'identities found' || true
+printf 'Code signing identities and trust status in the temporary keychain:\n'
+/usr/bin/security find-identity -p codesigning "$keychain"
+
 notarize=false
 if [[ -n "$notary_key" ]]; then
   printf '%s' "$notary_key" | /usr/bin/base64 --decode > "$work/notary.p8"
