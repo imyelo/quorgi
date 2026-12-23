@@ -5,5 +5,5 @@
   "crates/mcp": "0.2.2",
   "crates/cli": "0.3.0",
   "packages/esm": "0.2.1",
-  "packages/desktop": "0.3.0"
+  "packages/desktop": "0.4.0"
 }
