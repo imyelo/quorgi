@@ -70,7 +70,7 @@ func TestExpandedAccountShowsAllReadingsAndCardDetails(t *testing.T) {
 		ResetCards: &resetCards{Count: 2, Cards: []resetCard{{Status: "available", ExpiresAt: &expiry}, {Status: "available"}}},
 	}
 	view := ui.NewTester(func(c *ui.Context) { drawExpandedAccount(c, account) }, 1090, 700)
-	for _, text := range []string{"Window", "Remaining", "Resets in", "5-hour", "Weekly", "0%", "84%", "Monthly", "260 credits", "81.5%", "$12.50", "Unlimited", "Reset cards", "Available", "2026-08-12 12:00", "No expiry"} {
+	for _, text := range []string{"Window", "Remaining", "Resets in", "5-hour", "Weekly", "0%", "84%", "Monthly", "260 credits", "81.5%", "$12.50", "Unlimited", "Reset cards", "Available", "2026-12-08 12:00", "No expiry"} {
 		if !view.HasText(text) {
 			t.Errorf("missing expanded reading %q: %q", text, view.Texts())
 		}
@@ -100,7 +100,7 @@ func TestExpandedResetCardsDistinguishUnknownExpiryFromNoExpiry(t *testing.T) {
 		{Status: "available"},
 	}}}
 	view := ui.NewTester(func(c *ui.Context) { drawExpandedAccount(c, account) }, 773, 400)
-	for _, text := range []string{"3 cards · 1 expiry unknown", "2026-08-12 00:35", "No expiry"} {
+	for _, text := range []string{"3 cards · 1 expiry unknown", "2026-12-08 00:35", "No expiry"} {
 		if !view.HasText(text) {
 			t.Errorf("missing reset-card detail %q: %q", text, view.Texts())
 		}
@@ -262,12 +262,12 @@ func TestExpandedOverflowScrollsReadingsWithoutMovingIdentity(t *testing.T) {
 	}, 1026, 428)
 	view.Advance(accountNavigationDuration)
 	identityBefore, _ := view.Find("Fixed identity")
-	if last, found := view.Find("2026-28-12 12:00"); !found || last.H != 0 {
+	if last, found := view.Find("2026-12-28 12:00"); !found || last.H != 0 {
 		t.Fatalf("the overflowing last card should start outside the readings viewport: %+v (%v)", last, found)
 	}
 	view.Scroll(600, 330, 0, 700)
 	identityAfter, _ := view.Find("Fixed identity")
-	last, found := view.Find("2026-28-12 12:00")
+	last, found := view.Find("2026-12-28 12:00")
 	if !found || last.H <= 0 || last.Y < 25 || last.Y+last.H > 403 {
 		t.Fatalf("last reset card is unreachable inside the readings viewport: %+v (%v)", last, found)
 	}

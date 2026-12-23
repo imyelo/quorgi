@@ -130,10 +130,10 @@ func drawExpandedAccount(c *ui.Context, account accountSnapshot, measured ...fun
 	})
 }
 
-// The card detail uses year-day-month order and the system's local clock.
+// The card detail uses year-month-day order and the system's local clock.
 func formatResetCardExpiry(expiry time.Time) string {
 	local := expiry.Local()
-	return fmt.Sprintf("%04d-%02d-%02d %02d:%02d", local.Year(), local.Day(), local.Month(), local.Hour(), local.Minute())
+	return fmt.Sprintf("%04d-%02d-%02d %02d:%02d", local.Year(), local.Month(), local.Day(), local.Hour(), local.Minute())
 }
 
 func (card resetCard) expiresSoon(now time.Time) bool {

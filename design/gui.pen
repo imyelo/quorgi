@@ -19392,7 +19392,7 @@
           "name": "Account navigation",
           "width": 354,
           "height": 280,
-          "content": "Overview ↔ Expanded Detail\nClick a row to open its details. Click Back to return.\n\nSwitch accounts\nClick the upper or lower preview, or use the arrow keys. Hover highlights the target preview. Wheel input scrolls content.\n\nExpanded height\nFit the selected account’s full content, including all reset cards. Refit after an account switch or reading update. Cap at the display work area and scroll any overflow.\n\nReset cards\nDisplay expiry in the current system time zone as YYYY-DD-MM HH:mm. Dates due within the next 72 hours use amber. Keep No expiry for a card without an expiry.",
+          "content": "Overview ↔ Expanded Detail\nClick a row to open its details. Click Back to return.\n\nSwitch accounts\nClick the upper or lower preview, or use the arrow keys. Hover highlights the target preview. Wheel input scrolls content.\n\nExpanded height\nFit the selected account’s full content, including all reset cards. Refit after an account switch or reading update. Cap at the display work area and scroll any overflow.\n\nReset cards\nDisplay expiry in the current system time zone as YYYY-MM-DD HH:mm. Dates due within the next 72 hours use amber. Keep No expiry for a card without an expiry.",
           "color": "#DCC5F9"
         },
         {

@@ -64,7 +64,7 @@ The main window opens on **All accounts**, where you can compare remaining perce
 
 - Quota bars and percentages turn amber below `40%` remaining and red below `15%`.
 - Recurring window countdowns turn amber when less than `40%` of the window duration remains and red below `15%`.
-- Reset cards expiring within 72 hours appear in amber in both **Banked resets** and **Reset cards**. Expiries in **Reset cards** use local time (`YYYY-DD-MM HH:mm`).
+- Reset cards expiring within 72 hours appear in amber in both **Banked resets** and **Reset cards**. Expiries in **Reset cards** use local time (`YYYY-MM-DD HH:mm`).
 - Clicking a row opens the account detail view. When a provider reports both a percentage and an underlying amount, the amount appears beneath the progress bar.
 - Pressing `Up` or `Down`, or clicking the adjacent account preview rows, switches accounts inside the detail view. Pressing `Escape` or clicking **Back to all accounts** returns to **All accounts**.
 - The window resizes vertically to fit its content, up to the available display work area.
