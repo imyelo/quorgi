@@ -21,7 +21,7 @@ crates/mcp/        stdio MCP server crate (`quorgi-mcp`)
 crates/cli/        CLI binary crate (`quorgi-cli`)
 packages/esm/      typed npm wrapper (`quorgi`) around the CLI binary
 packages/desktop/  native MyGo desktop client around the same CLI
-mise-tasks/        packaging (`pack-desktop`, `pack-npm`), signing (`sign-macos`), and CI helpers
+mise-tasks/        local launch (`run-desktop`), packaging (`pack-desktop`, `pack-npm`), signing (`sign-macos`), and CI helpers
 ```
 
 ## Run checks locally
@@ -36,7 +36,7 @@ mise run check:npm      # npm wrapper typecheck, contract tests, and build
 mise run check:ci       # release and preview automation unit tests
 ```
 
-To verify package bundling locally without signing credentials, run `mise run pack-desktop --yes --unsigned` and `mise run pack-npm`, or run `mygo vet` and `mygo build -skip-dmg` directly (which compile `quorgi-cli` into the gitignored `packages/desktop/resources/<os>-<arch>/bin/quorgi` directory):
+To run the desktop app locally for manual testing, run `mise run run-desktop`; add `--isolated` to keep config, cache, and state under `.scratch/desktop-manual`. To verify package bundling locally without signing credentials, run `mise run pack-desktop --yes --unsigned` and `mise run pack-npm`, or run `mygo vet` and `mygo build -skip-dmg` directly (which compile `quorgi-cli` into the gitignored `packages/desktop/resources/<os>-<arch>/bin/quorgi` directory):
 
 ```bash
 mise run pack-desktop --yes --unsigned

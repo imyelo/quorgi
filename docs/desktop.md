@@ -44,6 +44,14 @@ Setting `QUORGI_DESKTOP_PLATFORMS` builds both Rust binaries in `bundle-cli.sh`,
 ### Run from source during development
 
 ```bash
+mise run run-desktop
+```
+
+The task builds `quorgi-cli` in debug mode and launches the desktop app with `QUORGI_BIN` pointing at `target/debug/quorgi`. Pass `--isolated` to keep config, cache, and state under `.scratch/desktop-manual`, or set `QUORGI_HOME` before running the task to use another directory.
+
+Without mise:
+
+```bash
 cargo build -p quorgi-cli
 QUORGI_BIN="$PWD/target/debug/quorgi" go -C packages/desktop run .
 ```

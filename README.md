@@ -98,7 +98,7 @@ On macOS, click the menu bar icon to toggle the widget, or double-click it to op
 
 Download a desktop release tagged `desktop-v*` for macOS (`.dmg`) or Linux (`.deb`, `.rpm`, `PKGBUILD`, or `.tar.gz`) from [GitHub Releases](https://github.com/imyelo/quorgi/releases/). To try a staging build, choose a `desktop-v*` tag marked **Pre-release**.
 
-To build the packaged app from source instead (requires Rust 1.99 or newer and Go 1.27.3 or newer), run `mise run pack-desktop --yes --unsigned` (or invoke MyGo directly):
+To run the desktop app from source for manual testing, run `mise run run-desktop`; pass `--isolated` to keep config, cache, and state under `.scratch/desktop-manual`. To build the packaged app from source instead (requires Rust 1.99 or newer and Go 1.27.3 or newer), run `mise run pack-desktop --yes --unsigned` (or invoke MyGo directly):
 
 ```bash
 mise run pack-desktop --yes --unsigned

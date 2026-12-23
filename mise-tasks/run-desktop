@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+#MISE description="Run the desktop app from source with the debug quorgi CLI"
+#MISE depends=["build:cli"]
+#USAGE flag "--isolated" help="Keep config, cache, and state under .scratch/desktop-manual"
+set -euo pipefail
+
+project_root=${MISE_PROJECT_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}
+cd "$project_root"
+
+isolated=${usage_isolated:-false}
+if [ "$isolated" != true ]; then
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --isolated) isolated=true ;;
+      *)
+        printf 'run-desktop: unknown option %s\n' "$1" >&2
+        exit 2
+        ;;
+    esac
+    shift
+  done
+fi
+if [ "$isolated" = true ]; then
+  export QUORGI_HOME="$project_root/.scratch/desktop-manual"
+  mkdir -p "$QUORGI_HOME"
+fi
+
+export QUORGI_BIN="$project_root/target/debug/quorgi"
+exec go -C packages/desktop run .
