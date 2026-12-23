@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.0](https://github.com/imyelo/quorgi/compare/desktop-v0.3.0...desktop-v0.4.0) (2026-12-23)
+
+
+### Features
+
+* **desktop:** add an option to hide the Dock icon on macOS ([e61ece6](https://github.com/imyelo/quorgi/commit/e61ece6a92e145667a65c3e8586eef312b8839d9))
+
+
+### Bug Fixes
+
+* **desktop:** show reset card expiry as year-month-day ([3928b1a](https://github.com/imyelo/quorgi/commit/3928b1a4b0fee96606c11c49483ddbbacdb64791))
+
 ## [0.3.0](https://github.com/imyelo/quorgi/compare/desktop-v0.2.2...desktop-v0.3.0) (2026-12-08)
 
 
