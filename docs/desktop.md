@@ -91,9 +91,10 @@ Open **Settings** from the settings icon beside **Refresh** on **All accounts**,
 - **Accounts** reorders accounts by dragging row handles within **Monitoring** or **Paused**, edits labels, monitoring state, credentials, and provider options, and removes accounts from `config.toml` while leaving external credential files and keychain items intact.
 - **Add account** runs `quorgi accounts discover --json` under **On this device**, lists all 10 supported providers under **Choose a provider**, and checks OS keychain access for `qianwen` with **Check access**.
 - **Antigravity** places its **Connection** section under **Advanced settings**, where you pick a **Mode**. **CLI** is the default, runs `agy`, and shows an optional **Program** field. **API** shows **Base URL** and reads the **OS Keychain** credential written by `agy`. The form displays only the field that the selected mode uses.
-- **Misc** edits display currency and conversion rates (`[display]`), per-provider `min_interval_secs` and `ttl_secs` (`[providers.<id>]`), and public IP preconditions (`[precondition.public_ip]`).
+- **Misc → Common** on macOS lets you turn on **Hide Dock icon**. Choose **Save changes** to apply it immediately and remember it on this Mac. Double-click the menu bar icon to reopen Quorgi. If the menu bar is unavailable at launch, Quorgi keeps the Dock icon visible.
+- On other platforms, **Misc** skips **Common** and opens **Currency & exchange rates** first. The shared tabs edit display currency and conversion rates (`[display]`), per-provider `min_interval_secs` and `ttl_secs` (`[providers.<id>]`), and public IP preconditions (`[precondition.public_ip]`).
 
-Settings reads `config.toml` with `quorgi settings read` and saves edits atomically with `quorgi settings apply` under the same configuration lock and revision check as `quorgi accounts add`.
+Quorgi saves the Dock preference locally in `<config dir>/desktop-dock.json`. For shared settings, it reads `config.toml` with `quorgi settings read` and saves edits atomically with `quorgi settings apply` under the same configuration lock and revision check as `quorgi accounts add`.
 
 ## Shortcuts
 

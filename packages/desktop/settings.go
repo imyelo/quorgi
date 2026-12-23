@@ -376,10 +376,16 @@ func (d *desktop) drawSettingsPage(c *ui.Context, parent ui.Element) {
 					d.settingsDestination(c, "misc", "Misc")
 				})
 				ui.Box(c).Grow(1)
+				if s.page == "misc" && settingsMiscInline(c) {
+					d.drawSettingsMiscTabs(c)
+				}
 				if s.page == "accounts" && toolbarButton(c.Key("add-account"), "Add account…", addSettingsIcon, s.saving) {
 					d.goSettings("add")
 				}
 			})
+			if s.page == "misc" && !settingsMiscInline(c) {
+				d.drawSettingsMiscTabs(c)
+			}
 			ui.Box(c).FillWidth().Height(1).Background(nightLine)
 		}
 		switch s.page {

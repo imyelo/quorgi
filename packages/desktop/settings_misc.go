@@ -17,6 +17,7 @@ import (
 
 type settingsMiscState struct {
 	section         string
+	hideDockIcon    bool
 	display         settingsDisplayDraft
 	displaySaved    settingsDisplayDraft
 	protection      settingsProtectionDraft
@@ -192,12 +193,16 @@ func settingsRefreshClock(observed time.Time, seconds uint64) string {
 
 func (d *desktop) startSettingsMisc() {
 	section := d.prefs.misc.section
-	if section == "" {
-		section = "display"
+	sections := d.miscSections()
+	if !slices.ContainsFunc(sections, func(tab miscSection) bool { return tab.key == section }) {
+		section = sections[0].key
 	}
 	display := newSettingsDisplayDraft(d.prefs.doc.Display)
 	protection := newSettingsProtectionDraft(d.prefs.doc.Protection)
 	d.prefs.misc = settingsMiscState{section: section, display: display, protection: protection}
+	if d.dock != nil {
+		d.prefs.misc.hideDockIcon = d.dock.HideDockIcon
+	}
 	d.prefs.misc.displaySaved = display
 	d.prefs.misc.displaySaved.Rates = slices.Clone(display.Rates)
 	d.prefs.misc.protectionSaved = protection
@@ -210,6 +215,8 @@ func (d *desktop) miscSettingsDirty() bool {
 		return state.refresh.dirty()
 	}
 	switch state.section {
+	case "common":
+		return state.hideDockIcon != d.dock.HideDockIcon
 	case "display":
 		return !reflect.DeepEqual(state.display, state.displaySaved)
 	case "protection":
@@ -231,8 +238,19 @@ func (d *desktop) miscSettingsBack() bool {
 	return true
 }
 
-var settingsMiscSections = [...]struct{ key, label string }{
+type miscSection struct{ key, label string }
+
+var settingsMiscSections = [...]miscSection{
+	{"common", "Common"},
 	{"display", "Currency & exchange rates"}, {"refresh", "Frequency"}, {"protection", "Precondition"},
+}
+
+func (d *desktop) miscSections() []miscSection {
+	// The macOS Dock preference is currently the only setting in Common.
+	if d.dock == nil {
+		return settingsMiscSections[1:]
+	}
+	return settingsMiscSections[:]
 }
 
 func (d *desktop) goSettingsMiscSection(key string) {
@@ -240,9 +258,45 @@ func (d *desktop) goSettingsMiscSection(key string) {
 		return
 	}
 	d.guardSettings(func() {
-		d.startSettingsMisc()
 		d.prefs.misc.section = key
+		d.startSettingsMisc()
 		d.touchSettings()
+	})
+}
+
+// Keep the section navigation beside the destinations when the window has room.
+func settingsMiscInline(c *ui.Context) bool {
+	width, _ := c.Size()
+	return width >= 900
+}
+
+func (d *desktop) drawSettingsMiscTabs(c *ui.Context) {
+	row := ui.Row(c.Key("misc-sections")).Gap(18).Justify(ui.End).Shrink(0)
+	if !settingsMiscInline(c) {
+		row.FillWidth()
+	}
+	row.Children(func() {
+		for _, section := range d.miscSections() {
+			active := d.prefs.misc.section == section.key
+			tab := ui.ButtonBase(c.Key(section.key)).Label(section.label).Height(28).Disabled(d.prefs.saving)
+			if active {
+				tab.Current(ui.CurrentPage).DrawOver(func(p *ui.Painter, r ui.Rect) {
+					p.Fill(ui.Rect{X: r.X, Y: r.Y + r.H - 1, W: r.W, H: 1}, nightBlue, 0)
+				})
+			}
+			tab.Children(func() {
+				title := ui.Text(c, section.label).FontSize(12).TextColor(nightMuted)
+				if active {
+					title.FontWeight(600).TextColor(nightText)
+				}
+				if tab.Hovered() || tab.FocusVisible() {
+					title.TextColor(ui.Hex("#EFF2FF"))
+				}
+			})
+			if tab.Clicked() && !active {
+				d.goSettingsMiscSection(section.key)
+			}
+		}
 	})
 }
 
@@ -251,20 +305,16 @@ func (d *desktop) drawSettingsMisc(c *ui.Context) {
 	page := ui.Column(c).FillWidth().Grow(1).MinHeight(0).Gap(16)
 	page.Children(func() {
 		order := 0
-		ui.Row(c.Key("misc-sections")).FillWidth().Gap(18).Justify(ui.End).Children(func() {
-			for index, section := range settingsMiscSections {
-				if settingsMiscButton(c.Key(section.key), section.label, true, state.section == section.key, d.prefs.saving) {
-					d.goSettingsMiscSection(section.key)
-				}
-				if state.section == section.key {
-					order = index
-				}
+		for index, section := range d.miscSections() {
+			if state.section == section.key {
+				order = index
 			}
-		})
-		ui.Box(c).FillWidth().Height(1).Shrink(0).Background(nightLine)
+		}
 		settingsNavigationPage(c, page, state.section, order).Gap(16).Children(func() {
 			d.settingsScroll(c, "misc-content", 16, 0, func() {
 				switch state.section {
+				case "common":
+					d.drawSettingsCommon(c)
 				case "refresh":
 					d.drawSettingsRefresh(c)
 				case "protection":
@@ -281,8 +331,8 @@ func (d *desktop) drawSettingsMisc(c *ui.Context) {
 	d.drawSettingsRefreshDialog(c)
 }
 
-func settingsMiscButton(c *ui.Context, label string, quiet, active, disabled bool) bool {
-	button := actionButton(c, label, 28, quiet, active, disabled).Padding(0, 10).Radius(5)
+func settingsMiscButton(c *ui.Context, label string, quiet, disabled bool) bool {
+	button := actionButton(c, label, 28, quiet, false, disabled).Padding(0, 10).Radius(5)
 	button.Children(func() { ui.Text(c, label).FontSize(13).TextColor(nightText) })
 	return button.Clicked()
 }
@@ -377,7 +427,7 @@ func (d *desktop) drawSettingsDisplay(c *ui.Context) {
 		if remove >= 0 {
 			draft.Rates = slices.Delete(draft.Rates, remove, remove+1)
 		}
-		if settingsMiscButton(c.Key("add-rate"), "Add rate", true, false, d.prefs.saving) {
+		if settingsMiscButton(c.Key("add-rate"), "Add rate", true, d.prefs.saving) {
 			draft.Rates = append(draft.Rates, settingsRateDraft{})
 		}
 	})
@@ -584,6 +634,16 @@ func (d *desktop) drawSettingsRefreshDialog(c *ui.Context) {
 	}
 }
 
+func (d *desktop) drawSettingsCommon(c *ui.Context) {
+	settingsMiscSection(c.Key("macos"), "macOS", func() {
+		ui.Row(c).FillWidth().Height(34).Gap(14).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "Hide Dock icon").Grow(1).FontSize(13).FontWeight(500)
+			ui.Switch(c.Key("hide-dock-icon"), &d.prefs.misc.hideDockIcon).Label("Hide Dock icon").Disabled(d.prefs.saving)
+		})
+		ui.Text(c, "Double-click the menu bar icon to open Quorgi.").FontSize(12).TextColor(nightMuted)
+	})
+}
+
 func (d *desktop) drawSettingsProtection(c *ui.Context) {
 	draft := &d.prefs.misc.protection
 	settingsMiscSection(c.Key("restriction"), "Refresh restriction", func() {
@@ -609,7 +669,7 @@ func (d *desktop) drawSettingsProtection(c *ui.Context) {
 		if remove >= 0 {
 			draft.Addresses = slices.Delete(draft.Addresses, remove, remove+1)
 		}
-		if settingsMiscButton(c.Key("add-address"), "Add address", true, false, !draft.Enabled || d.prefs.saving) {
+		if settingsMiscButton(c.Key("add-address"), "Add address", true, !draft.Enabled || d.prefs.saving) {
 			draft.Addresses = append(draft.Addresses, "")
 		}
 	})
@@ -634,12 +694,10 @@ func (d *desktop) drawSettingsMiscActions(c *ui.Context) {
 	dirty := d.miscSettingsDirty()
 	var validation error
 	var value any
-	op := "set_display"
-	key := "display"
-	if state.section == "protection" {
-		op, key = "set_protection", "protection"
+	switch state.section {
+	case "protection":
 		value, validation = state.protection.value()
-	} else {
+	case "display":
 		value, validation = state.display.value()
 	}
 	status := "Changes saved on this device."
@@ -655,15 +713,19 @@ func (d *desktop) drawSettingsMiscActions(c *ui.Context) {
 	}
 	ui.Row(c.Key("misc-actions")).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, status).Grow(1).MinWidth(0).FontSize(12).TextColor(statusColor).MaxLines(3)
-		if settingsMiscButton(c.Key("discard"), "Discard changes", true, false, !dirty || d.prefs.saving) {
+		if settingsMiscButton(c.Key("discard"), "Discard changes", true, !dirty || d.prefs.saving) {
 			d.startSettingsMisc()
 			if !d.prefs.conflict {
 				d.prefs.problem = nil
 			}
 			d.touchSettings()
 		}
-		if settingsMiscButton(c.Key("save"), "Save changes", false, false, !dirty || validation != nil || d.prefs.saving) {
-			d.applySettings(map[string]any{"op": op, key: value}, func() {
+		if settingsMiscButton(c.Key("save"), "Save changes", false, !dirty || validation != nil || d.prefs.saving) {
+			if state.section == "common" {
+				d.saveDock()
+				return
+			}
+			d.applySettings(map[string]any{"op": "set_" + state.section, state.section: value}, func() {
 				d.startSettingsMisc()
 				d.touchSettings()
 			})

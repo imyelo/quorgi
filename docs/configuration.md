@@ -21,6 +21,7 @@ quorgi creates and reads these files under those roots:
 | `<config dir>/credentials/<name>.json` | Managed credential written by `quorgi auth login`. |
 | `<config dir>/herdr-plugin/herdr-plugin.toml` | Generated Herdr plugin manifest written by `quorgi setup --apply`. |
 | `<config dir>/desktop-widget.json` | Saved desktop menu bar widget size and position. |
+| `<config dir>/desktop-dock.json` | Dock icon visibility on macOS. The icon is visible by default. |
 | `<cache dir>/snapshots/<id>.json` | Latest stored snapshot per account, replaced atomically. |
 | `<state dir>/state.json` | Last attempt times, backoff levels, and freshness state per account. |
 | `<state dir>/locks/<id>.lock` | Coordination lock file per account. |

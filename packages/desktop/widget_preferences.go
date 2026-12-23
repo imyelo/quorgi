@@ -49,21 +49,20 @@ func (m *menuBar) savePreferences() {
 		return
 	}
 	state := widgetPreferences{Width: m.manualSize.Width, Height: m.manualSize.Height, Position: m.position}
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		log.Printf("Save widget preferences: %v", err)
-		return
-	}
-	if err := writeWidgetPreferences(m.preferencesPath, data); err != nil {
+	if err := writeDesktopPreferences(m.preferencesPath, state); err != nil {
 		log.Printf("Save widget preferences: %v", err)
 	}
 }
 
-func writeWidgetPreferences(path string, data []byte) error {
+func writeDesktopPreferences(path string, prefs any) error {
+	data, err := json.MarshalIndent(prefs, "", "  ")
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".desktop-widget-*")
+	file, err := os.CreateTemp(filepath.Dir(path), ".desktop-*")
 	if err != nil {
 		return err
 	}

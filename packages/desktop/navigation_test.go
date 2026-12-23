@@ -191,7 +191,7 @@ func TestSettingsBreadcrumbsNavigateAncestorsAndProtectDrafts(t *testing.T) {
 	noBreadcrumb()
 
 	d.showSettingsPage("misc")
-	for _, section := range settingsMiscSections {
+	for _, section := range d.miscSections() {
 		d.goSettingsMiscSection(section.key)
 		view.Frame()
 		noBreadcrumb()

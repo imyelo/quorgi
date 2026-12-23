@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"os/exec"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -81,6 +82,7 @@ type desktop struct {
 	selected             string
 	settings             bool
 	prefs                settingsState
+	dock                 *dockPreferences
 	refreshAfterSettings bool
 	invalidate           func()
 	fitWindow            func()
@@ -341,6 +343,9 @@ func main() {
 	}
 	d := &desktop{ctx: ctx, logo: logo}
 	mygo.App.SetName("Quorgi")
+	if runtime.GOOS == "darwin" {
+		d.restoreDock()
+	}
 	mygo.Theme.SetSource(mygo.ThemeDark)
 	mygo.App.WhenReady(func() {
 		width, height := d.preferredSize()
@@ -366,6 +371,10 @@ func main() {
 		menu, err := newMenuBar(d, showMain)
 		if err != nil {
 			log.Printf("Menu bar unavailable: %v", err)
+			if d.dock != nil {
+				mygo.App.Dock.Show()
+				d.dock = nil
+			}
 		}
 		d.update = func(fn func()) {
 			window.Update(func() {
